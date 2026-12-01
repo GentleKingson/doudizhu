@@ -228,7 +228,7 @@ def main() -> None:
             **extra,
         )
         t_k = time.perf_counter()
-        chosen_actions = policy_fn([PolicyWorkerRequest(infoset_str = test_infoset)])
+        chosen_actions = policy_fn([PolicyWorkerRequest(request_id = "0", infoset_str = test_infoset)])
         assert len(chosen_actions) == 1 and bool(chosen_actions[0]), f"Empty action from Kagami {tag}"
         kagami_results[tag] = {
             "chosen_action": chosen_actions[0],
