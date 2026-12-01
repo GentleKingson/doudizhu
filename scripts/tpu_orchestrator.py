@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Automated Colab TPU v6e-1 provisioning, code sync, training, Drive persistence, and recovery.
+
+Hot path runs on Colab VM local storage (`/content/doudizhu_runs/<exp_id>`).
+Checkpoints, configs, metrics, logs, and evals are periodically pulled and uploaded
+to Google Drive's versioned `doudizhu/<exp_id>/` folder via the Antigravity `gdrive` CLI
+with cryptographic size + MD5/SHA-256 verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tarfile
+import tempfile
+import time
+from typing import Any
+
+from marvel.runtime.persistence import (
+    DriveExperimentLayout,
+    GDriveExperimentStore,
+    compute_file_hashes,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COLAB_BIN = os.environ.get("COLAB_BIN", str(Path.home() / ".local" / "bin" / "colab"))
+REMOTE_REPO_DIR = "/content/doudizhu"
+REMOTE_RUNS_ROOT = "/content/doudizhu_runs"
+
+
+def _colab_env(request_timeout: int = 300, retries: int = 4, backoff: int = 15) -> dict[str, str]:
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", ""):
+        env["PATH"] = f"{local_bin}:{env.get('PATH', '')}"
+    env["COLAB_CLI_REQUEST_TIMEOUT"] = str(request_timeout)
+    env["COLAB_CLI_ASSIGN_RETRIES"] = str(retries)
+    env["COLAB_CLI_RETRY_BACKOFF"] = str(backoff)
+    return env
+
+
+def run_colab(
+    args: list[str],
+    *,
+    check: bool = True,
+    capture: bool = True,
+    timeout: int | None = None,
+    request_timeout: int = 300,
+    retries: int = 4,
+    stdin_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [COLAB_BIN, *args]
+    return subprocess.run(
+        cmd,
+        input = stdin_text,
+        capture_output = capture,
+        text = True,
+        check = check,
+        timeout = timeout,
+        env = _colab_env(request_timeout = request_timeout, retries = retries),
+    )
+
+
+def session_is_alive(session: str) -> bool:
+    proc = run_colab(["status", "-s", session], check = False, retries = 0, request_timeout = 30)
+    if proc.returncode != 0:
+        return False
+    out = (proc.stdout + proc.stderr).upper()
+    return "IDLE" in out or "BUSY" in out
+
+
+def ensure_tpu_session(
+    session: str,
+    *,
+    tpu_type: str = "v6e1",
+    max_outer_attempts: int = 6,
+    outer_sleep_sec: int = 30,
+) -> str:
+    """Ensure Colab TPU session *session* is provisioned and alive, retrying transient 502/503s."""
+    if session_is_alive(session):
+        print(f"[Colab] Reusing active TPU session '{session}'.")
+        return session
+
+    last_err = ""
+    for attempt in range(1, max_outer_attempts + 1):
+        print(f"[Colab] Provisioning TPU {tpu_type} session '{session}' (attempt {attempt}/{max_outer_attempts})...")
+        proc = run_colab(
+            ["new", "-s", session, "--tpu", tpu_type],
+            check = False,
+            request_timeout = 300,
+            retries = 3,
+        )
+        if proc.returncode == 0 and session_is_alive(session):
+            st = run_colab(["status", "-s", session], check = False)
+            print(st.stdout.strip())
+            return session
+        last_err = (proc.stdout + "\n" + proc.stderr).strip()
+        print(f"[Colab] Provision attempt {attempt} failed: {last_err[-400:]}")
+        if attempt < max_outer_attempts:
+            time.sleep(outer_sleep_sec)
+    raise RuntimeError(f"Failed to provision Colab TPU {tpu_type} session '{session}': {last_err[-800:]}")
+
+
+def remote_exec_py(session: str, code: str, *, check: bool = True, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
+    proc = run_colab(["exec", "-s", session], stdin_text = code, check = False, timeout = timeout)
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Remote python exec failed on '{session}' (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
+def remote_bash(session: str, script: str, *, check: bool = True, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
+    py_wrapper = (
+        "import subprocess, sys\n"
+        f"_script = {script!r}\n"
+        "_p = subprocess.run(['bash', '-euo', 'pipefail', '-c', _script])\n"
+        "if _p.returncode != 0:\n"
+        "    sys.exit(_p.returncode)\n"
+    )
+    return remote_exec_py(session, py_wrapper, check = check, timeout = timeout)
+
+
+def pack_repo_tarball(out_path: Path) -> Path:
+    """Bundle clean project sources into a compact tarball (excluding .git, .venv, build, runs)."""
+    exclude_top = {
+        ".git",
+        ".venv",
+        ".cache",
+        "build",
+        "dist",
+        "runs",
+        "logs",
+        "wandb",
+        "external",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+    exclude_exts = {".so", ".o", ".a", ".pyc", ".pyo", ".pt", ".pth", ".pkl"}
+
+    with tarfile.open(out_path, "w:gz") as tar:
+        for root, dirs, files in os.walk(REPO_ROOT):
+            rel_root = Path(root).relative_to(REPO_ROOT)
+            if rel_root == Path("."):
+                dirs[:] = [d for d in dirs if d not in exclude_top and not d.endswith(".egg-info")]
+            else:
+                dirs[:] = [d for d in dirs if d != "__pycache__" and not d.endswith(".egg-info")]
+            for fname in files:
+                fpath = Path(root) / fname
+                if fpath.suffix in exclude_exts:
+                    continue
+                arcname = str(fpath.relative_to(REPO_ROOT))
+                tar.add(fpath, arcname = arcname)
+    return out_path
+
+
+def sync_code_to_colab(session: str) -> None:
+    """Upload and extract repository sources to /content/doudizhu on the Colab VM."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tar_path = Path(tmpdir) / "doudizhu_src.tar.gz"
+        pack_repo_tarball(tar_path)
+        size_kb = tar_path.stat().st_size / 1024.0
+        print(f"[Sync] Uploading repository archive ({size_kb:.1f} KB) to '{session}'...")
+        run_colab(["upload", "-s", session, str(tar_path), "/content/doudizhu_src.tar.gz"], check = True)
+    remote_bash(
+        session,
+        f"""
+        mkdir -p {REMOTE_REPO_DIR}
+        tar -xzf /content/doudizhu_src.tar.gz -C {REMOTE_REPO_DIR}
+        rm -f /content/doudizhu_src.tar.gz
+        ls -la {REMOTE_REPO_DIR}
+        """,
+    )
+
+
+def setup_remote_tpu_env(session: str) -> None:
+    """Install native TorchTPU (`torch_tpu`), deps, and build `nanopokerlib` on the Colab TPU VM."""
+    print(f"[Setup] Configuring TorchTPU environment and building nanopokerlib on '{session}'...")
+    proc = remote_bash(
+        session,
+        f"""
+        set -euo pipefail
+        echo "=== Host Info ==="
+        uname -a
+        nproc
+        free -h
+        df -h /content
+        python3 --version
+        which uv || pip install -q uv
+        python3 - <<'PY'
+import importlib.util
+for mod in ("torch", "torch_tpu", "torch_xla"):
+    print(f"preinstalled {{mod}}:", importlib.util.find_spec(mod) is not None)
+PY
+        if ! python3 -c "import torch_tpu" 2>/dev/null; then
+            echo "[Setup] Installing torch_tpu..."
+            uv pip install --system torch_tpu --extra-index-url https://download.pytorch.org/whl/cpu
+        fi
+        uv pip install --system --upgrade pip setuptools wheel cmake ninja pybind11 pytest tyro tqdm numpy
+        cd {REMOTE_REPO_DIR}
+        uv pip install --system --no-deps -e .
+        python3 -m pip install --no-build-isolation -e nanopokerlib
+        python3 - <<'PY'
+import torch
+import torch_tpu
+import nanopokerlib as npl
+from marvel.device import is_tpu_available, tpu_device_count, resolve_device
+print("torch:", torch.__version__)
+print("torch_tpu:", getattr(torch_tpu, "__version__", "installed"))
+print("is_tpu_available:", is_tpu_available(), "count:", tpu_device_count())
+dev = resolve_device("tpu")
+x = torch.randn((4, 4), device=dev)
+y = (x @ x.T).cpu()
+print("TPU smoke matmul OK:", y.shape, float(y.sum().item()))
+print("nanopokerlib.doudizhu:", npl.doudizhu.GAME_IDENTIFIER, "T=", npl.doudizhu.MAX_GAME_HORIZON)
+PY
+        """,
+        timeout = 1800,
+    )
+    print(proc.stdout)
+
+
+def pull_and_sync_experiment_to_drive(
+    *,
+    session: str,
+    remote_run_dir: str,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+    layout: DriveExperimentLayout,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Pull new checkpoints/logs/configs from Colab hot path and upload verified copies to Drive."""
+    local_stage_dir.mkdir(parents = True, exist_ok = True)
+    (local_stage_dir / "checkpoints").mkdir(exist_ok = True)
+    (local_stage_dir / "logs").mkdir(exist_ok = True)
+    (local_stage_dir / "evals").mkdir(exist_ok = True)
+
+    # Discover remote files
+    probe = remote_exec_py(
+        session,
+        f"""
+import json, os
+from pathlib import Path
+root = Path({remote_run_dir!r})
+res = {{"checkpoints": [], "logs": [], "evals": [], "root": []}}
+if root.exists():
+    for sub in ("checkpoints", "logs", "evals"):
+        d = root / sub
+        if d.exists():
+            res[sub] = sorted(p.name for p in d.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+    res["root"] = sorted(p.name for p in root.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+print("MANIFEST_PROBE:" + json.dumps(res))
+""",
+    )
+    remote_files: dict[str, list[str]] = {"checkpoints": [], "logs": [], "evals": [], "root": []}
+    for line in probe.stdout.splitlines():
+        if line.startswith("MANIFEST_PROBE:"):
+            remote_files = json.loads(line[len("MANIFEST_PROBE:") :])
+            break
+
+    uploaded_ckpts: dict[str, Any] = manifest.setdefault("checkpoints", {})
+    uploaded_logs: dict[str, Any] = manifest.setdefault("logs", {})
+    uploaded_evals: dict[str, Any] = manifest.setdefault("evals", {})
+
+    # 1. Immutable checkpoints (*.pt)
+    for fname in remote_files["checkpoints"]:
+        if fname.endswith(".pt") and fname not in uploaded_ckpts:
+            local_dst = local_stage_dir / "checkpoints" / fname
+            run_colab(["download", "-s", session, f"{remote_run_dir}/checkpoints/{fname}", str(local_dst)], check = True)
+            rec = drive_store.upload_file_verified(
+                local_dst,
+                parent_id = layout.checkpoints_folder_id,
+                allow_update_existing = False,
+            )
+            uploaded_ckpts[fname] = rec
+            print(f"[Drive] Verified checkpoint upload: {fname} (id={rec['file_id']}, sha256={rec['sha256'][:12]}...)")
+        elif fname == "latest_checkpoint.json":
+            local_dst = local_stage_dir / "checkpoints" / fname
+            run_colab(["download", "-s", session, f"{remote_run_dir}/checkpoints/{fname}", str(local_dst)], check = True)
+            rec = drive_store.upload_file_verified(
+                local_dst,
+                parent_id = layout.checkpoints_folder_id,
+                allow_update_existing = True,
+            )
+            uploaded_logs[f"checkpoints/{fname}"] = rec
+
+    # 2. Root logs/configs (metrics.csv, config.json, train.log, etc.)
+    for fname in remote_files["root"]:
+        local_dst = local_stage_dir / "logs" / fname
+        run_colab(["download", "-s", session, f"{remote_run_dir}/{fname}", str(local_dst)], check = True)
+        rec = drive_store.upload_file_verified(
+            local_dst,
+            parent_id = layout.logs_folder_id,
+            allow_update_existing = True,
+        )
+        uploaded_logs[fname] = rec
+
+    # 3. Eval results
+    for fname in remote_files["evals"]:
+        local_dst = local_stage_dir / "evals" / fname
+        run_colab(["download", "-s", session, f"{remote_run_dir}/evals/{fname}", str(local_dst)], check = True)
+        rec = drive_store.upload_file_verified(
+            local_dst,
+            parent_id = layout.evals_folder_id,
+            allow_update_existing = True,
+        )
+        uploaded_evals[fname] = rec
+
+    manifest["experiment_id"] = layout.experiment_id
+    manifest["experiment_folder_id"] = layout.experiment_folder_id
+    manifest["checkpoints_folder_id"] = layout.checkpoints_folder_id
+    manifest["updated_at_unix"] = time.time()
+    manifest_path = local_stage_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent = 2) + "\n", encoding = "utf-8")
+    drive_store.upload_file_verified(
+        manifest_path,
+        parent_id = layout.experiment_folder_id,
+        allow_update_existing = True,
+    )
+    return manifest
+
+
+def restore_latest_checkpoint_from_drive(
+    *,
+    session: str,
+    remote_run_dir: str,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+    layout: DriveExperimentLayout,
+) -> tuple[str, int] | None:
+    """Download the latest verified checkpoint from Drive and push it to the remote VM hot path."""
+    manifest_item = next(
+        (i for i in drive_store.list_folder(layout.experiment_folder_id) if i.get("name") == "manifest.json"),
+        None,
+    )
+    if manifest_item is None:
+        return None
+
+    local_manifest = local_stage_dir / "manifest_restored.json"
+    drive_store.download_file_verified(str(manifest_item["id"]), out_path = local_manifest)
+    manifest = json.loads(local_manifest.read_text(encoding = "utf-8"))
+    ckpts: dict[str, dict[str, Any]] = manifest.get("checkpoints", {})
+    if not ckpts:
+        return None
+
+    best_name = None
+    best_iter = -1
+    for name in ckpts:
+        if name.startswith("ckpt_") and name.endswith(".pt"):
+            try:
+                it = int(name[len("ckpt_") : -len(".pt")])
+            except ValueError:
+                continue
+            if it > best_iter:
+                best_iter = it
+                best_name = name
+    if best_name is None:
+        return None
+
+    meta = ckpts[best_name]
+    local_ckpt = local_stage_dir / "restored" / best_name
+    dl = drive_store.download_file_verified(
+        str(meta["file_id"]),
+        out_path = local_ckpt,
+        expected_sha256 = meta.get("sha256"),
+        expected_size = meta.get("size_bytes"),
+    )
+    print(
+        f"[Recovery] Downloaded & SHA-256 verified {best_name} from Drive "
+        f"(sha256={dl['sha256'][:12]}..., size={dl['size_bytes']} B)."
+    )
+
+    remote_ckpt_dir = f"{remote_run_dir}/checkpoints"
+    remote_ckpt_path = f"{remote_ckpt_dir}/{best_name}"
+    remote_bash(session, f"mkdir -p {shlex.quote(remote_ckpt_dir)}")
+    run_colab(["upload", "-s", session, str(local_ckpt), remote_ckpt_path], check = True)
+
+    # Verify remote hash matches Drive hash!
+    check_proc = remote_exec_py(
+        session,
+        f"""
+import hashlib
+h = hashlib.sha256()
+with open({remote_ckpt_path!r}, 'rb') as f:
+    for chunk in iter(lambda: f.read(4*1024*1024), b''):
+        h.update(chunk)
+print("REMOTE_SHA256:" + h.hexdigest())
+""",
+    )
+    remote_sha = ""
+    for line in check_proc.stdout.splitlines():
+        if line.startswith("REMOTE_SHA256:"):
+            remote_sha = line[len("REMOTE_SHA256:") :].strip()
+    if remote_sha.lower() != dl["sha256"].lower():
+        raise RuntimeError(
+            f"Remote upload SHA-256 mismatch for {best_name}: expected {dl['sha256']} got {remote_sha}"
+        )
+    print(f"[Recovery] Uploaded & verified {remote_ckpt_path} on session '{session}'.")
+    return remote_ckpt_path, best_iter
+
+
+def run_resilient_training(
+    *,
+    session: str,
+    tpu_type: str,
+    experiment_id: str | None,
+    label: str,
+    train_args: list[str],
+    sync_interval_sec: int = 120,
+    max_rebuilds: int = 3,
+    stop_when_done: bool = False,
+) -> dict[str, Any]:
+    """Run training on Colab TPU with periodic Drive sync and automatic session rebuild on interruption."""
+    drive_store = GDriveExperimentStore(root_folder_name = "doudizhu")
+    if experiment_id:
+        try:
+            layout = drive_store.open_experiment(experiment_id)
+            print(f"[Drive] Attached to existing experiment '{layout.experiment_id}' (id={layout.experiment_folder_id}).")
+        except FileNotFoundError:
+            layout = drive_store.create_experiment(experiment_id = experiment_id)
+            print(f"[Drive] Created experiment '{layout.experiment_id}' (id={layout.experiment_folder_id}).")
+    else:
+        layout = drive_store.create_experiment(prefix = "tpu_v6e1_exp", label = label)
+        print(f"[Drive] Created new versioned experiment '{layout.experiment_id}' (id={layout.experiment_folder_id}).")
+
+    remote_run_dir = f"{REMOTE_RUNS_ROOT}/{layout.experiment_id}"
+    local_stage_dir = REPO_ROOT / "runs" / "drive_stage" / layout.experiment_id
+    local_stage_dir.mkdir(parents = True, exist_ok = True)
+    manifest: dict[str, Any] = {}
+
+    for rebuild_idx in range(max_rebuilds + 1):
+        ensure_tpu_session(session, tpu_type = tpu_type)
+        sync_code_to_colab(session)
+        setup_remote_tpu_env(session)
+
+        restored = restore_latest_checkpoint_from_drive(
+            session = session,
+            remote_run_dir = remote_run_dir,
+            local_stage_dir = local_stage_dir,
+            drive_store = drive_store,
+            layout = layout,
+        )
+        effective_args = list(train_args)
+        if restored is not None:
+            remote_ckpt_path, restored_iter = restored
+            print(f"[Train] Resuming '{layout.experiment_id}' from Drive checkpoint iter={restored_iter}")
+            effective_args = [a for a in effective_args if not a.startswith("--resume-from")]
+            effective_args.extend(["--resume-from", remote_ckpt_path])
+
+        args_str = " ".join(shlex.quote(a) for a in effective_args)
+        # Save exact command/config metadata locally and on remote VM
+        launch_meta = {
+            "experiment_id": layout.experiment_id,
+            "session": session,
+            "tpu_type": tpu_type,
+            "rebuild_index": rebuild_idx,
+            "train_args": effective_args,
+            "started_at_unix": time.time(),
+        }
+        (local_stage_dir / "launch_config.json").write_text(json.dumps(launch_meta, indent = 2) + "\n")
+        drive_store.upload_file_verified(
+            local_stage_dir / "launch_config.json",
+            parent_id = layout.logs_folder_id,
+            allow_update_existing = True,
+        )
+
+        # Launch remote training as detached process so orchestrator can periodically sync to Drive!
+        start_cmd = f"""
+        set -euo pipefail
+        mkdir -p {shlex.quote(remote_run_dir)}
+        cd {REMOTE_REPO_DIR}
+        rm -f {shlex.quote(remote_run_dir)}/exit_code.txt
+        nohup bash -c '
+            export WANDB_DISABLED=true
+            export PYTHONUNBUFFERED=1
+            python3 -m marvel.train --logging-dir {shlex.quote(remote_run_dir)} --run-name {shlex.quote(layout.experiment_id)} --auto-resume {args_str}
+            rc=$?
+            echo "$rc" > {shlex.quote(remote_run_dir)}/exit_code.txt
+            exit $rc
+        ' > {shlex.quote(remote_run_dir)}/train.log 2>&1 < /dev/null &
+        echo "TRAIN_PID:$!"
+        """
+        proc = remote_bash(session, start_cmd)
+        pid = -1
+        for line in proc.stdout.splitlines():
+            if line.startswith("TRAIN_PID:"):
+                pid = int(line.split(":", 1)[1].strip())
+        print(f"[Train] Launched remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
+
+        # Poll remote training health and sync new checkpoints to Google Drive
+        while True:
+            time.sleep(min(sync_interval_sec, 30))
+            if not session_is_alive(session):
+                print(f"[Recovery] Session '{session}' disconnected! Triggering rebuild {rebuild_idx + 1}/{max_rebuilds}...")
+                break
+
+            status_proc = remote_exec_py(
+                session,
+                f"""
+import os
+from pathlib import Path
+ec = Path({remote_run_dir!r}) / "exit_code.txt"
+alive = False
+try:
+    os.kill({pid}, 0)
+    alive = True
+except OSError:
+    alive = False
+print(f"ALIVE={{alive}}")
+if ec.exists():
+    print(f"EXIT_CODE={{ec.read_text().strip()}}")
+log_p = Path({remote_run_dir!r}) / "train.log"
+if log_p.exists():
+    lines = log_p.read_text(errors='replace').splitlines()[-12:]
+    print("--- LOG TAIL ---")
+    for l in lines:
+        print(l)
+""",
+                check = False,
+            )
+            if status_proc.returncode != 0:
+                print(f"[Recovery] Remote status check failed (rc={status_proc.returncode}); rebuilding session...")
+                break
+
+            out = status_proc.stdout
+            print(out.strip())
+            manifest = pull_and_sync_experiment_to_drive(
+                session = session,
+                remote_run_dir = remote_run_dir,
+                local_stage_dir = local_stage_dir,
+                drive_store = drive_store,
+                layout = layout,
+                manifest = manifest,
+            )
+            exit_code = None
+            alive = False
+            for line in out.splitlines():
+                if line.startswith("ALIVE="):
+                    alive = line.split("=", 1)[1].strip() == "True"
+                if line.startswith("EXIT_CODE="):
+                    exit_code = int(line.split("=", 1)[1].strip())
+
+            if exit_code is not None:
+                if exit_code == 0:
+                    print(f"[Train] Training completed successfully for '{layout.experiment_id}'!")
+                    if stop_when_done:
+                        run_colab(["stop", "-s", session], check = False)
+                    return manifest
+                raise RuntimeError(
+                    f"Remote training exited with non-zero code {exit_code}. See {remote_run_dir}/train.log"
+                )
+            if not alive:
+                print("[Recovery] Training process vanished without exit_code.txt; attempting recovery...")
+                break
+
+    raise RuntimeError(f"Exceeded max_rebuilds={max_rebuilds} without finishing experiment '{layout.experiment_id}'.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description = "Colab TPU v6e-1 orchestrator & Drive persistence CLI.")
+    sub = parser.add_subparsers(dest = "cmd", required = True)
+
+    p_prov = sub.add_parser("provision")
+    p_prov.add_argument("-s", "--session", default = "doudizhu-tpu")
+    p_prov.add_argument("--tpu", default = "v6e1")
+
+    p_sync = sub.add_parser("sync-setup")
+    p_sync.add_argument("-s", "--session", default = "doudizhu-tpu")
+
+    p_train = sub.add_parser("train")
+    p_train.add_argument("-s", "--session", default = "doudizhu-tpu")
+    p_train.add_argument("--tpu", default = "v6e1")
+    p_train.add_argument("--experiment-id", default = None)
+    p_train.add_argument("--label", default = "vrpo")
+    p_train.add_argument("--sync-interval-sec", type = int, default = 60)
+    p_train.add_argument("--max-rebuilds", type = int, default = 3)
+    p_train.add_argument("--stop-when-done", action = "store_true")
+    p_train.add_argument("train_args", nargs = argparse.REMAINDER)
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("-s", "--session", default = "doudizhu-tpu")
+
+    args = parser.parse_args()
+    if args.cmd == "provision":
+        ensure_tpu_session(args.session, tpu_type = args.tpu)
+    elif args.cmd == "sync-setup":
+        sync_code_to_colab(args.session)
+        setup_remote_tpu_env(args.session)
+    elif args.cmd == "train":
+        extra = list(args.train_args)
+        if extra and extra[0] == "--":
+            extra = extra[1:]
+        run_resilient_training(
+            session = args.session,
+            tpu_type = args.tpu,
+            experiment_id = args.experiment_id,
+            label = args.label,
+            train_args = extra,
+            sync_interval_sec = args.sync_interval_sec,
+            max_rebuilds = args.max_rebuilds,
+            stop_when_done = args.stop_when_done,
+        )
+    elif args.cmd == "stop":
+        run_colab(["stop", "-s", args.session], check = False)
+
+
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import torch
 
 from marvel.model.checkpointable import load_checkpoint_payload_file, save_checkpoint_payload_file
+from marvel.runtime.persistence import write_latest_checkpoint_pointer
 from marvel.utils import unwrap_distributed_module
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -460,6 +461,15 @@ class CheckpointManager:
         resolved_path = Path(resolved_path)
         resolved_path.parent.mkdir(parents = True, exist_ok = True)
         self.store.save_checkpoint_payload_file(payload, resolved_path)
+        write_latest_checkpoint_pointer(
+            resolved_path.parent,
+            checkpoint_path = resolved_path,
+            iteration = max(iteration, 0),
+            extra = {
+                "total_env_steps": state.get("total_env_steps"),
+                "total_game_steps": state.get("total_game_steps"),
+            },
+        )
         print(f"[Checkpoint] saved to {resolved_path}")
 
         should_upload = (not self.wandb_disabled) if upload_to_wandb is None else bool(upload_to_wandb)
