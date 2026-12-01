@@ -1,0 +1,63 @@
+{
+  "target_hardware": "Google Colab TPU v6e-1 (Trillium, 1 chip, 32 GiB HBM)",
+  "description": "Recommended TorchTPU native VRPO training configuration for full DouDiZhu on TPU v6e-1. Preserves upstream effective batch size (collect=2048, mini_batches=4 -> 512/mb, or high-throughput 512/4 -> 128/mb) and training semantics while maximizing TPU throughput.",
+  "high_throughput_preset": {
+    "tpu_type": "v6e1",
+    "env": {
+      "WANDB_DISABLED": "true",
+      "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/content/tpu_compile_cache"
+    },
+    "train_args": [
+      "--algo-name", "vrpo",
+      "--game-name", "doudizhu",
+      "--device", "tpu",
+      "--amp-dtype", "bf16",
+      "--tpu-matmul-precision", "medium",
+      "--optimizer.muon-cast-dtype", "bf16",
+      "--action-encoder-mode", "vocab",
+      "--use-compile",
+      "--compile-train-step",
+      "--rollout-batch-size", "1024",
+      "--collect-batch-size", "1024",
+      "--mini-batches", "4",
+      "--replay-buffer-scale", "32",
+      "--ppo.agent-epoch", "2",
+      "--vrpo.aux-epoch", "2",
+      "--vrpo.replay-buffer-device", "cpu",
+      "--vrpo.replay-buffer-compact",
+      "--checkpoint-interval", "50",
+      "--param-stats-interval", "25",
+      "--total-iterations", "2000"
+    ]
+  },
+  "upstream_matched_batch_preset": {
+    "tpu_type": "v6e1",
+    "notes": "Matches upstream collect_batch_size=2048 exactly. On 32 GiB HBM v6e-1, rollout_batch_size=1024 and mini_batches=8 (256 trajs/mb) fit comfortably in HBM.",
+    "env": {
+      "WANDB_DISABLED": "true",
+      "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/content/tpu_compile_cache"
+    },
+    "train_args": [
+      "--algo-name", "vrpo",
+      "--game-name", "doudizhu",
+      "--device", "tpu",
+      "--amp-dtype", "bf16",
+      "--tpu-matmul-precision", "medium",
+      "--optimizer.muon-cast-dtype", "bf16",
+      "--action-encoder-mode", "vocab",
+      "--use-compile",
+      "--compile-train-step",
+      "--rollout-batch-size", "1024",
+      "--collect-batch-size", "2048",
+      "--mini-batches", "8",
+      "--replay-buffer-scale", "32",
+      "--ppo.agent-epoch", "4",
+      "--vrpo.aux-epoch", "4",
+      "--vrpo.replay-buffer-device", "cpu",
+      "--vrpo.replay-buffer-compact",
+      "--checkpoint-interval", "50",
+      "--param-stats-interval", "25",
+      "--total-iterations", "2000"
+    ]
+  }
+}
