@@ -690,6 +690,7 @@ def run_resilient_training(
         nohup bash -c '
             export WANDB_DISABLED=true
             export PYTHONUNBUFFERED=1
+            export OMP_NUM_THREADS="${{OMP_NUM_THREADS:-12}}"
             export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=/content/tpu_compile_cache
             python3 -m marvel.train --logging-dir {shlex.quote(remote_run_dir)} --run-name {shlex.quote(layout.experiment_id)} --auto-resume {args_str}
             rc=$?

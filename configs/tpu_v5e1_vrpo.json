@@ -7,6 +7,7 @@
     "verified_iter_sec": 3.468,
     "env": {
       "WANDB_DISABLED": "true",
+      "OMP_NUM_THREADS": "12",
       "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/content/tpu_compile_cache"
     },
     "train_args": [
@@ -39,6 +40,7 @@
     "notes": "Fits cleanly inside 16 GiB HBM by keeping rollout_batch_size=512 and mini_batches=16 (128 trajs/mb).",
     "env": {
       "WANDB_DISABLED": "true",
+      "OMP_NUM_THREADS": "12",
       "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/content/tpu_compile_cache"
     },
     "train_args": [
