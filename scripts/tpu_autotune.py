@@ -67,9 +67,7 @@ def default_candidates(*, target_effective_batch: int | None = None, host_cpus: 
         AutotuneCandidate("C512_R256_MB4_OMP_HI", 512, 256, 4, t_hi),
         AutotuneCandidate("C512_R512_MB4_OMP_HI", 512, 512, 4, t_hi),
         AutotuneCandidate("C512_R512_MB4_OMP_MID", 512, 512, 4, t_mid),
-        AutotuneCandidate("C512_R512_MB8_OMP_HI", 512, 512, 8, t_hi),
         AutotuneCandidate("C1024_R512_MB8_OMP_HI", 1024, 512, 8, t_hi),
-        AutotuneCandidate("C1024_R1024_MB8_OMP_HI", 1024, 1024, 8, t_hi),
         AutotuneCandidate("C2048_R512_MB16_OMP_HI", 2048, 512, 16, t_hi),
         AutotuneCandidate("C2048_R1024_MB8_OMP_HI", 2048, 1024, 8, t_hi),
     ]

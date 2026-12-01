@@ -268,7 +268,7 @@ def colab_upload_file(session: str, local_path: Path, remote_path: str) -> None:
         return
     remote_dir = str(Path(remote_path).parent)
     part_dir = f"/tmp/colab_up_{int(time.time() * 1000)}_{os.getpid()}"
-    remote_bash(session, f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(part_dir)}")
+    remote_bash(session, f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(part_dir)}", timeout = 90)
     part_names: list[str] = []
     with tempfile.TemporaryDirectory() as tmpdir:
         with src.open("rb") as f:
@@ -280,25 +280,36 @@ def colab_upload_file(session: str, local_path: Path, remote_path: str) -> None:
                 pname = f"part_{idx:04d}.bin"
                 pfile = Path(tmpdir) / pname
                 pfile.write_bytes(chunk)
-                run_colab(["upload", "-s", session, str(pfile), f"{part_dir}/{pname}"], check = True)
+                run_colab(["upload", "-s", session, str(pfile), f"{part_dir}/{pname}"], check = True, timeout = 180)
                 part_names.append(pname)
                 idx += 1
-    remote_exec_py(
-        session,
-        f"""
+    reassemble_code = f"""
 from pathlib import Path
 pdir = Path({part_dir!r})
 dst = Path({remote_path!r})
-tmp = dst.with_suffix(dst.suffix + ".reassemble")
-with tmp.open("wb") as out:
-    for name in {part_names!r}:
-        out.write((pdir / name).read_bytes())
-tmp.replace(dst)
+if not dst.exists() or dst.stat().st_size != {size}:
+    tmp = dst.with_suffix(dst.suffix + ".reassemble")
+    with tmp.open("wb") as out:
+        for name in {part_names!r}:
+            out.write((pdir / name).read_bytes())
+    tmp.replace(dst)
 for name in {part_names!r}:
     (pdir / name).unlink(missing_ok=True)
-pdir.rmdir()
-""",
-    )
+if pdir.exists():
+    try:
+        pdir.rmdir()
+    except OSError:
+        pass
+print("REASSEMBLED_OK:" + str(dst.stat().st_size))
+"""
+    for attempt in range(3):
+        try:
+            remote_exec_py(session, reassemble_code, timeout = 90)
+            return
+        except (subprocess.TimeoutExpired, RuntimeError):
+            if attempt == 2:
+                raise
+            time.sleep(3)
 
 
 def colab_download_file(session: str, remote_path: str, local_path: Path) -> None:
@@ -312,13 +323,14 @@ import os
 p = {remote_path!r}
 print("REMOTE_SIZE:" + str(os.path.getsize(p)))
 """,
+        timeout = 90,
     )
     rsize = 0
     for line in probe.stdout.splitlines():
         if line.startswith("REMOTE_SIZE:"):
             rsize = int(line.split(":", 1)[1].strip())
     if rsize <= CHUNK_BYTES:
-        run_colab(["download", "-s", session, remote_path, str(dst)], check = True)
+        run_colab(["download", "-s", session, remote_path, str(dst)], check = True, timeout = 180)
         return
     part_dir = f"/tmp/colab_dl_{int(time.time() * 1000)}_{os.getpid()}"
     split_proc = remote_exec_py(
@@ -342,6 +354,7 @@ with src.open("rb") as f:
         idx += 1
 print("PART_NAMES:" + json.dumps(names))
 """,
+        timeout = 90,
     )
     part_names: list[str] = []
     for line in split_proc.stdout.splitlines():
