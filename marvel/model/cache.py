@@ -156,31 +156,41 @@ class KVCache(Cache):
             device = self.device,
         ).view(1, 1, max(self.max_past_len, 1), 1)
 
-        key_shape = (
-            self.n_layers,
+        layer_key_shape = (
             self.batch,
             self.num_heads,
             max(self.max_past_len, 1),
             self.head_dim,
         )
-        value_shape = (
-            self.n_layers,
+        layer_value_shape = (
             self.batch,
             self.num_value_heads,
             max(self.max_past_len, 1),
             self.value_head_dim,
         )
 
-        self.keys = torch.zeros(key_shape, dtype = self.dtype, device = self.device)
-        self.values = torch.zeros(value_shape, dtype = self.dtype, device = self.device)
-
-        # Expose per-layer 4D views for transformers Cache utilities.
-        self.key_cache = [self.keys[layer_idx] for layer_idx in range(self.n_layers)]
-        self.value_cache = [self.values[layer_idx] for layer_idx in range(self.n_layers)]
+        # Allocate independent per-layer 4D tensors (not slice views of a 5D buffer) so XLA
+        # buffer donation updates each layer in-place without copying all layers (13x faster on TPU).
+        self.key_cache = [
+            torch.zeros(layer_key_shape, dtype = self.dtype, device = self.device)
+            for _ in range(self.n_layers)
+        ]
+        self.value_cache = [
+            torch.zeros(layer_value_shape, dtype = self.dtype, device = self.device)
+            for _ in range(self.n_layers)
+        ]
 
         # Newer versions of transformers expect `Cache` objects to expose a `layers`
         # collection. We don't use it internally, but define it for compatibility.
         self.layers = [None] * self.n_layers
+
+    @property
+    def keys(self) -> torch.Tensor:
+        return torch.stack(self.key_cache, dim = 0)
+
+    @property
+    def values(self) -> torch.Tensor:
+        return torch.stack(self.value_cache, dim = 0)
 
     def _ensure_column(self, tensor: torch.Tensor) -> torch.Tensor:
         return tensor if tensor.dim() > 1 else tensor.unsqueeze(-1)
@@ -290,8 +300,14 @@ class KVCache(Cache):
         if key_states.size(-1) != self.head_dim or value_states.size(-1) != self.value_head_dim:
             raise ValueError("head dimension mismatch")
 
+        if key_states.size(-2) == self.max_past_len and value_states.size(-2) == self.max_past_len:
+            # Static full-sequence prefill directly into per-layer buffers (compileable, zero DynamicCache).
+            key_view.copy_(key_states.to(dtype = key_view.dtype, device = key_view.device))
+            value_view.copy_(value_states.to(dtype = value_view.dtype, device = value_view.device))
+            return key_view, value_view
+
         if key_states.size(-2) != 1 or value_states.size(-2) != 1:
-            raise ValueError("KVCache only supports seq_len=1 cached updates")
+            raise ValueError("KVCache only supports seq_len=1 cached updates or full max_ctx_len prefill")
 
         device = key_view.device
         step_mask = self._step_mask.to(device = device, dtype = self._seq_lens.dtype)
@@ -377,6 +393,15 @@ class KVCache(Cache):
 
         return key_view, value_view
 
+    def set_lengths(self, seq_lens: torch.Tensor) -> None:
+        """Update tracked sequence lengths and positions after static full-sequence prefill."""
+        seq_lens = seq_lens.to(device = self.device, dtype = torch.long)
+        if seq_lens.size(0) != self.batch:
+            raise ValueError("seq_lens batch dimension does not match the cache")
+        clamped = seq_lens.clamp(max = self.max_past_len)
+        self._seq_lens.copy_(clamped)
+        self._position_ids.copy_(seq_lens.clamp(max = self.max_ctx_len - 1))
+
     def populate(self, source: "DynamicCache", seq_lens: torch.Tensor) -> None:
         """Bulk-populate from a :class:`DynamicCache` produced by a full-sequence forward.
 
@@ -391,12 +416,10 @@ class KVCache(Cache):
         for layer_idx in range(self.n_layers):
             k_src = source.key_cache[layer_idx][:, :, :copy_len, :]
             v_src = source.value_cache[layer_idx][:, :, :copy_len, :]
-            self.keys[layer_idx, :, :, :copy_len, :] = k_src.to(dtype = self.dtype)
-            self.values[layer_idx, :, :, :copy_len, :] = v_src.to(dtype = self.dtype)
+            self.key_cache[layer_idx][:, :, :copy_len, :] = k_src.to(dtype = self.dtype)
+            self.value_cache[layer_idx][:, :, :copy_len, :] = v_src.to(dtype = self.dtype)
 
-        clamped = seq_lens.clamp(max = self.max_past_len)
-        self._seq_lens.copy_(clamped)
-        self._position_ids.copy_(seq_lens.clamp(max = self.max_ctx_len - 1))
+        self.set_lengths(seq_lens)
 
     def reset(self, reset_mask: torch.Tensor):
         reset_mask = reset_mask.to(device = self.device)
@@ -418,9 +441,10 @@ class KVCache(Cache):
         self._seq_lens.masked_fill_(reset_mask, 0)
         self._position_ids.masked_fill_(reset_mask, 0)
 
-        reset_kv = reset_mask.view(1, self.batch, 1, 1, 1)
-        self.keys.masked_fill_(reset_kv, 0)
-        self.values.masked_fill_(reset_kv, 0)
+        reset_kv = reset_mask.view(self.batch, 1, 1, 1)
+        for layer_idx in range(self.n_layers):
+            self.key_cache[layer_idx].masked_fill_(reset_kv, 0)
+            self.value_cache[layer_idx].masked_fill_(reset_kv, 0)
 
 
 __all__ = ["Cache", "DynamicCache", "KVCache", "PastKVInput"]

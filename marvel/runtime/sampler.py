@@ -267,25 +267,12 @@ class Sampler:
         # Use the full horizon so the tensor shape is static across calls,
         # avoiding torch.compile recompilation on varying T.  The attention
         # mask zeros out padding positions, so correctness is preserved.
-        rollout_fields = {
-            "num_steps": num_steps,
-            "player_ids": self.rollout_buffer["player_ids"],
-            "obs_tokens": self.rollout_buffer["obs_tokens"],
-            "obs_channels": self.rollout_buffer["obs_channels"],
-            "avail_weights": self.rollout_buffer["avail_weights"],
-        }
-        base_agent = unwrap_distributed_module(agent_model)
-        use_vocab_ids = (
-            "avail_action_ids" in self.rollout_buffer.storage.keys()
-            and callable(getattr(base_agent, "_use_action_vocab", None))
-            and base_agent._use_action_vocab()
-        )
-        if use_vocab_ids:
-            rollout_fields["avail_action_ids"] = self.rollout_buffer["avail_action_ids"]
-        else:
-            rollout_fields["avail_tokens"] = self.rollout_buffer["avail_tokens"]
+        # cache_only=True only needs num_steps and obs_tokens (skip transferring large obs_channels/actions).
         rollout = TensorDict(
-            rollout_fields,
+            {
+                "num_steps": num_steps,
+                "obs_tokens": self.rollout_buffer["obs_tokens"],
+            },
             batch_size = [self.rollout_batch_size],
             device = self.device,
         )

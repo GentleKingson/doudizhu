@@ -438,9 +438,29 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64, torch.long,
     })
 
-    def _validate_rollout(self, rollout: TensorDict, *, require_actions: bool = True) -> None:
+    def _validate_rollout(
+        self,
+        rollout: TensorDict,
+        *,
+        require_actions: bool = True,
+        cache_only: bool = False,
+    ) -> None:
         if not isinstance(rollout, TensorDict):
             raise TypeError(f"rollout must be TensorDict, got {type(rollout).__name__}.")
+
+        if cache_only:
+            required = ("num_steps", "obs_tokens")
+            missing = [k for k in required if k not in rollout.keys()]
+            if missing:
+                raise KeyError(f"rollout is missing required fields: {', '.join(missing)}.")
+            device = rollout["num_steps"].device
+            if rollout["obs_tokens"].device != device:
+                raise ValueError("rollout fields must share one device; mismatched: obs_tokens.")
+            if rollout["num_steps"].dtype != torch.long or rollout["obs_tokens"].dtype != torch.long:
+                raise TypeError("rollout['num_steps'] and rollout['obs_tokens'] must use torch.long dtype.")
+            B = self._shape(rollout["obs_tokens"], (None, None, self.num_players, None), "obs_tokens")[0]
+            self._shape(rollout["num_steps"], (B,), "num_steps")
+            return
 
         use_precomputed_action_ids = (
             require_actions

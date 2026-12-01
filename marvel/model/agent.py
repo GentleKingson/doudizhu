@@ -47,20 +47,11 @@ class Agent(BaseMarvelModule):
         :class:`DynamicCache`), skipping the state / action / policy
         heads entirely.  Returns ``None`` in this mode.
         """
-        self._validate_rollout(rollout)
-        num_steps, player_ids = rollout["num_steps"], rollout["player_ids"]
-        obs_tokens, obs_channels = rollout["obs_tokens"], rollout["obs_channels"]
-        avail_weights = rollout["avail_weights"]
-        avail_tokens = rollout["avail_tokens"] if "avail_tokens" in rollout.keys() else None
-        avail_action_ids = rollout["avail_action_ids"] if "avail_action_ids" in rollout.keys() else None
-
+        self._validate_rollout(rollout, require_actions = not cache_only, cache_only = cache_only)
+        num_steps = rollout["num_steps"]
+        obs_tokens = rollout["obs_tokens"]
         device = obs_tokens.device
         B, T, P, _ = self._shape(obs_tokens, (None, None, self.num_players, None), "obs_tokens")
-        if avail_action_ids is not None:
-            B, T, A = self._shape(avail_action_ids, (B, T, None), "avail_action_ids")
-        else:
-            assert avail_tokens is not None
-            B, T, A, _ = self._shape(avail_tokens, (B, T, None, None), "avail_tokens")
 
         time_mask = self._build_time_mask(num_steps, T, device = device)
         flat_time_mask = time_mask.repeat_interleave(P, dim = 0)
@@ -80,19 +71,46 @@ class Agent(BaseMarvelModule):
                     )
 
         if cache_only:
+            if past_key_values is None:
+                raise ValueError("past_key_values must be provided when cache_only=True.")
             token_embeds = self._embed_tokens(flat_obs_tokens, flat_player_ids)
             position_ids = torch.arange(T, device = device).unsqueeze(0).expand(B * P, T)
-            temp_cache = DynamicCache()
-            self.decoder(
-                inputs_embeds = token_embeds,
-                attention_mask = flat_time_mask.long(),
-                position_ids = position_ids,
-                use_cache = True,
-                past_key_values = temp_cache,
-                return_dict = True,
-            )
-            past_key_values.populate(temp_cache, flat_num_steps)
+            if T == int(past_key_values.max_past_len):
+                # Compile-friendly direct prefill into per-layer KVCache buffers (no DynamicCache graph break!).
+                cache_position = torch.arange(T, device = device)
+                self.decoder(
+                    inputs_embeds = token_embeds,
+                    attention_mask = flat_time_mask.long(),
+                    position_ids = position_ids,
+                    cache_position = cache_position,
+                    use_cache = True,
+                    past_key_values = past_key_values,
+                    return_dict = True,
+                )
+                past_key_values.set_lengths(flat_num_steps)
+            else:
+                temp_cache = DynamicCache()
+                self.decoder(
+                    inputs_embeds = token_embeds,
+                    attention_mask = flat_time_mask.long(),
+                    position_ids = position_ids,
+                    use_cache = True,
+                    past_key_values = temp_cache,
+                    return_dict = True,
+                )
+                past_key_values.populate(temp_cache, flat_num_steps)
             return None
+
+        player_ids = rollout["player_ids"]
+        obs_channels = rollout["obs_channels"]
+        avail_weights = rollout["avail_weights"]
+        avail_tokens = rollout["avail_tokens"] if "avail_tokens" in rollout.keys() else None
+        avail_action_ids = rollout["avail_action_ids"] if "avail_action_ids" in rollout.keys() else None
+        if avail_action_ids is not None:
+            B, T, A = self._shape(avail_action_ids, (B, T, None), "avail_action_ids")
+        else:
+            assert avail_tokens is not None
+            B, T, A, _ = self._shape(avail_tokens, (B, T, None, None), "avail_tokens")
 
         decoded, _ = self._encode_history(
             flat_obs_tokens,
