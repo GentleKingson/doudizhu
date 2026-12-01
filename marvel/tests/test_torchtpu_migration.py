@@ -410,3 +410,78 @@ def test_yomi_static_dense_candidate_scoring_and_loss() -> None:
         mask = torch.tensor([1, 1, 0, 1], dtype = torch.long),
     )
     assert torch.isfinite(rtg_loss.loss)
+
+
+def test_gdrive_store_parses_plaintext_mutate_and_caches_folders(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from marvel.runtime.persistence import GDriveExperimentStore
+
+    calls: list[list[str]] = []
+    files: dict[str, dict[str, object]] = {}
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[:3] == ["gdrive", "readonly", "search"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout = json.dumps([{"id": "root_1", "name": "doudizhu"}]), stderr = ""
+            )
+        if cmd[:3] == ["gdrive", "readonly", "ls"]:
+            folder_id = cmd[3]
+            items = [f for f in files.values() if f.get("parent") == folder_id]
+            return subprocess.CompletedProcess(cmd, 0, stdout = json.dumps(items), stderr = "")
+        if cmd[:3] == ["gdrive", "mutate", "mkdir"]:
+            name = cmd[3]
+            parent = cmd[cmd.index("--parent") + 1]
+            fid = f"dir_{len(files) + 1}"
+            files[fid] = {"id": fid, "name": name, "parent": parent}
+            # Simulate actual `gdrive mutate mkdir --json` plain-text stdout
+            return subprocess.CompletedProcess(cmd, 0, stdout = f"Created folder: {name} (ID: {fid})\n", stderr = "")
+        if cmd[:3] == ["gdrive", "mutate", "upload"]:
+            local_p = Path(cmd[3])
+            parent = cmd[cmd.index("--parent") + 1]
+            fid = f"file_{len(files) + 1}"
+            files[fid] = {
+                "id": fid,
+                "name": local_p.name,
+                "parent": parent,
+                "size": str(local_p.stat().st_size),
+            }
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout = f"Uploaded: {local_p.name} (ID: {fid})\n", stderr = ""
+            )
+        if cmd[:3] == ["gdrive", "mutate", "update"]:
+            fid = cmd[3]
+            local_p = Path(cmd[4])
+            files[fid]["size"] = str(local_p.stat().st_size)
+            return subprocess.CompletedProcess(cmd, 0, stdout = f"Updated: {local_p.name} (ID: {fid})\n", stderr = "")
+        if cmd[:3] == ["gdrive", "readonly", "info"]:
+            fid = cmd[3]
+            return subprocess.CompletedProcess(cmd, 0, stdout = json.dumps(files[fid]), stderr = "")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    store = GDriveExperimentStore(root_folder_name = "doudizhu")
+    layout = store.create_experiment(experiment_id = "tpu_test_001")
+    assert layout.root_folder_id == "root_1"
+    assert layout.experiment_folder_id.startswith("dir_")
+
+    sample = tmp_path / "ckpt_1.pt"
+    sample.write_bytes(b"checkpoint-bytes-v1")
+    rec1 = store.upload_file_verified(sample, parent_id = layout.checkpoints_folder_id, allow_update_existing = False)
+    assert rec1["action"] == "uploaded"
+    assert rec1["size_bytes"] == len(b"checkpoint-bytes-v1")
+
+    # Immutable re-upload of identical content verifies without re-uploading
+    rec2 = store.upload_file_verified(sample, parent_id = layout.checkpoints_folder_id, allow_update_existing = False)
+    assert rec2["action"] == "already_verified"
+
+    # Mutable update preserves file ID and updates size
+    sample.write_bytes(b"checkpoint-bytes-v2-longer")
+    rec3 = store.upload_file_verified(sample, parent_id = layout.checkpoints_folder_id, allow_update_existing = True)
+    assert rec3["action"] == "updated"
+    assert rec3["file_id"] == rec1["file_id"]
+    assert rec3["size_bytes"] == len(b"checkpoint-bytes-v2-longer")
+
+    # Folder cache should prevent redundant `readonly ls` calls on the checkpoints folder
+    ls_ckpt_calls = [c for c in calls if c[:4] == ["gdrive", "readonly", "ls", layout.checkpoints_folder_id]]
+    assert len(ls_ckpt_calls) == 0

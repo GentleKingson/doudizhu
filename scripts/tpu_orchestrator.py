@@ -189,8 +189,28 @@ def sync_code_to_colab(session: str) -> None:
     )
 
 
-def setup_remote_tpu_env(session: str) -> None:
+def setup_remote_tpu_env(session: str, *, force: bool = False) -> None:
     """Install native TorchTPU (`torch_tpu`), deps, and build `nanopokerlib` on the Colab TPU VM."""
+    if not force:
+        probe = remote_bash(
+            session,
+            f"""
+            cd {REMOTE_REPO_DIR} && python3 - <<'PY'
+import torch, torch_tpu, nanopokerlib, marvel, tyro, tqdm
+from marvel.device import is_tpu_available, tpu_device_count
+assert is_tpu_available(), "TPU unavailable"
+print(f"ENV_READY torch={{torch.__version__}} torch_tpu={{getattr(torch_tpu, '__version__', 'installed')}} count={{tpu_device_count()}}")
+PY
+            """,
+            check = False,
+            timeout = 120,
+        )
+        if probe.returncode == 0 and "ENV_READY" in probe.stdout:
+            for line in probe.stdout.splitlines():
+                if "ENV_READY" in line:
+                    print(f"[Setup] {line} (skipping reinstall)")
+            return
+
     print(f"[Setup] Configuring TorchTPU environment and building nanopokerlib on '{session}'...")
     proc = remote_bash(
         session,
@@ -380,6 +400,18 @@ print("MANIFEST_PROBE:" + json.dumps(res))
     uploaded_ckpts: dict[str, Any] = manifest.setdefault("checkpoints", {})
     uploaded_logs: dict[str, Any] = manifest.setdefault("logs", {})
     uploaded_evals: dict[str, Any] = manifest.setdefault("evals", {})
+    changed = False
+
+    def _upload_if_changed(local_dst: Path, prev_rec: dict[str, Any] | None, *, parent_id: str) -> tuple[dict[str, Any], bool]:
+        cur_hash = compute_file_hashes(local_dst)["sha256"]
+        if prev_rec is not None and prev_rec.get("sha256") == cur_hash:
+            return prev_rec, False
+        rec = drive_store.upload_file_verified(
+            local_dst,
+            parent_id = parent_id,
+            allow_update_existing = True,
+        )
+        return rec, True
 
     # 1. Immutable checkpoints (*.pt)
     for fname in remote_files["checkpoints"]:
@@ -392,51 +424,65 @@ print("MANIFEST_PROBE:" + json.dumps(res))
                 allow_update_existing = False,
             )
             uploaded_ckpts[fname] = rec
+            changed = True
             print(f"[Drive] Verified checkpoint upload: {fname} (id={rec['file_id']}, sha256={rec['sha256'][:12]}...)")
         elif fname == "latest_checkpoint.json":
             local_dst = local_stage_dir / "checkpoints" / fname
             colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
-            rec = drive_store.upload_file_verified(
-                local_dst,
-                parent_id = layout.checkpoints_folder_id,
-                allow_update_existing = True,
-            )
-            uploaded_logs[f"checkpoints/{fname}"] = rec
+            key = f"checkpoints/{fname}"
+            rec, did_up = _upload_if_changed(local_dst, uploaded_logs.get(key), parent_id = layout.checkpoints_folder_id)
+            uploaded_logs[key] = rec
+            changed = changed or did_up
 
     # 2. Root logs/configs (metrics.csv, config.json, train.log, etc.)
     for fname in remote_files["root"]:
+        if fname == "exit_code.txt":
+            continue
         local_dst = local_stage_dir / "logs" / fname
         colab_download_file(session, f"{remote_run_dir}/{fname}", local_dst)
-        rec = drive_store.upload_file_verified(
-            local_dst,
-            parent_id = layout.logs_folder_id,
-            allow_update_existing = True,
-        )
+        rec, did_up = _upload_if_changed(local_dst, uploaded_logs.get(fname), parent_id = layout.logs_folder_id)
         uploaded_logs[fname] = rec
+        changed = changed or did_up
 
     # 3. Eval results
     for fname in remote_files["evals"]:
         local_dst = local_stage_dir / "evals" / fname
         colab_download_file(session, f"{remote_run_dir}/evals/{fname}", local_dst)
-        rec = drive_store.upload_file_verified(
-            local_dst,
-            parent_id = layout.evals_folder_id,
+        rec, did_up = _upload_if_changed(local_dst, uploaded_evals.get(fname), parent_id = layout.evals_folder_id)
+        uploaded_evals[fname] = rec
+        changed = changed or did_up
+
+    if changed or not manifest.get("experiment_folder_id"):
+        manifest["experiment_id"] = layout.experiment_id
+        manifest["experiment_folder_id"] = layout.experiment_folder_id
+        manifest["checkpoints_folder_id"] = layout.checkpoints_folder_id
+        manifest["updated_at_unix"] = time.time()
+        manifest_path = local_stage_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent = 2) + "\n", encoding = "utf-8")
+        drive_store.upload_file_verified(
+            manifest_path,
+            parent_id = layout.experiment_folder_id,
             allow_update_existing = True,
         )
-        uploaded_evals[fname] = rec
-
-    manifest["experiment_id"] = layout.experiment_id
-    manifest["experiment_folder_id"] = layout.experiment_folder_id
-    manifest["checkpoints_folder_id"] = layout.checkpoints_folder_id
-    manifest["updated_at_unix"] = time.time()
-    manifest_path = local_stage_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent = 2) + "\n", encoding = "utf-8")
-    drive_store.upload_file_verified(
-        manifest_path,
-        parent_id = layout.experiment_folder_id,
-        allow_update_existing = True,
-    )
     return manifest
+
+
+def load_drive_manifest(
+    *,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+    layout: DriveExperimentLayout,
+) -> dict[str, Any]:
+    """Load existing ``manifest.json`` from Google Drive if present."""
+    manifest_item = next(
+        (i for i in drive_store.list_folder(layout.experiment_folder_id) if i.get("name") == "manifest.json"),
+        None,
+    )
+    if manifest_item is None:
+        return {}
+    local_manifest = local_stage_dir / "manifest_restored.json"
+    drive_store.download_file_verified(str(manifest_item["id"]), out_path = local_manifest)
+    return json.loads(local_manifest.read_text(encoding = "utf-8"))
 
 
 def restore_latest_checkpoint_from_drive(
@@ -528,9 +574,11 @@ def run_resilient_training(
     sync_interval_sec: int = 120,
     max_rebuilds: int = 3,
     stop_when_done: bool = False,
+    root_folder_id: str | None = None,
+    force_setup: bool = False,
 ) -> dict[str, Any]:
     """Run training on Colab TPU with periodic Drive sync and automatic session rebuild on interruption."""
-    drive_store = GDriveExperimentStore(root_folder_name = "doudizhu")
+    drive_store = GDriveExperimentStore(root_folder_name = "doudizhu", root_folder_id = root_folder_id)
     if experiment_id:
         try:
             layout = drive_store.open_experiment(experiment_id)
@@ -539,18 +587,27 @@ def run_resilient_training(
             layout = drive_store.create_experiment(experiment_id = experiment_id)
             print(f"[Drive] Created experiment '{layout.experiment_id}' (id={layout.experiment_folder_id}).")
     else:
-        layout = drive_store.create_experiment(prefix = "tpu_v6e1_exp", label = label)
+        layout = drive_store.create_experiment(prefix = f"tpu_{tpu_type}_exp", label = label)
         print(f"[Drive] Created new versioned experiment '{layout.experiment_id}' (id={layout.experiment_folder_id}).")
 
     remote_run_dir = f"{REMOTE_RUNS_ROOT}/{layout.experiment_id}"
     local_stage_dir = REPO_ROOT / "runs" / "drive_stage" / layout.experiment_id
     local_stage_dir.mkdir(parents = True, exist_ok = True)
-    manifest: dict[str, Any] = {}
+    manifest: dict[str, Any] = load_drive_manifest(
+        local_stage_dir = local_stage_dir,
+        drive_store = drive_store,
+        layout = layout,
+    )
+    if manifest:
+        print(
+            f"[Drive] Loaded existing manifest with {len(manifest.get('checkpoints', {}))} checkpoint(s) "
+            f"for '{layout.experiment_id}'."
+        )
 
     for rebuild_idx in range(max_rebuilds + 1):
         ensure_tpu_session(session, tpu_type = tpu_type)
         sync_code_to_colab(session)
-        setup_remote_tpu_env(session)
+        setup_remote_tpu_env(session, force = force_setup)
 
         restored = restore_latest_checkpoint_from_drive(
             session = session,
@@ -563,8 +620,19 @@ def run_resilient_training(
         if restored is not None:
             remote_ckpt_path, restored_iter = restored
             print(f"[Train] Resuming '{layout.experiment_id}' from Drive checkpoint iter={restored_iter}")
-            effective_args = [a for a in effective_args if not a.startswith("--resume-from")]
-            effective_args.extend(["--resume-from", remote_ckpt_path])
+            cleaned_args: list[str] = []
+            skip_next = False
+            for arg in effective_args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg == "--resume-from":
+                    skip_next = True
+                    continue
+                if arg.startswith("--resume-from="):
+                    continue
+                cleaned_args.append(arg)
+            effective_args = cleaned_args + ["--resume-from", remote_ckpt_path]
 
         args_str = " ".join(shlex.quote(a) for a in effective_args)
         # Save exact command/config metadata locally and on remote VM
@@ -608,8 +676,10 @@ def run_resilient_training(
         print(f"[Train] Launched remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
 
         # Poll remote training health and sync new checkpoints to Google Drive
+        last_drive_sync = time.time()
+        poll_sleep = max(10, min(sync_interval_sec, 30))
         while True:
-            time.sleep(min(sync_interval_sec, 30))
+            time.sleep(poll_sleep)
             if not session_is_alive(session):
                 print(f"[Recovery] Session '{session}' disconnected! Triggering rebuild {rebuild_idx + 1}/{max_rebuilds}...")
                 break
@@ -617,7 +687,7 @@ def run_resilient_training(
             status_proc = remote_exec_py(
                 session,
                 f"""
-import os
+import json, os
 from pathlib import Path
 ec = Path({remote_run_dir!r}) / "exit_code.txt"
 alive = False
@@ -629,6 +699,9 @@ except OSError:
 print(f"ALIVE={{alive}}")
 if ec.exists():
     print(f"EXIT_CODE={{ec.read_text().strip()}}")
+ckpt_dir = Path({remote_run_dir!r}) / "checkpoints"
+ckpts = sorted(p.name for p in ckpt_dir.iterdir() if p.is_file() and p.name.endswith('.pt')) if ckpt_dir.exists() else []
+print("REMOTE_CKPTS:" + json.dumps(ckpts))
 log_p = Path({remote_run_dir!r}) / "train.log"
 if log_p.exists():
     lines = log_p.read_text(errors='replace').splitlines()[-12:]
@@ -643,22 +716,30 @@ if log_p.exists():
                 break
 
             out = status_proc.stdout
-            print(out.strip())
-            manifest = pull_and_sync_experiment_to_drive(
-                session = session,
-                remote_run_dir = remote_run_dir,
-                local_stage_dir = local_stage_dir,
-                drive_store = drive_store,
-                layout = layout,
-                manifest = manifest,
-            )
+            print(out.strip(), flush = True)
             exit_code = None
             alive = False
+            remote_ckpts: list[str] = []
             for line in out.splitlines():
                 if line.startswith("ALIVE="):
                     alive = line.split("=", 1)[1].strip() == "True"
-                if line.startswith("EXIT_CODE="):
+                elif line.startswith("EXIT_CODE="):
                     exit_code = int(line.split("=", 1)[1].strip())
+                elif line.startswith("REMOTE_CKPTS:"):
+                    remote_ckpts = json.loads(line[len("REMOTE_CKPTS:") :])
+
+            has_new_ckpt = any(c not in manifest.get("checkpoints", {}) for c in remote_ckpts)
+            due_for_sync = (time.time() - last_drive_sync) >= sync_interval_sec
+            if has_new_ckpt or due_for_sync or exit_code is not None or not alive:
+                manifest = pull_and_sync_experiment_to_drive(
+                    session = session,
+                    remote_run_dir = remote_run_dir,
+                    local_stage_dir = local_stage_dir,
+                    drive_store = drive_store,
+                    layout = layout,
+                    manifest = manifest,
+                )
+                last_drive_sync = time.time()
 
             if exit_code is not None:
                 if exit_code == 0:
@@ -686,15 +767,18 @@ def main() -> None:
 
     p_sync = sub.add_parser("sync-setup")
     p_sync.add_argument("-s", "--session", default = "doudizhu-tpu")
+    p_sync.add_argument("--force", action = "store_true")
 
     p_train = sub.add_parser("train")
     p_train.add_argument("-s", "--session", default = "doudizhu-tpu")
     p_train.add_argument("--tpu", default = "v6e1")
     p_train.add_argument("--experiment-id", default = None)
     p_train.add_argument("--label", default = "vrpo")
-    p_train.add_argument("--sync-interval-sec", type = int, default = 60)
+    p_train.add_argument("--sync-interval-sec", type = int, default = 120)
     p_train.add_argument("--max-rebuilds", type = int, default = 3)
     p_train.add_argument("--stop-when-done", action = "store_true")
+    p_train.add_argument("--root-folder-id", default = None)
+    p_train.add_argument("--force-setup", action = "store_true")
     p_train.add_argument("train_args", nargs = argparse.REMAINDER)
 
     p_stop = sub.add_parser("stop")
@@ -705,7 +789,7 @@ def main() -> None:
         ensure_tpu_session(args.session, tpu_type = args.tpu)
     elif args.cmd == "sync-setup":
         sync_code_to_colab(args.session)
-        setup_remote_tpu_env(args.session)
+        setup_remote_tpu_env(args.session, force = args.force)
     elif args.cmd == "train":
         extra = list(args.train_args)
         if extra and extra[0] == "--":
@@ -719,6 +803,8 @@ def main() -> None:
             sync_interval_sec = args.sync_interval_sec,
             max_rebuilds = args.max_rebuilds,
             stop_when_done = args.stop_when_done,
+            root_folder_id = args.root_folder_id,
+            force_setup = args.force_setup,
         )
     elif args.cmd == "stop":
         run_colab(["stop", "-s", args.session], check = False)

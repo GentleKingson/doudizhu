@@ -138,29 +138,73 @@ class GDriveExperimentStore:
     def __init__(self, *, root_folder_name: str = "doudizhu", root_folder_id: str | None = None) -> None:
         self.root_folder_name = str(root_folder_name)
         self._root_folder_id = root_folder_id
+        self._folder_cache: dict[str, dict[str, dict[str, Any]]] = {}
 
     @staticmethod
-    def _run_gdrive(args: list[str], *, expect_json: bool = True) -> Any:
+    def _parse_stdout(text: str) -> Any:
+        stripped = text.strip()
+        if not stripped:
+            return {}
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            # `gdrive mutate mkdir/upload/update` may emit plain text even with `--json`, e.g.:
+            #   Created folder: checkpoints (ID: 13ZkM3u7dVAH9-2L-T7fKGP6ctnaGYBPR)
+            #   Uploaded: ckpt_3.pt (ID: 1u1jv5ZaSyne0mjatlmbBgZQaJzH__di-)
+            id_match = re.search(r"\(ID:\s*([A-Za-z0-9_-]+)\)", stripped)
+            if id_match is not None:
+                return {"id": id_match.group(1), "raw": stripped}
+            return {"raw": stripped}
+
+    @staticmethod
+    def _run_gdrive(args: list[str], *, expect_json: bool = True, max_retries: int = 6) -> Any:
+        import time as _time
+
         cmd = ["gdrive", *args]
         if expect_json and "--json" not in cmd:
             cmd.append("--json")
-        proc = subprocess.run(
-            cmd,
-            capture_output = True,
-            text = True,
-            check = False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"gdrive command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
-                f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+        last_proc = None
+        for attempt in range(max_retries + 1):
+            proc = subprocess.run(
+                cmd,
+                capture_output = True,
+                text = True,
+                check = False,
             )
-        if not expect_json:
-            return proc.stdout.strip()
-        text = proc.stdout.strip()
-        if not text:
-            return {}
-        return json.loads(text)
+            last_proc = proc
+            if proc.returncode == 0:
+                if not expect_json:
+                    return proc.stdout.strip()
+                return GDriveExperimentStore._parse_stdout(proc.stdout)
+            err_lower = (proc.stderr + " " + proc.stdout).lower()
+            transient = any(
+                tok in err_lower
+                for tok in (
+                    "ratelimitexceeded",
+                    "rate_limit_exceeded",
+                    "quota exceeded",
+                    "429",
+                    "500",
+                    "502",
+                    "503",
+                    "backenderror",
+                )
+            )
+            if transient and attempt < max_retries:
+                delay = min(65.0, 5.0 * (2**attempt))
+                print(
+                    f"[Drive] Transient API error (attempt {attempt + 1}/{max_retries + 1}); "
+                    f"retrying in {delay:.0f}s...",
+                    flush = True,
+                )
+                _time.sleep(delay)
+                continue
+            break
+        assert last_proc is not None
+        raise RuntimeError(
+            f"gdrive command failed (rc={last_proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout: {last_proc.stdout}\nstderr: {last_proc.stderr}"
+        )
 
     @staticmethod
     def _extract_items(payload: Any) -> list[dict[str, Any]]:
@@ -193,15 +237,19 @@ class GDriveExperimentStore:
         self._root_folder_id = str(created_items[0]["id"])
         return self._root_folder_id
 
-    def list_folder(self, folder_id: str) -> list[dict[str, Any]]:
+    def list_folder(self, folder_id: str, *, refresh: bool = False) -> list[dict[str, Any]]:
+        if not refresh and folder_id in self._folder_cache:
+            return list(self._folder_cache[folder_id].values())
         res = self._run_gdrive(["readonly", "ls", folder_id, "--max", "0"])
-        return self._extract_items(res)
+        items = [item for item in self._extract_items(res) if not item.get("trashed", False)]
+        self._folder_cache[folder_id] = {str(item.get("name", "")): item for item in items if item.get("name")}
+        return items
 
-    def _find_child(self, parent_id: str, name: str) -> dict[str, Any] | None:
-        for item in self.list_folder(parent_id):
-            if str(item.get("name", "")) == name and not item.get("trashed", False):
-                return item
-        return None
+    def _find_child(self, parent_id: str, name: str, *, refresh: bool = False) -> dict[str, Any] | None:
+        if not refresh and parent_id in self._folder_cache:
+            return self._folder_cache[parent_id].get(name)
+        self.list_folder(parent_id, refresh = True)
+        return self._folder_cache.get(parent_id, {}).get(name)
 
     def ensure_subfolder(self, parent_id: str, name: str) -> str:
         existing = self._find_child(parent_id, name)
@@ -211,7 +259,10 @@ class GDriveExperimentStore:
         items = self._extract_items(res)
         if not items or "id" not in items[0]:
             raise RuntimeError(f"Failed to create Drive folder '{name}' under {parent_id}: {res}")
-        return str(items[0]["id"])
+        folder_id = str(items[0]["id"])
+        self._folder_cache.setdefault(parent_id, {})[name] = {"id": folder_id, "name": name}
+        self._folder_cache.setdefault(folder_id, {})
+        return folder_id
 
     def next_experiment_id(self, *, prefix: str = "tpu_v6e1_exp", label: str = "") -> str:
         root_id = self.resolve_root_folder()
@@ -315,6 +366,7 @@ class GDriveExperimentStore:
             if not items or "id" not in items[0]:
                 raise RuntimeError(f"Unexpected upload response for {path.name}: {res}")
             file_id = str(items[0]["id"])
+            self._folder_cache.setdefault(parent_id, {})[path.name] = {"id": file_id, "name": path.name}
             action = "uploaded"
 
         info = self.get_file_info(file_id)
