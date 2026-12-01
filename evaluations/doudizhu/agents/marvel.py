@@ -92,8 +92,17 @@ def _policy_factory(
     search_floor: int | None = None,
 ):
     resolved_device = str(device).strip() or DEFAULT_MARVEL_AGENT.device
-    if resolved_device == "cuda" and not torch.cuda.is_available():
-        resolved_device = "cpu"
+    if resolved_device.lower() == "tpu" or resolved_device.lower().startswith("tpu:"):
+        from marvel.device import import_tpu_if_available, is_tpu_available
+        import_tpu_if_available()
+        if not is_tpu_available():
+            resolved_device = "cuda" if torch.cuda.is_available() else "cpu"
+    elif resolved_device == "cuda" and not torch.cuda.is_available():
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and callable(getattr(tpu_mod, "is_available", None)) and tpu_mod.is_available():
+            resolved_device = "tpu"
+        else:
+            resolved_device = "cpu"
 
     device_obj = torch.device(resolved_device)
     validate_temperature(action_temp, name = "action_temp")

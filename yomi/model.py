@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from marvel.device import is_tpu_device, parse_amp_dtype
 from marvel.model.base import BaseMarvelModule, ResGatedMLP, _dynamo_disable
 from marvel.model.trainable import TrainableModule
 from marvel.optim.common import MultiOptimizer
@@ -204,12 +205,14 @@ class BeliefDecoderConcat(nn.Module):
             raise RuntimeError("No trainable parameters found for optimizer construction.")
 
         if optimizer.use_muon and wd_params:
+            muon_cast = parse_amp_dtype(getattr(optimizer, "muon_cast_dtype", "fp32")) or torch.float32
             muon = Muon(
                 wd_params,
                 lr = float(lr),
                 momentum = float(optimizer.muon_beta1),
                 weight_decay = float(optimizer.weight_decay),
                 adamw_beta1_for_rms_match = float(optimizer.adam_beta1),
+                cast_dtype = muon_cast,
             )
             if not no_wd_params:
                 return muon
@@ -273,7 +276,6 @@ class BeliefDecoderConcat(nn.Module):
         encoded_full[row_idx, cand_idx] = encoded_sel
         return encoded_full
 
-    @_dynamo_disable()
     def score_candidates(
         self,
         *,
@@ -313,10 +315,20 @@ class BeliefDecoderConcat(nn.Module):
         batch_size, rows, num_candidates, row_width = candidate_tokens.shape
         flat_tokens = candidate_tokens.reshape(batch_size * rows, num_candidates, row_width)
         flat_mask = candidate_valid.to(dtype = torch.bool).reshape(batch_size * rows, num_candidates)
-        encoded_flat = self._encode_sparse_candidates_eager(
-            flat_tokens = flat_tokens,
-            flat_mask = flat_mask,
-        )
+        if is_tpu_device(belief_hidden.device) or num_candidates <= 4:
+            # Dense static-shape candidate encoding avoids .nonzero() graph breaks on TPU
+            # (DouDiZhu has MAX_BELIEF_CANDIDATES=2, making dense both faster and static-shape).
+            token_embeds = self.belief_out_embed(flat_tokens.to(dtype = torch.long)).sum(dim = -2)
+            token_embeds = token_embeds * flat_mask.unsqueeze(-1).to(dtype = token_embeds.dtype)
+            encoded_flat = self.belief_out_mlp(
+                token_embeds.reshape(batch_size * rows * num_candidates, token_embeds.shape[-1])
+            ).reshape(batch_size * rows, num_candidates, -1)
+            encoded_flat = encoded_flat * flat_mask.unsqueeze(-1).to(dtype = encoded_flat.dtype)
+        else:
+            encoded_flat = self._encode_sparse_candidates_eager(
+                flat_tokens = flat_tokens,
+                flat_mask = flat_mask,
+            )
         candidate_hidden = encoded_flat.reshape(
             batch_size,
             rows,

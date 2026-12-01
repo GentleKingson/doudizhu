@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from marvel.config import TrainConfig
+from marvel.device import import_tpu_if_available, is_tpu_device, seed_device
 
 # NOTE: keep this module light on training dependencies; avoid importing training.* here.
 
@@ -36,9 +37,7 @@ def set_global_seed(seed: int, *, offset: int = 0) -> None:
     seed = int(seed) + int(offset)
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    seed_device(seed)
 
 
 def configure_torch(cfg: TrainConfig, *, log: Callable[[str], None] | None = None) -> None:
@@ -50,27 +49,35 @@ def configure_torch(cfg: TrainConfig, *, log: Callable[[str], None] | None = Non
     if log is None:
         log = print
 
+    raw_device = getattr(cfg, "device", "cpu")
+    if is_tpu_device(raw_device):
+        import_tpu_if_available()
+
     deterministic = bool(getattr(cfg, "deterministic", False))
     disable_tf32 = bool(getattr(cfg, "deterministic_disable_tf32", False))
 
     # Match the previous default behaviour (fast matmuls) unless determinism requests otherwise.
     if deterministic and disable_tf32:
         torch.set_float32_matmul_precision("highest")
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = False
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.allow_tf32 = False
     else:
         torch.set_float32_matmul_precision("high")
-        torch.backends.cuda.matmul.allow_tf32 = True
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = True
 
     if not deterministic:
         return
 
     torch.use_deterministic_algorithms(True)
 
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
 
-    device_type = torch.device(getattr(cfg, "device", "cpu")).type
+    device_type = torch.device(raw_device).type if str(raw_device).lower() != "auto" else "cpu"
     if device_type == "cuda" and os.environ.get("CUBLAS_WORKSPACE_CONFIG") is None:
         raise RuntimeError(
             "Deterministic mode on CUDA requires `CUBLAS_WORKSPACE_CONFIG` to be set before "

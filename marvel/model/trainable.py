@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 import torch.nn as nn
+from marvel.device import parse_amp_dtype
 from marvel.optim.common import MultiOptimizer
 from marvel.optim.muon import Muon
 
@@ -70,12 +71,14 @@ class TrainableModule(nn.Module):
         wd_params, no_wd_params, wd_names = self._group_params_for_wd()
         self._wd_param_names = tuple(wd_names)
         if optimizer.use_muon and wd_params:
+            muon_cast = parse_amp_dtype(getattr(optimizer, "muon_cast_dtype", "fp32")) or torch.float32
             muon = Muon(
                 wd_params,
                 lr = lr,
                 momentum = optimizer.muon_beta1,
                 weight_decay = optimizer.weight_decay,
                 adamw_beta1_for_rms_match = optimizer.adam_beta1,
+                cast_dtype = muon_cast,
             )
             if not no_wd_params:
                 return muon

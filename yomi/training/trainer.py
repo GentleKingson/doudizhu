@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from marvel.device import import_tpu_if_available
 from marvel.optim.common import apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
 from marvel.training.trainer import AlgorithmTrainer
@@ -12,8 +13,10 @@ from yomi.training.step import compute_batch_metrics, run_training_step
 from yomi.training.workflow import YomiTrainingWorkflow
 
 
+import_tpu_if_available()
 torch.set_float32_matmul_precision("high")
-torch.backends.cuda.matmul.allow_tf32 = True
+if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+    torch.backends.cuda.matmul.allow_tf32 = True
 
 
 class BeliefTrainer(AlgorithmTrainer):
@@ -97,6 +100,7 @@ class BeliefTrainer(AlgorithmTrainer):
                     pad_token = pad_token,
                     grad_max_norm = float(self.cfg.optimizer.grad_max_norm),
                     reward_to_go_loss_weight = float(self.cfg.reward_to_go_loss_weight),
+                    amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
                 )
 
                 batch_n = int(batch.batch_size[0])
@@ -160,6 +164,7 @@ class BeliefTrainer(AlgorithmTrainer):
                         batch = validation_batch,
                         pad_token = pad_token,
                         reward_to_go_loss_weight = float(self.cfg.reward_to_go_loss_weight),
+                        amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
                     )
                     validation_batch_n = int(validation_batch.batch_size[0])
                     total_validation_rows = int(runtime.reduce_sum(validation_batch_n) or 0)

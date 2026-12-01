@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import torch
 
+from marvel.device import autocast_context, is_tpu_device
 from marvel.model.tensordict import TensorDict
 from marvel.optim.common import MultiOptimizer
 
@@ -63,23 +64,28 @@ def _compute_loss_output_from_batch(
     batch: TensorDict,
     pad_token: int,
     reward_to_go_loss_weight: float,
+    amp_dtype: str | torch.dtype | None = None,
 ) -> dict[str, torch.Tensor | int | None]:
     reward_weight = float(reward_to_go_loss_weight)
     if reward_weight < 0.0:
         raise RuntimeError(f"reward_to_go_loss_weight must be non-negative, got {reward_weight}.")
 
-    _mark_model_batch_axis_dynamic(batch)
+    device = batch["obs_prefix_tokens"].device
+    if not is_tpu_device(device):
+        _mark_model_batch_axis_dynamic(batch)
     reward_to_go_input_tokens = _build_reward_to_go_input_tokens(batch = batch, pad_token = int(pad_token))
-    _mark_batch_axis_dynamic(reward_to_go_input_tokens)
-    out = model(
-        obs_prefix_tokens = batch["obs_prefix_tokens"],
-        obs_prefix_mask = batch["obs_prefix_mask"],
-        state_channels = batch["state_channels"],
-        belief_input_tokens = batch["belief_input_tokens"],
-        candidate_tokens = batch["candidate_tokens"],
-        candidate_valid = batch["candidate_valid"],
-        reward_to_go_input_tokens = reward_to_go_input_tokens,
-    )
+    if not is_tpu_device(device):
+        _mark_batch_axis_dynamic(reward_to_go_input_tokens)
+    with autocast_context(device, amp_dtype = amp_dtype):
+        out = model(
+            obs_prefix_tokens = batch["obs_prefix_tokens"],
+            obs_prefix_mask = batch["obs_prefix_mask"],
+            state_channels = batch["state_channels"],
+            belief_input_tokens = batch["belief_input_tokens"],
+            candidate_tokens = batch["candidate_tokens"],
+            candidate_valid = batch["candidate_valid"],
+            reward_to_go_input_tokens = reward_to_go_input_tokens,
+        )
 
     row_has_tokens = batch["belief_target_tokens"][:, :, 0] != int(pad_token)
     target_mask_bool = batch["belief_target_mask"].to(dtype = torch.bool)
@@ -95,7 +101,7 @@ def _compute_loss_output_from_batch(
         raise RuntimeError("belief_target_index must be -1 for inactive belief rows.")
 
     belief_loss = masked_belief_candidate_nll(
-        logits = out.logits,
+        logits = out.logits.float(),
         target_index = target_index,
         target_mask = batch["belief_target_mask"],
         candidate_valid = batch["candidate_valid"],
@@ -158,6 +164,7 @@ def compute_batch_metrics(
     batch: TensorDict,
     pad_token: int,
     reward_to_go_loss_weight: float = 1.0,
+    amp_dtype: str | torch.dtype | None = None,
 ) -> dict[str, float]:
     batch = batch.to(next(model.parameters()).device)
     if int(batch.batch_size[0]) <= 0:
@@ -171,6 +178,7 @@ def compute_batch_metrics(
             batch = batch,
             pad_token = pad_token,
             reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+            amp_dtype = amp_dtype,
         )
     if was_training:
         model.train()
@@ -185,6 +193,7 @@ def run_training_step(
     pad_token: int,
     grad_max_norm: float,
     reward_to_go_loss_weight: float = 1.0,
+    amp_dtype: str | torch.dtype | None = None,
 ) -> dict[str, float]:
     batch = batch.to(next(model.parameters()).device)
     model.train()
@@ -198,6 +207,7 @@ def run_training_step(
         batch = batch,
         pad_token = pad_token,
         reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+        amp_dtype = amp_dtype,
     )
     loss_tensor = loss_out["loss"]
     if not isinstance(loss_tensor, torch.Tensor):

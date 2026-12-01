@@ -3,11 +3,14 @@ import torch
 import tyro
 
 from marvel.config import TrainConfig
+from marvel.device import import_tpu_if_available
 from marvel.training import registry
 from marvel.utils import configure_torch
 
+import_tpu_if_available()
 torch.set_float32_matmul_precision("high")
-torch.backends.cuda.matmul.allow_tf32 = True
+if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+    torch.backends.cuda.matmul.allow_tf32 = True
 
 
 def main() -> None:

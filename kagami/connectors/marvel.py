@@ -17,6 +17,7 @@ from kagami.core.types import (
     policy_action_prob_batch_from_rows,
     policy_action_prob_row_from_batch,
 )
+from marvel.device import resolve_device
 from marvel.model import Agent
 from marvel.model.tensordict import TensorDict
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
@@ -60,9 +61,7 @@ class MarvelModel(PolicyModel):
         if not resolved_checkpoint.exists():
             raise FileNotFoundError(f"Checkpoint not found: {resolved_checkpoint}")
 
-        device_obj = torch.device(str(device))
-        if device_obj.type == "cuda" and not torch.cuda.is_available():
-            device_obj = torch.device("cpu")
+        device_obj = resolve_device(device, allow_fallback = True)
 
         agent = CheckpointManager.load_model_from_checkpoint(
             resolved_checkpoint,

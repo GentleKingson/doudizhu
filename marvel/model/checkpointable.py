@@ -6,12 +6,21 @@ from typing import Any, Mapping
 import torch
 import torch.nn as nn
 
+from marvel.device import is_tpu_device, move_state_to_cpu, move_state_to_device
+
 
 def load_checkpoint_payload_file(
     checkpoint_path: str | Path,
     *,
     device: torch.device,
 ) -> Mapping[str, Any]:
+    if is_tpu_device(device):
+        # Load onto CPU first to stay immune to device-tag deserialization edge cases on TPU,
+        # then move tensors cleanly to the target TPU device.
+        checkpoint = torch.load(str(checkpoint_path), map_location = torch.device("cpu"))
+        if not isinstance(checkpoint, Mapping):
+            raise TypeError(f"Expected checkpoint payload to be a mapping, got {type(checkpoint)}.")
+        return move_state_to_device(dict(checkpoint), device)
     checkpoint = torch.load(str(checkpoint_path), map_location = device)
     if not isinstance(checkpoint, Mapping):
         raise TypeError(f"Expected checkpoint payload to be a mapping, got {type(checkpoint)}.")
@@ -24,7 +33,11 @@ def save_checkpoint_payload_file(
 ) -> Path:
     path = Path(checkpoint_path)
     path.parent.mkdir(parents = True, exist_ok = True)
-    torch.save(dict(checkpoint), str(path))
+    # Persist portable CPU tensors so checkpoints load identically on CPU, CUDA, and TPU.
+    cpu_payload = move_state_to_cpu(dict(checkpoint))
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(cpu_payload, str(tmp_path))
+    tmp_path.replace(path)
     return path
 
 

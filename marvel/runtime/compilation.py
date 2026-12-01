@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 
 from marvel.config import TrainConfig
+from marvel.device import default_compile_backend, is_tpu_device
 
 
 LogFn = Callable[[str], None]
@@ -22,8 +23,18 @@ class TorchCompileSettings:
     @classmethod
     def from_cfg(cls, cfg: TrainConfig) -> TorchCompileSettings:
         enabled = bool(getattr(cfg, "use_compile", False))
-        backend = str(getattr(cfg, "compile_backend", "inductor") or "inductor")
+        device = getattr(cfg, "device", None)
+        raw_backend = str(getattr(cfg, "compile_backend", "auto") or "auto").strip()
+        if raw_backend.lower() == "auto":
+            backend = default_compile_backend(device)
+        elif raw_backend.lower() == "inductor" and is_tpu_device(device):
+            backend = "tpu"
+        else:
+            backend = raw_backend
         dynamic_shapes = bool(getattr(cfg, "compile_dynamic_shapes", False))
+        if is_tpu_device(device) and backend == "tpu":
+            # Static shapes are critical for avoiding OpenXLA recompilations on TPU.
+            dynamic_shapes = False
         return cls(
             enabled = enabled,
             backend = backend,

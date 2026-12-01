@@ -135,12 +135,13 @@ def masked_reward_to_go_huber(
         reduction = "none",
         delta = float(delta),
     )
-    active_diff = diff[active]
+    active_f = active.to(dtype = torch.float32)
+    denom = active_f.sum().clamp(min = 1.0)
     return RewardToGoLoss(
-        loss = torch.mean(per_sequence_loss[active]),
-        per_sequence_loss = per_sequence_loss * active.to(dtype = per_sequence_loss.dtype),
+        loss = (per_sequence_loss * active_f).sum() / denom,
+        per_sequence_loss = per_sequence_loss * active_f,
         active_mask = active,
-        mae = torch.mean(active_diff.abs()),
+        mae = (diff.abs() * active_f).sum() / denom,
         num_active = num_active,
     )
 

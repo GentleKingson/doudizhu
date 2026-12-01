@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 from marvel.config import OptimizerConfig, TrainConfig as MarvelTrainConfig
+from marvel.device import default_device
 from marvel.game_identity import (
     resolve_nanopokerlib_game_identifier,
     resolve_nanopokerlib_game_module,
@@ -38,7 +39,7 @@ class TrainConfig:
     project_name: str = "yomi"
     run_name: str | None = None
     game_name: str = "doudizhu"
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = field(default_factory = default_device)
     seed: int = 0
 
     resume_from: str | None = None
@@ -64,8 +65,9 @@ class TrainConfig:
     optimizer: OptimizerConfig = field(default_factory = OptimizerConfig)
 
     use_compile: bool = True
-    compile_backend: str = "inductor"
+    compile_backend: str = "auto"
     compile_dynamic_shapes: bool = True
+    amp_dtype: str = "none"
 
     logging_dir: str = ""
     model: ModelConfig = field(default_factory = ModelConfig)

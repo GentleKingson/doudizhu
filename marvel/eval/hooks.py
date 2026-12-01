@@ -9,6 +9,8 @@ import torch
 import torch.distributed as dist
 
 from marvel.config import TrainConfig, deserialize_train_config
+from marvel.device import move_state_to_cpu
+from marvel.model.checkpointable import load_checkpoint_payload_file
 from marvel.runtime.distributed import DistributedContext
 from marvel.runtime.intervals import IntervalTimer
 from marvel.utils import unwrap_distributed_module
@@ -107,11 +109,13 @@ def _save_eval_checkpoint(
         "iteration": iteration,
         "total_env_steps": int(total_env_steps) if total_env_steps is not None else None,
         "total_game_steps": int(total_game_steps) if total_game_steps is not None else None,
-        "agent_state_dict": agent_model.state_dict(),
+        "agent_state_dict": move_state_to_cpu(agent_model.state_dict()),
         "train_config": asdict(cfg),
     }
     ckpt_path = checkpoint_dir / f"eval_ckpt_{iteration}.pt"
-    torch.save(ckpt, ckpt_path)
+    tmp_path = ckpt_path.with_suffix(ckpt_path.suffix + ".tmp")
+    torch.save(ckpt, tmp_path)
+    tmp_path.replace(ckpt_path)
     return ckpt_path
 
 
@@ -240,7 +244,7 @@ def evaluate_checkpoint(
     device: torch.device,
     routines: Sequence[str] | None = None,
 ) -> EvaluationResult:
-    checkpoint = torch.load(str(checkpoint_path), map_location = device)
+    checkpoint = load_checkpoint_payload_file(checkpoint_path, device = device)
     cfg_payload = checkpoint.get("train_config")
     checkpoint_cfg = deserialize_train_config(cfg_payload) if cfg_payload is not None else None
     resolved_cfg = cfg or checkpoint_cfg

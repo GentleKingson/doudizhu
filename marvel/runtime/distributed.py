@@ -10,6 +10,8 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from marvel.device import resolve_device
+
 
 @dataclass(frozen = True)
 class DistributedContext:
@@ -156,12 +158,12 @@ class DistributedRuntime:
         env_local_rank = int(os.environ.get("LOCAL_RANK", env_rank))
 
         want_distributed = env_world_size > 1
-        device = torch.device(cfg_device)
-
-        if device.type == "cuda" and not torch.cuda.is_available():
+        try:
+            device = resolve_device(cfg_device)
+        except RuntimeError:
             if env_rank != 0:
                 raise SystemExit(0)
-            raise RuntimeError("CUDA device requested but torch.cuda.is_available() is False.")
+            raise
 
         if want_distributed and not torch.cuda.is_available():
             if env_rank != 0:

@@ -9,6 +9,7 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
+from marvel.device import resolve_device
 from marvel.runtime.checkpoints import CheckpointState, CheckpointStore, load_checkpoint_into_state
 from yomi.config import ModelConfig, deserialize_train_config
 from yomi.model import BeliefDecoderConcat
@@ -45,9 +46,7 @@ class YomiBeliefModel:
         device: str | torch.device = "cuda",
         game: Any | None = None,
     ) -> "YomiBeliefModel":
-        device_obj = torch.device(str(device))
-        if device_obj.type == "cuda" and not torch.cuda.is_available():
-            device_obj = torch.device("cpu")
+        device_obj = resolve_device(device, allow_fallback = True)
 
         resolved_checkpoint = CheckpointStore.resolve_checkpoint_file_path(checkpoint)
         if not resolved_checkpoint.exists():

@@ -60,6 +60,7 @@ class InferenceEngine(ABC):
         checkpoint: str | Path,
         device: str | torch.device = "cuda",
     ) -> None:
+        from marvel.device import resolve_device
         from marvel.model import CentralCritic
         from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
 
@@ -67,9 +68,7 @@ class InferenceEngine(ABC):
         if not resolved_checkpoint.exists():
             raise FileNotFoundError(f"Checkpoint not found: {resolved_checkpoint}")
 
-        device_obj = torch.device(str(device))
-        if device_obj.type == "cuda" and not torch.cuda.is_available():
-            device_obj = torch.device("cpu")
+        device_obj = resolve_device(device, allow_fallback = True)
 
         critic_model = CheckpointManager.load_model_from_checkpoint(
             resolved_checkpoint,

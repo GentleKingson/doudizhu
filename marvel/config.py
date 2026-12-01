@@ -24,6 +24,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from marvel.device import default_device, default_replay_buffer_device
 from marvel.game_identity import (
     resolve_nanopokerlib_game_identifier,
     resolve_nanopokerlib_game_module,
@@ -56,7 +57,8 @@ class VRPOConfig:
     base_lr: float = 4.0e-4
     gae_lambda: float = 0.95
     aux_epoch: int = 4
-    replay_buffer_device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    replay_buffer_device: str = field(default_factory = default_replay_buffer_device)
+    replay_buffer_compact: bool = False
 
 
 @dataclass
@@ -73,6 +75,7 @@ class OptimizerConfig:
     adam_beta1: float = 0.9
     adam_beta2: float = 0.999
     muon_beta1: float = 0.95
+    muon_cast_dtype: str = "fp32"
     weight_decay: float = 1e-2
     grad_max_norm: float = 1.0
 
@@ -143,7 +146,7 @@ class TrainConfig:
     run_name: str | None = None
     algo_name: str = "vrpo"
     game_name: str = "doudizhu"
-    device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    device: str = field(default_factory = default_device)
     logging_dir: str = ""
     debug: bool = True
 
@@ -152,13 +155,22 @@ class TrainConfig:
     deterministic_disable_tf32: bool = False
 
     use_compile: bool = True
-    compile_backend: str = "inductor"
+    compile_backend: str = "auto"
+    amp_dtype: str = "none"
+    use_sparse_encoding: bool | None = None
+    action_encoder_mode: str = "auto"
+    sampler_buffer_device: str = "auto"
+    vectorized_gae: bool = True
+    chunked_critic_eval: bool = True
+    compile_train_step: bool = False
 
     resume_from: str | None = None
     resume_optimizer: bool = True
+    auto_resume: bool = False
 
     total_iterations: int = 2000
     checkpoint_interval: int = 5000
+    checkpoint_minutes: float = 0.0
     evaluation_interval: int = 0
     evaluation_routines: tuple[str, ...] | None = None
     param_stats_interval: int = 1
