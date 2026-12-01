@@ -80,56 +80,56 @@ def compute_clipped_pg_loss(
     time_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
     history_mask = time_range < num_steps.unsqueeze(1)
     player_mask = history_mask & (player_ids >= 0)
+    mask_f = player_mask.to(dtype = avail_probs_new.dtype)
+    valid_count = mask_f.sum().clamp(min = 1.0)
 
-    batch_idx_range = torch.arange(B, device = player_ids.device).unsqueeze(1)
-    time_idx_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
-    action_prob_new = avail_probs_new[batch_idx_range, time_idx_range, action_taken]
-    action_prob_ref = avail_probs_ref[batch_idx_range, time_idx_range, action_taken]
+    action_index = action_taken.clamp(min = 0, max = A - 1).unsqueeze(-1)
+    action_prob_new = avail_probs_new.gather(dim = 2, index = action_index).squeeze(-1)
+    action_prob_ref = avail_probs_ref.gather(dim = 2, index = action_index).squeeze(-1)
 
     avail_probs_unif = avail_weights / avail_weights.sum(dim = -1, keepdim = True).clamp(min = 1e-8)
 
-    flat_player_mask = player_mask.reshape(-1)
-    mask_avail_probs_new = avail_probs_new.reshape(-1, A)[flat_player_mask]
-    mask_avail_probs_ref = avail_probs_ref.reshape(-1, A)[flat_player_mask]
-    mask_avail_probs_unif = avail_probs_unif.reshape(-1, A)[flat_player_mask]
-    mask_action_prob_ref = action_prob_ref.reshape(-1)[flat_player_mask]
-    mask_action_prob_new = action_prob_new.reshape(-1)[flat_player_mask]
+    # Static-shape masked formulation (avoids data-dependent boolean indexing on TPU/XLA).
+    ones_bt = torch.ones_like(action_prob_new)
+    safe_action_prob_new = torch.where(player_mask, action_prob_new, ones_bt)
+    safe_action_prob_ref = torch.where(player_mask, action_prob_ref, ones_bt)
 
-    mask_logprob_ref = mask_action_prob_ref.log()
-    mask_logprob_new = mask_action_prob_new.log()
-    mask_logratio = mask_logprob_new - mask_logprob_ref
-    mask_ratio = mask_logratio.exp()
+    logratio = safe_action_prob_new.log() - safe_action_prob_ref.log()
+    ratio = logratio.exp()
 
     eps = 1e-9
-    mask_avail_probs_new_safe = mask_avail_probs_new + eps
-    mask_kl_unif = (
-        mask_avail_probs_new_safe
-        * (mask_avail_probs_new_safe.log() - (mask_avail_probs_unif + eps).log())
+    avail_probs_new_safe = avail_probs_new + eps
+    log_avail_probs_new_safe = avail_probs_new_safe.log()
+    kl_unif = (
+        avail_probs_new_safe
+        * (log_avail_probs_new_safe - (avail_probs_unif + eps).log())
     ).sum(dim = -1)
 
-    mask_kl_ref = (
-        mask_avail_probs_new_safe
-        * (mask_avail_probs_new_safe.log() - (mask_avail_probs_ref + eps).log())
+    kl_ref = (
+        avail_probs_new_safe
+        * (log_avail_probs_new_safe - (avail_probs_ref + eps).log())
     ).sum(dim = -1)
 
-    kl_unif_mean = mask_kl_unif.mean()
-    kl_ref_mean = mask_kl_ref.mean()
+    kl_unif_mean = (kl_unif * mask_f).sum() / valid_count
+    kl_ref_mean = (kl_ref * mask_f).sum() / valid_count
 
-    mask_clipped = (mask_ratio - 1.0).abs() > clip_coef
-    clip_frac = mask_clipped.float().mean()
+    clipped = ((ratio - 1.0).abs() > clip_coef).to(dtype = mask_f.dtype)
+    clip_frac = (clipped * mask_f).sum() / valid_count
 
-    mask_player_advantage = player_advantage.reshape(-1)[flat_player_mask]
-    adv_mean = mask_player_advantage.mean()
-    adv_std = mask_player_advantage.std()
-    mask_player_advantage = (mask_player_advantage - adv_mean) / (adv_std + 1e-8)
+    adv = player_advantage.to(dtype = avail_probs_new.dtype)
+    adv_mean = (adv * mask_f).sum() / valid_count
+    adv_centered = (adv - adv_mean) * mask_f
+    var_denom = (mask_f.sum() - 1.0).clamp(min = 1.0)
+    adv_std = torch.sqrt((adv_centered * adv_centered).sum() / var_denom)
+    norm_adv = (adv - adv_mean) / (adv_std + 1e-8)
 
-    pg_loss1 = -mask_player_advantage * mask_ratio
-    pg_loss2 = -mask_player_advantage * torch.clamp(
-        mask_ratio,
+    pg_loss1 = -norm_adv * ratio
+    pg_loss2 = -norm_adv * torch.clamp(
+        ratio,
         1.0 - clip_coef,
         1.0 + clip_coef,
     )
-    pg_loss_mean = torch.max(pg_loss1, pg_loss2).mean()
+    pg_loss_mean = (torch.max(pg_loss1, pg_loss2) * mask_f).sum() / valid_count
 
     return ClippedPGLossOutput(
         pg_loss_mean = pg_loss_mean,
@@ -167,10 +167,14 @@ def compute_value_loss(
     history_mask = time_range < num_steps.unsqueeze(1)
     player_mask = history_mask & (player_ids >= 0)
 
-    flat_player_mask = player_mask.reshape(-1)
-    mask_pred = player_state_value_pred.reshape(-1)[flat_player_mask]
-    mask_target = player_state_value_target.reshape(-1)[flat_player_mask]
-    value_loss_mean = F.huber_loss(mask_pred, mask_target, reduction = "mean", delta = 10.0)
+    per_elem = F.huber_loss(
+        player_state_value_pred,
+        player_state_value_target,
+        reduction = "none",
+        delta = 10.0,
+    )
+    mask_f = player_mask.to(dtype = per_elem.dtype)
+    value_loss_mean = (per_elem * mask_f).sum() / mask_f.sum().clamp(min = 1.0)
 
     return ValueLossOutput(value_loss_mean = value_loss_mean)
 
@@ -216,12 +220,12 @@ def compute_qvalue_loss(
     # environment-controlled prefix chance (-2) from critic loss.
     train_mask = history_mask & (player_ids >= -1)
 
-    flat_train_mask = train_mask.reshape(-1)
-    mask_qvalue_pred = qvalue_pred.reshape(-1, P)[flat_train_mask]
-    mask_qvalue_lbd_true = qvalue_lbd_true.reshape(-1, P)[flat_train_mask]
-    mask_qvalue_td1_true = qvalue_td1_true.reshape(-1, P)[flat_train_mask]
-    qv_lbd_loss_mean = F.huber_loss(mask_qvalue_pred, mask_qvalue_lbd_true, reduction = "mean", delta = 10.0)
-    qv_td1_loss_mean = F.huber_loss(mask_qvalue_pred, mask_qvalue_td1_true, reduction = "mean", delta = 10.0)
+    per_elem_lbd = F.huber_loss(qvalue_pred, qvalue_lbd_true, reduction = "none", delta = 10.0)
+    per_elem_td1 = F.huber_loss(qvalue_pred, qvalue_td1_true, reduction = "none", delta = 10.0)
+    mask_f = train_mask.to(dtype = per_elem_lbd.dtype).unsqueeze(-1)
+    denom = (mask_f.sum() * float(P)).clamp(min = 1.0)
+    qv_lbd_loss_mean = (per_elem_lbd * mask_f).sum() / denom
+    qv_td1_loss_mean = (per_elem_td1 * mask_f).sum() / denom
 
     return QValueLossOutput(
         qv_lbd_loss_mean = qv_lbd_loss_mean,

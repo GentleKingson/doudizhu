@@ -4,9 +4,12 @@ from typing import Any, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from marvel.config import TrainConfig, deserialize_train_config
+from marvel.device import is_tpu_device
 from marvel.utils import get_game_attr
+from .action_vocab import build_doudizhu_action_vocab, lookup_action_vocab_ids
 from .cache import KVCache
 from .checkpointable import CheckpointableModule
 from .tensordict import TensorDict
@@ -284,6 +287,88 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             use_gated_attention = self.model_architecture_version >= (1, 1),
         )
         self.decoder = TransformerModel(decoder_config)
+
+        # Execution-mode controls (TPU defaults to static-shape dense state & exact action-vocab).
+        raw_sparse = getattr(cfg, "use_sparse_encoding", None)
+        cfg_device = getattr(cfg, "device", None)
+        self._default_use_sparse = (not is_tpu_device(cfg_device)) if raw_sparse is None else bool(raw_sparse)
+
+        raw_action_mode = str(getattr(cfg, "action_encoder_mode", "auto") or "auto").strip().lower()
+        if raw_action_mode not in {"auto", "sparse", "dense", "vocab"}:
+            raise ValueError(
+                f"Unsupported action_encoder_mode '{raw_action_mode}'. Expected one of: auto, sparse, dense, vocab."
+            )
+        vocab_spec = build_doudizhu_action_vocab(game) if raw_action_mode in {"auto", "vocab"} else None
+        if raw_action_mode == "vocab" and vocab_spec is None:
+            raise ValueError(
+                f"action_encoder_mode='vocab' is not supported for game '{getattr(game, 'GAME_IDENTIFIER', game)}'."
+            )
+        if raw_action_mode == "auto":
+            if is_tpu_device(cfg_device):
+                self._action_encoder_mode = "vocab" if vocab_spec is not None else "dense"
+            else:
+                self._action_encoder_mode = "sparse" if self._default_use_sparse else "dense"
+        else:
+            self._action_encoder_mode = raw_action_mode
+
+        self._action_vocab_strides: tuple[int, ...] = ()
+        self._action_vocab_num_valid: int = 0
+        self._cached_action_vocab: torch.Tensor | None = None
+        if vocab_spec is not None and self._action_encoder_mode == "vocab":
+            self.register_buffer("_action_vocab_tokens", vocab_spec.vocab_tokens, persistent = False)
+            for idx, lut in enumerate(vocab_spec.slot_luts):
+                self.register_buffer(f"_action_vocab_lut{idx}", lut, persistent = False)
+            self.register_buffer("_action_vocab_table", vocab_spec.flat_table, persistent = False)
+            self._action_vocab_strides = vocab_spec.strides
+            self._action_vocab_num_valid = vocab_spec.num_valid
+        else:
+            self.register_buffer("_action_vocab_tokens", None, persistent = False)
+            for idx in range(5):
+                self.register_buffer(f"_action_vocab_lut{idx}", None, persistent = False)
+            self.register_buffer("_action_vocab_table", None, persistent = False)
+
+    def _use_action_vocab(self) -> bool:
+        return self._action_encoder_mode == "vocab" and self._action_vocab_tokens is not None
+
+    def _lookup_action_ids(self, avail_tokens: torch.Tensor) -> torch.Tensor:
+        ids = lookup_action_vocab_ids(
+            avail_tokens,
+            slot_luts = (
+                self._action_vocab_lut0,
+                self._action_vocab_lut1,
+                self._action_vocab_lut2,
+                self._action_vocab_lut3,
+                self._action_vocab_lut4,
+            ),
+            strides = self._action_vocab_strides,
+            flat_table = self._action_vocab_table,
+            num_tokens = self.num_tokens,
+        )
+        return ids.clamp(min = 0)
+
+    def _encode_action_vocab(self) -> torch.Tensor:
+        token_embeds = self.action_tokens_embed(self._action_vocab_tokens).sum(dim = -2)
+        return self.action_mlp(token_embeds)
+
+    def _get_action_vocab_encoded(self) -> torch.Tensor:
+        if (
+            self._cached_action_vocab is not None
+            and not torch.is_grad_enabled()
+            and self._cached_action_vocab.device == self._action_vocab_tokens.device
+        ):
+            return self._cached_action_vocab
+        return self._encode_action_vocab()
+
+    def refresh_action_vocab_cache(self) -> None:
+        """Precompute the static action-vocabulary embeddings for frozen rollout inference."""
+        if not self._use_action_vocab():
+            self._cached_action_vocab = None
+            return
+        with torch.no_grad():
+            self._cached_action_vocab = self._encode_action_vocab().detach()
+
+    def clear_action_vocab_cache(self) -> None:
+        self._cached_action_vocab = None
 
     @staticmethod
     def checkpoint_architecture(cfg: TrainConfig | None) -> str | None:
@@ -576,8 +661,9 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         obs_channels: torch.Tensor,
         time_mask: torch.Tensor,
         *,
-        use_sparse: bool = True,
+        use_sparse: bool | None = None,
     ) -> torch.Tensor:
+        resolved_sparse = self._default_use_sparse if use_sparse is None else bool(use_sparse)
         channel_feats = self._encode_channels(obs_channels, time_mask)
         self._ensure(
             decoded_feats.shape[:-1] == channel_feats.shape[:-1],
@@ -590,7 +676,7 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         flat_fused = fused.reshape(B * T, fused.shape[-1])
         flat_mask = time_mask.reshape(B * T)
 
-        if use_sparse:
+        if resolved_sparse:
             encoded_flat = self._encode_sparse_states_eager(flat_fused, flat_mask)
         else:
             masked_fused = flat_fused * flat_mask.unsqueeze(-1).to(dtype = flat_fused.dtype)
@@ -628,17 +714,29 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         avail_weights: torch.Tensor,
         time_mask: torch.Tensor,
         *,
-        use_sparse: bool = True,
+        use_sparse: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T = self._shape(time_mask, (None, None), "time_mask")
         B, T, A, L = self._shape(avail_tokens, (B, T, None, None), "avail_tokens")
         self._shape(avail_weights, (B, T, A), "avail_weights")
         avail_mask = (avail_weights != 0) & time_mask.unsqueeze(-1)
 
+        if use_sparse is None and self._use_action_vocab():
+            vocab_encoded = self._get_action_vocab_encoded()
+            action_ids = self._lookup_action_ids(avail_tokens)
+            encoded = F.embedding(action_ids, vocab_encoded)
+            encoded = self._apply_mask(encoded, avail_mask)
+            return encoded, avail_mask
+
+        resolved_sparse = (
+            (self._action_encoder_mode == "sparse")
+            if use_sparse is None
+            else bool(use_sparse)
+        )
         flat_tokens = avail_tokens.reshape(B * T, A, L)
         flat_mask = avail_mask.reshape(B * T, A)
 
-        if use_sparse:
+        if resolved_sparse:
             # Sparse path: run the MLP only on legal actions, then scatter back.
             encoded_flat = self._encode_sparse_actions_eager(flat_tokens, flat_mask)
         else:

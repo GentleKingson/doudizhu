@@ -188,10 +188,13 @@ void bind_common_game_structs(py::module_& m_submodule) {
         .def(py::init<int>(), py::arg("num_envs"))
         .def(
             "reset", &EnvBatch<Game>::reset, py::arg("seed") = 0,
+            py::call_guard<py::gil_scoped_release>(),
             "Resets all environments and returns a batch of initial StepResult objects."
         )
         .def(
-            "step", &EnvBatch<Game>::step, py::arg("action_batch"), "Applies a batch of actions and returns a batch of StepResult objects."
+            "step", &EnvBatch<Game>::step, py::arg("action_batch"),
+            py::call_guard<py::gil_scoped_release>(),
+            "Applies a batch of actions and returns a batch of StepResult objects."
         )
         .def(
             "__getitem__", [](EnvBatch<Game>& envs, int index) -> Game& { return envs[index]; }, py::arg("index"),

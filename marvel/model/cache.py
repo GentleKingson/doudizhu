@@ -116,6 +116,7 @@ class KVCache(Cache):
         value_head_dim: Optional[int] = None,
         dtype: Optional[torch.dtype] = None,
         device = None,
+        sliding_window: bool = True,
     ):
         # `transformers.cache_utils.Cache` has changed initialization semantics across
         # transformers releases. Some versions require arguments such as `layers` or
@@ -144,6 +145,7 @@ class KVCache(Cache):
 
         self.device = torch.device(device) if device is not None else torch.device("cpu")
         self.dtype = dtype if dtype is not None else torch.get_default_dtype()
+        self.sliding_window = bool(sliding_window)
 
         self._seq_lens = torch.zeros(self.batch, dtype = torch.long, device = self.device)
         self._position_ids = torch.zeros_like(self._seq_lens)
@@ -288,9 +290,34 @@ class KVCache(Cache):
 
         device = key_view.device
         step_mask = self._step_mask.to(device = device, dtype = self._seq_lens.dtype)
-
         prev_len = self._seq_lens.to(device)
         window = self.max_past_len
+
+        if not self.sliding_window:
+            # Direct O(1) append without cloning/copying the entire [B, H, T, D] cache.
+            # Safe whenever episodes never exceed max_past_len (e.g. max_ctx_len == MAX_GAME_HORIZON).
+            dest = prev_len.clamp_max(window - 1)
+            dest_keys_idx = dest.view(self.batch, 1, 1, 1).expand(
+                self.batch,
+                self.num_heads,
+                1,
+                self.head_dim,
+            )
+            dest_values_idx = dest.view(self.batch, 1, 1, 1).expand(
+                self.batch,
+                self.num_value_heads,
+                1,
+                self.value_head_dim,
+            )
+            key_states = key_states.to(dtype = key_view.dtype, device = device)
+            value_states = value_states.to(dtype = value_view.dtype, device = device)
+            write_mask = (step_mask > 0).view(self.batch, 1, 1, 1)
+            old_k = torch.gather(key_view, dim = -2, index = dest_keys_idx)
+            old_v = torch.gather(value_view, dim = -2, index = dest_values_idx)
+            key_view.scatter_(-2, dest_keys_idx, torch.where(write_mask, key_states, old_k))
+            value_view.scatter_(-2, dest_values_idx, torch.where(write_mask, value_states, old_v))
+            return key_view, value_view
+
         new_count = step_mask
         write_len = torch.clamp(prev_len + new_count, max = window)
         tail_len = torch.clamp(write_len - new_count, min = 0)
@@ -386,6 +413,12 @@ class KVCache(Cache):
             reset_mask = reset_mask.squeeze(-1)
         if reset_mask.size(0) != self.batch:
             raise ValueError("reset_mask batch dimension does not match the cache")
+        if not self.sliding_window:
+            # Branchless reset without host sync and without zeroing full KV tensors
+            # (attention masks strictly hide positions >= seq_lens and fresh tokens overwrite 0..len-1).
+            self._seq_lens.masked_fill_(reset_mask, 0)
+            self._position_ids.masked_fill_(reset_mask, 0)
+            return
         if not reset_mask.any():
             return
 

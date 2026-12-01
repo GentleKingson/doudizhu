@@ -159,13 +159,29 @@ class CentralCritic(BaseMarvelModule):
         elif self.output_mode == "qvalue":
             if avail_tokens is None or avail_weights is None:
                 raise RuntimeError("qvalue critic mode requires avail_tokens and avail_weights tensors.")
-            action_feats, avail_mask = self._encode_action_features(
-                avail_tokens,
-                avail_weights,
-                time_mask,
-            )
             mixed_state = self._mix_critic_state(fused_state, time_mask)  # [B, T, P, D]
-            qvalues = self._compute_qvalues(mixed_state, action_feats)  # [B, T, A, P]
+            if self._use_action_vocab():
+                avail_mask = (avail_weights != 0) & time_mask.unsqueeze(-1)
+                vocab_encoded = self._get_action_vocab_encoded()  # [V, D]
+                action_ids = self._lookup_action_ids(avail_tokens)  # [B, T, A]
+                weight = self.value_head.weight.squeeze(0).to(dtype = mixed_state.dtype)
+                proj_state = mixed_state * weight  # [B, T, P, D]
+                all_qvalues = torch.matmul(
+                    proj_state,
+                    vocab_encoded.to(dtype = proj_state.dtype).t(),
+                )  # [B, T, P, V]
+                gather_idx = action_ids.unsqueeze(2).expand(-1, -1, self.num_players, -1)  # [B, T, P, A]
+                qvalues = all_qvalues.gather(dim = -1, index = gather_idx).transpose(2, 3)  # [B, T, A, P]
+                bias = self.value_head.bias
+                if bias is not None:
+                    qvalues = qvalues + bias.to(dtype = qvalues.dtype).view(1, 1, 1, 1)
+            else:
+                action_feats, avail_mask = self._encode_action_features(
+                    avail_tokens,
+                    avail_weights,
+                    time_mask,
+                )
+                qvalues = self._compute_qvalues(mixed_state, action_feats)  # [B, T, A, P]
             qvalues = qvalues.masked_fill(~avail_mask.unsqueeze(-1), 0.0)
             qvalues = self._apply_mask(qvalues, time_mask.unsqueeze(-1).unsqueeze(-1))
             return CriticOutput(qvalues = qvalues, past_key_values = past_key_values)

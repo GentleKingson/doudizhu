@@ -24,32 +24,63 @@ __all__ = [
 ]
 
 
-def trajectory_field_specs(game: object) -> dict[str, FieldSpecLike]:
-    """Return the standard trajectory field specs for a game."""
+_COMPACT_RESTORE_LONG_KEYS = frozenset({
+    "obs_tokens",
+    "avail_tokens",
+    "player_ids",
+    "action_taken",
+})
+
+
+def trajectory_field_specs(
+    game: object,
+    *,
+    compact: bool = False,
+    keys: tuple[str, ...] | None = None,
+) -> dict[str, FieldSpecLike]:
+    """Return the standard trajectory field specs for a game.
+
+    When ``compact=True``, integer token/index fields are stored in narrow exact
+    dtypes (``uint8`` for tokens when ``num_tokens <= 255``, ``int16`` for
+    player/action indices), cutting replay-buffer RAM by >2x with zero loss.
+    """
     T = int(get_game_attr(game, "max_game_horizon"))
     A = int(get_game_attr(game, "max_available_actions"))
     P = int(get_game_attr(game, "num_players"))
     L_obs = int(get_game_attr(game, "max_observation_tokens"))
     L_act = int(get_game_attr(game, "max_action_tokens"))
     C = int(get_game_attr(game, "num_channels"))
-    return {
-        "obs_tokens": lambda B, device: torch.zeros(
-            [B, T, P, L_obs], dtype = torch.long, device = device
+    num_tokens = int(get_game_attr(game, "num_tokens"))
+
+    if compact:
+        tok_dtype = torch.uint8 if num_tokens <= 255 else torch.int16
+        idx_dtype = torch.int16
+    else:
+        tok_dtype = torch.long
+        idx_dtype = torch.long
+
+    specs: dict[str, FieldSpecLike] = {
+        "obs_tokens": lambda B, device, _dt = tok_dtype: torch.zeros(
+            [B, T, P, L_obs], dtype = _dt, device = device
         ),
         "obs_channels": lambda B, device: torch.zeros(
             [B, T, P, C], dtype = torch.uint8, device = device
         ),
-        "player_ids": lambda B, device: torch.zeros([B, T], dtype = torch.long, device = device),
-        "avail_tokens": lambda B, device: torch.zeros(
-            [B, T, A, L_act], dtype = torch.long, device = device
+        "player_ids": lambda B, device, _dt = idx_dtype: torch.zeros([B, T], dtype = _dt, device = device),
+        "avail_tokens": lambda B, device, _dt = tok_dtype: torch.zeros(
+            [B, T, A, L_act], dtype = _dt, device = device
         ),
         "avail_weights": lambda B, device: torch.zeros([B, T, A], device = device),
         "avail_is_commit": lambda B, device: torch.zeros([B, T, A], dtype = torch.bool, device = device),
         "avail_probs": lambda B, device: torch.zeros([B, T, A], device = device),
-        "action_taken": lambda B, device: torch.zeros([B, T], dtype = torch.long, device = device),
+        "action_taken": lambda B, device, _dt = idx_dtype: torch.zeros([B, T], dtype = _dt, device = device),
         "rewards": lambda B, device: torch.zeros([B, T, P], device = device),
         "is_terminal": lambda B, device: torch.zeros([B, T], dtype = torch.bool, device = device),
     }
+    if keys is not None:
+        key_set = set(keys)
+        specs = {k: v for k, v in specs.items() if k in key_set}
+    return specs
 
 
 @dataclass(frozen = True)
@@ -59,6 +90,7 @@ class BufferConfig:
     game: Any
     device: torch.device | str
     field_specs: Mapping[str, FieldSpecLike] = dataclasses.field(default_factory = dict)
+    compact: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device", torch.device(self.device))
@@ -212,18 +244,22 @@ class TrajectoryBuffer:
 
     def add(self, batch: TensorDict) -> None:
         """Insert a batch of complete trajectories cyclically, overwriting the oldest."""
-        if batch.batch_size[0] > self.batch_size:
+        count = int(batch.batch_size[0])
+        if count > self.batch_size:
             raise ValueError("Cannot add more trajectories than the buffer capacity in a single call.")
-
-        trajectories = batch.to(self.device)
-        count = trajectories.batch_size[0]
 
         indices = (
             torch.arange(self._ptr, self._ptr + count, device = self.device, dtype = torch.long)
             % self.batch_size
         )
 
-        self._storage[indices] = trajectories
+        # Transfer only fields stored in this buffer and cast to storage dtype (for compact buffers).
+        for key in self._storage.keys():
+            if key not in batch.keys():
+                raise KeyError(f"Missing required field '{key}' when adding to TrajectoryBuffer.")
+            dst = self._storage[key]
+            src = batch[key].to(device = self.device, dtype = dst.dtype)
+            dst[indices] = src
 
         self._ptr = (self._ptr + count) % self.batch_size
         self._size = min(self.batch_size, self._size + count)
@@ -242,7 +278,12 @@ class TrajectoryBuffer:
 
         indices = torch.randperm(self._size, device = self.device)[:batch_size]
 
-        source = self._storage
-        if keys is not None:
-            source = source.select(*keys)
-        return source[indices]
+        selected_keys = tuple(self._storage.keys()) if keys is None else tuple(keys)
+        sampled_fields: dict[str, torch.Tensor] = {}
+        compact = bool(getattr(self.config, "compact", False))
+        for key in selected_keys:
+            tensor = self._storage[key][indices]
+            if compact and key in _COMPACT_RESTORE_LONG_KEYS and tensor.dtype != torch.long:
+                tensor = tensor.to(dtype = torch.long)
+            sampled_fields[key] = tensor
+        return TensorDict(sampled_fields, batch_size = [batch_size], device = self.device)

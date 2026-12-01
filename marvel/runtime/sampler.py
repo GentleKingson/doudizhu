@@ -8,6 +8,7 @@ import torch
 from marvel.model.tensordict import TensorDict
 
 from marvel.buffer import BufferConfig, FieldSpecLike, TrajectoryBuffer, trajectory_field_specs
+from marvel.device import autocast_context, parse_amp_dtype
 from marvel.env_batch import EnvStepBatch
 from marvel.model import KVCache
 from marvel.utils import unwrap_distributed_module
@@ -26,9 +27,13 @@ class SamplerConfig:
     field_specs: Optional[Mapping[str, FieldSpecLike]] = None
     env_seed: int | None = 0
     state_logger: Optional[Callable[[Any, int], None]] = None
+    buffer_device: torch.device | str | None = None
+    amp_dtype: str | torch.dtype | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device", torch.device(self.device))
+        resolved_buf_dev = self.device if self.buffer_device is None else torch.device(self.buffer_device)
+        object.__setattr__(self, "buffer_device", resolved_buf_dev)
         temperature = float(self.sampling_temperature)
         if not math.isfinite(temperature):
             raise ValueError("sampling_temperature must be finite.")
@@ -51,7 +56,9 @@ class Sampler:
         self.config = config
         self.game = config.game
         self.device = config.device
-        self._cache_dtype = config.cache_dtype
+        self.buffer_device = torch.device(config.buffer_device) if config.buffer_device is not None else self.device
+        self._amp_dtype = parse_amp_dtype(config.amp_dtype)
+        self._cache_dtype = config.cache_dtype or self._amp_dtype
         self._sampling_temperature = float(config.sampling_temperature)
         self._env_seed = config.env_seed
 
@@ -74,16 +81,21 @@ class Sampler:
         specs = dict(config.field_specs)
         buffer_config = BufferConfig(
             game = self.game,
-            device = self.device,
+            device = self.buffer_device,
             field_specs = specs,
         )
         self._buffer_config = buffer_config
 
+        class _EnvDeviceCfg:
+            def __init__(self, device: torch.device) -> None:
+                self.device = device
+
+        self._env_step_cfg = _EnvDeviceCfg(self.buffer_device)
         self.envs = envs if envs is not None else self.game.EnvBatch(self.rollout_batch_size)
         if parsed_envs_step is None:
             seed = self._env_seed if self._env_seed is not None else 0
             reset_result = self.envs.reset(seed)
-            parsed_envs_step = EnvStepBatch.from_env_step(reset_result, config)
+            parsed_envs_step = EnvStepBatch.from_env_step(reset_result, self._env_step_cfg)
         self.parsed_envs_step = parsed_envs_step
 
         self.rollout_buffer = rollout_buffer or TrajectoryBuffer(
@@ -108,6 +120,11 @@ class Sampler:
         self._micro_buffer_range = torch.arange(
             self.rollout_batch_size,
             dtype = torch.long,
+            device = self.buffer_device,
+        )
+        self._ones_step_device = torch.ones(
+            self.rollout_batch_size,
+            dtype = torch.long,
             device = self.device,
         )
 
@@ -128,13 +145,25 @@ class Sampler:
                 "Sampler.collect() requires collect_batch_size > 0 (commit mode). "
                 "Use rollout_step() and read sampler.envs/parsed_envs_step directly in no-commit mode."
             )
-        with torch.inference_mode():
-            self.prepare_agent_cache(agent_model = agent_model)
-            while self.commit_buffer_size < self.collect_batch_size:
-                self.rollout_step(agent_model = agent_model)
+        base_agent = unwrap_distributed_module(agent_model)
+        refresh_vocab = getattr(base_agent, "refresh_action_vocab_cache", None)
+        clear_vocab = getattr(base_agent, "clear_action_vocab_cache", None)
+        try:
+            with torch.inference_mode():
+                if callable(refresh_vocab):
+                    with autocast_context(self.device, amp_dtype = self._amp_dtype):
+                        refresh_vocab()
+                self.prepare_agent_cache(agent_model = agent_model)
+                while self.commit_buffer_size < self.collect_batch_size:
+                    self.rollout_step(agent_model = agent_model)
+        finally:
+            if callable(clear_vocab):
+                clear_vocab()
 
         collect_batch = self.commit_buffer[: self.collect_batch_size].clone()
         self.consume(self.collect_batch_size)
+        if collect_batch.device != self.device:
+            collect_batch = collect_batch.to(self.device)
         return collect_batch
 
     def consume(self, batch_size: int) -> None:
@@ -179,6 +208,7 @@ class Sampler:
             value_head_dim = head_dim,
             dtype = cache_dtype,
             device = self.device,
+            sliding_window = False,
         )
         self._reset_mask_full = torch.ones(
             self.agent_kv.batch_size,
@@ -216,26 +246,28 @@ class Sampler:
             batch_size = [self.rollout_batch_size],
             device = self.device,
         )
-        agent_model(
-            rollout = rollout,
-            use_cache = True,
-            past_key_values = self.agent_kv,
-            cache_only = True,
-        )
+        with autocast_context(self.device, amp_dtype = self._amp_dtype):
+            agent_model(
+                rollout = rollout,
+                use_cache = True,
+                past_key_values = self.agent_kv,
+                cache_only = True,
+            )
 
     def _commit_done(self, mask: torch.Tensor) -> None:
-        mask = mask.to(dtype = torch.bool, device = self.device)
-        num_done = int(mask.sum().item())
+        mask_buf = mask.to(dtype = torch.bool, device = self.buffer_device)
+        num_done = int(mask_buf.sum().item())
         if self.agent_kv is None:
             raise RuntimeError("Agent KV cache must be initialized before committing rollouts.")
 
         if self.commit_buffer is not None:
-            completed = self.rollout_buffer[mask]
+            completed = self.rollout_buffer[mask_buf]
             self.commit_buffer[self.commit_buffer_size: self.commit_buffer_size + num_done] = completed
             self.commit_buffer_size += num_done
 
-        self.rollout_buffer.reset(mask)
-        self.agent_kv.reset(mask.repeat_interleave(self.P))
+        self.rollout_buffer.reset(mask_buf)
+        mask_dev = mask_buf if self.buffer_device == self.device else mask_buf.to(device = self.device)
+        self.agent_kv.reset(mask_dev.repeat_interleave(self.P))
 
     def rollout_step(
         self,
@@ -278,7 +310,7 @@ class Sampler:
 
         step_rollout = TensorDict(
             {
-                "num_steps": torch.ones(self.rollout_batch_size, dtype = torch.long, device = self.device),
+                "num_steps": self._ones_step_device,
                 "player_ids": self.parsed_envs_step["player_ids"].unsqueeze(1),
                 "obs_tokens": self.parsed_envs_step["obs_tokens"].unsqueeze(1),
                 "obs_channels": self.parsed_envs_step["obs_channels"].unsqueeze(1),
@@ -288,13 +320,16 @@ class Sampler:
             batch_size = [self.rollout_batch_size],
             device = self.device,
         )
-        per_env_output = agent_model(
-            rollout = step_rollout,
-            use_cache = True,
-            past_key_values = self.agent_kv,
-        )
+        with autocast_context(self.device, amp_dtype = self._amp_dtype):
+            per_env_output = agent_model(
+                rollout = step_rollout,
+                use_cache = True,
+                past_key_values = self.agent_kv,
+            )
 
         avail_probs = per_env_output.avail_probs.squeeze(1).float()
+        if avail_probs.device != self.buffer_device:
+            avail_probs = avail_probs.to(device = self.buffer_device)
 
         # Prior-preserving temperature: softmax(raw_logits / temp + log_prior).
         # Reconstruct raw logits (up to constant) by subtracting the log-prior,
@@ -308,7 +343,7 @@ class Sampler:
         raw_logits = log_probs - log_prior
         neg_inf = torch.finfo(raw_logits.dtype).min
         if forced_action_indices is not None:
-            forced = forced_action_indices.to(dtype = torch.long, device = self.device)
+            forced = forced_action_indices.to(dtype = torch.long, device = self.buffer_device)
             if tuple(forced.shape) != (self.rollout_batch_size,):
                 raise ValueError(
                     "forced_action_indices must have shape [rollout_batch_size]: "
@@ -351,16 +386,16 @@ class Sampler:
         )
 
         envs_step = self.envs.step(actions)
-        next_parsed_envs_step = EnvStepBatch.from_env_step(envs_step, self.config)
+        next_parsed_envs_step = EnvStepBatch.from_env_step(envs_step, self._env_step_cfg)
         outcome = next_parsed_envs_step.outcome
 
         step_done_mask = outcome["is_terminal"].to(dtype = torch.bool)
         self.last_step_rewards = outcome["rewards"].to(dtype = torch.float32, device = self.device).clone()
-        self.last_step_is_terminal = step_done_mask.clone()
+        self.last_step_is_terminal = step_done_mask.to(device = self.device).clone()
         transition = self.parsed_envs_step.build_transition(outcome)
         self.rollout_buffer.add_step(self._micro_buffer_range, transition)
         if bool(step_done_mask.any().item()):
             self._commit_done(step_done_mask)
 
         self.parsed_envs_step = next_parsed_envs_step
-        return step_done_mask
+        return step_done_mask.to(device = self.device)

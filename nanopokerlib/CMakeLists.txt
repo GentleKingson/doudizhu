@@ -153,6 +153,12 @@ pybind11_add_module(_nanopokerlib ${NANOPOKERLIB_BINDING_SOURCES})
 
 target_compile_definitions(_nanopokerlib PRIVATE NANOPOKERLIB_ENABLE_DOUDIZHU=${NANOPOKERLIB_ENABLE_DOUDIZHU})
 
+find_package(OpenMP QUIET)
+if(OpenMP_CXX_FOUND)
+    message(STATUS "Enabling OpenMP for nanopokerlib EnvBatch parallelism")
+    target_link_libraries(_nanopokerlib PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 # Link libraries
 target_link_libraries(_nanopokerlib PRIVATE pheval pybind11::module)
 if(TARGET phevalplo4)

@@ -5,6 +5,10 @@
 #include <string>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include <pybind11/numpy.h>
 
 #include "action.hpp"
@@ -115,38 +119,43 @@ template<typename Game>
 ObservationBatch StepBatch<Game>::get_observations() const {
     py::array_t<int> obs_tokens(std::vector<py::ssize_t>{n, Game::NUM_PLAYERS, Game::MAX_OBSERVATION_TOKENS});
     py::array_t<ChannelValue> obs_channels(std::vector<py::ssize_t>{n, Game::NUM_PLAYERS, Game::NUM_CHANNELS});
+    auto* tok_ptr = static_cast<int*>(obs_tokens.request().ptr);
+    auto* ch_ptr = static_cast<ChannelValue*>(obs_channels.request().ptr);
+    bool tok_err = false;
+    bool ch_err = false;
     {
-        auto* ptr = static_cast<int*>(obs_tokens.request().ptr);
-        for (int i = 0; i < n; ++i)
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 256)
+#endif
+        for (int i = 0; i < n; ++i) {
             for (int j = 0; j < Game::NUM_PLAYERS; ++j) {
-                if (env_step_batch[i].observations.tokens[j].size() > Game::MAX_OBSERVATION_TOKENS)
-                    throw std::runtime_error(
-                        "Observation tokens size mismatch: " + std::to_string(env_step_batch[i].observations.tokens[j].size()) + " > " +
-                        std::to_string(Game::MAX_OBSERVATION_TOKENS)
-                    );
-                for (int k = 0; k < Game::MAX_OBSERVATION_TOKENS; ++k)
-                    if (k < env_step_batch[i].observations.tokens[j].size())
-                        ptr[(i * Game::NUM_PLAYERS + j) * Game::MAX_OBSERVATION_TOKENS + k] = env_step_batch[i].observations.tokens[j][k];
-                    else
-                        ptr[(i * Game::NUM_PLAYERS + j) * Game::MAX_OBSERVATION_TOKENS + k] = PAD_TOKEN; // Padding
-            }
-    }
-    {
-        auto* ptr = static_cast<ChannelValue*>(obs_channels.request().ptr);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < Game::NUM_PLAYERS; ++j) {
+                const auto& toks = env_step_batch[i].observations.tokens[j];
+                if (static_cast<int>(toks.size()) > Game::MAX_OBSERVATION_TOKENS) {
+                    tok_err = true;
+                } else {
+                    int* dst = tok_ptr + (i * Game::NUM_PLAYERS + j) * Game::MAX_OBSERVATION_TOKENS;
+                    const int lim = static_cast<int>(toks.size());
+                    for (int k = 0; k < lim; ++k) dst[k] = toks[k];
+                    for (int k = lim; k < Game::MAX_OBSERVATION_TOKENS; ++k) dst[k] = PAD_TOKEN;
+                }
                 const auto& channels = env_step_batch[i].observations.channels[j];
-                if (channels.size() > Game::NUM_CHANNELS)
-                    throw std::runtime_error(
-                        "Observation channels size mismatch: " + std::to_string(channels.size()) + " > " +
-                        std::to_string(Game::NUM_CHANNELS)
-                    );
-                for (int k = 0; k < Game::NUM_CHANNELS; ++k)
-                    if (k < static_cast<int>(channels.size()))
-                        ptr[(i * Game::NUM_PLAYERS + j) * Game::NUM_CHANNELS + k] = channels[k];
-                    else
-                        ptr[(i * Game::NUM_PLAYERS + j) * Game::NUM_CHANNELS + k] = ChannelValue{0};
+                if (static_cast<int>(channels.size()) > Game::NUM_CHANNELS) {
+                    ch_err = true;
+                } else {
+                    ChannelValue* dst = ch_ptr + (i * Game::NUM_PLAYERS + j) * Game::NUM_CHANNELS;
+                    const int lim = static_cast<int>(channels.size());
+                    for (int k = 0; k < lim; ++k) dst[k] = channels[k];
+                    for (int k = lim; k < Game::NUM_CHANNELS; ++k) dst[k] = ChannelValue{0};
+                }
             }
+        }
+    }
+    if (tok_err) {
+        throw std::runtime_error("Observation tokens size exceeded Game::MAX_OBSERVATION_TOKENS");
+    }
+    if (ch_err) {
+        throw std::runtime_error("Observation channels size exceeded Game::NUM_CHANNELS");
     }
     return {obs_tokens, obs_channels};
 }
@@ -154,50 +163,48 @@ ObservationBatch StepBatch<Game>::get_observations() const {
 template<typename Game>
 AvailableActionsBatch StepBatch<Game>::get_available_actions() const {
     py::array_t<int> avail_tokens(std::vector<py::ssize_t>{n, Game::MAX_AVAILABLE_ACTIONS, Game::MAX_ACTION_TOKENS});
-    {
-        auto* ptr = static_cast<int*>(avail_tokens.request().ptr);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < Game::MAX_AVAILABLE_ACTIONS; ++j) {
-                if (j < env_step_batch[i].available_actions.size() &&
-                    env_step_batch[i].available_actions[j].tokens.size() > Game::MAX_ACTION_TOKENS)
-                    throw std::runtime_error(
-                        "Available action tokens size mismatch: " + std::to_string(env_step_batch[i].available_actions[j].tokens.size()) +
-                        " > " + std::to_string(Game::MAX_AVAILABLE_ACTIONS)
-                    );
-                for (int k = 0; k < Game::MAX_ACTION_TOKENS; ++k)
-                    if (j < env_step_batch[i].available_actions.size() && k < env_step_batch[i].available_actions[j].tokens.size())
-                        ptr[(i * Game::MAX_AVAILABLE_ACTIONS + j) * Game::MAX_ACTION_TOKENS + k] =
-                            env_step_batch[i].available_actions[j].tokens[k];
-                    else
-                        ptr[(i * Game::MAX_AVAILABLE_ACTIONS + j) * Game::MAX_ACTION_TOKENS + k] = PAD_TOKEN; // Padding
-            }
-    }
     py::array_t<float> avail_weights(std::vector<py::ssize_t>{n, Game::MAX_AVAILABLE_ACTIONS});
-    {
-        auto* ptr = static_cast<float*>(avail_weights.request().ptr);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < Game::MAX_AVAILABLE_ACTIONS; ++j)
-                if (j < env_step_batch[i].available_actions.size())
-                    ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = env_step_batch[i].available_actions[j].weight;
-                else
-                    ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = 0.f; // Padding
-    }
     py::array_t<std::uint8_t> avail_is_commit(std::vector<py::ssize_t>{n, Game::MAX_AVAILABLE_ACTIONS});
-    {
-        auto* ptr = static_cast<std::uint8_t*>(avail_is_commit.request().ptr);
-        for (int i = 0; i < n; ++i)
-            for (int j = 0; j < Game::MAX_AVAILABLE_ACTIONS; ++j)
-                if (env_step_batch[i].player_id >= 0 && j < env_step_batch[i].available_actions.size())
-                    ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = static_cast<std::uint8_t>(env_step_batch[i].available_actions[j].is_commit);
-                else
-                    ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = static_cast<std::uint8_t>(0);
-    }
     py::array_t<int> player_ids(std::vector<py::ssize_t>{n});
+    auto* tok_ptr = static_cast<int*>(avail_tokens.request().ptr);
+    auto* w_ptr = static_cast<float*>(avail_weights.request().ptr);
+    auto* c_ptr = static_cast<std::uint8_t*>(avail_is_commit.request().ptr);
+    auto* p_ptr = static_cast<int*>(player_ids.request().ptr);
+    bool tok_err = false;
     {
-        auto* ptr = static_cast<int*>(player_ids.request().ptr);
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 256)
+#endif
         for (int i = 0; i < n; ++i) {
-            ptr[i] = env_step_batch[i].player_id;
+            const auto& step = env_step_batch[i];
+            const auto& actions = step.available_actions;
+            const int num_actions = static_cast<int>(actions.size());
+            p_ptr[i] = step.player_id;
+            for (int j = 0; j < Game::MAX_AVAILABLE_ACTIONS; ++j) {
+                int* t_dst = tok_ptr + (i * Game::MAX_AVAILABLE_ACTIONS + j) * Game::MAX_ACTION_TOKENS;
+                if (j < num_actions) {
+                    const auto& atoks = actions[j].tokens;
+                    if (static_cast<int>(atoks.size()) > Game::MAX_ACTION_TOKENS) {
+                        tok_err = true;
+                    } else {
+                        const int lim = static_cast<int>(atoks.size());
+                        for (int k = 0; k < lim; ++k) t_dst[k] = atoks[k];
+                        for (int k = lim; k < Game::MAX_ACTION_TOKENS; ++k) t_dst[k] = PAD_TOKEN;
+                    }
+                    w_ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = actions[j].weight;
+                    c_ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] =
+                        (step.player_id >= 0) ? static_cast<std::uint8_t>(actions[j].is_commit) : static_cast<std::uint8_t>(0);
+                } else {
+                    for (int k = 0; k < Game::MAX_ACTION_TOKENS; ++k) t_dst[k] = PAD_TOKEN;
+                    w_ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = 0.f;
+                    c_ptr[i * Game::MAX_AVAILABLE_ACTIONS + j] = static_cast<std::uint8_t>(0);
+                }
+            }
         }
+    }
+    if (tok_err) {
+        throw std::runtime_error("Available action tokens size exceeded Game::MAX_ACTION_TOKENS");
     }
     return {avail_tokens, avail_weights, avail_is_commit, player_ids};
 }
@@ -216,23 +223,36 @@ StepBatch<Game> EnvBatch<Game>::reset(int seed) {
 
     // Use a deterministic RNG seeded with the provided seed to
     // generate unique seeds for each environment instance.
+    std::vector<int> env_seeds(n);
     std::mt19937 seeder(static_cast<std::mt19937::result_type>(seed));
     for (int i = 0; i < n; ++i) {
-        // Generate a unique seed for each environment using the RNG
-        int env_seed = static_cast<int>(seeder());
-        batch[i] = states[i].reset(env_seed);
+        env_seeds[i] = static_cast<int>(seeder());
     }
-    return StepBatch<Game>(batch);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 128)
+#endif
+    for (int i = 0; i < n; ++i) {
+        batch[i] = states[i].reset(env_seeds[i]);
+    }
+    return StepBatch<Game>(std::move(batch));
 }
 
 template<typename Game>
 StepBatch<Game> EnvBatch<Game>::step(const std::vector<Action<Game>>& action_batch) {
+    if (static_cast<int>(action_batch.size()) != n) {
+        throw std::runtime_error(
+            "EnvBatch::step action_batch size mismatch: " + std::to_string(action_batch.size()) + " != " + std::to_string(n)
+        );
+    }
     std::vector<StepResult<Game>> batch;
     batch.resize(n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if (n >= 128)
+#endif
     for (int i = 0; i < n; ++i) {
         batch[i] = states[i].step(action_batch[i]);
     }
-    return StepBatch<Game>(batch);
+    return StepBatch<Game>(std::move(batch));
 }
 
 template<typename Game>

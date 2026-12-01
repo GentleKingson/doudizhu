@@ -188,22 +188,41 @@ def compute_gae_from_qvalue(
     qvalue_pred = qvalue_pred * history_mask_f
 
     rewards = rewards * history_mask_f
-    next_qvalue = torch.zeros(B, P, device = state_qvalues.device)
-    next_qerror = torch.zeros(B, P, device = state_qvalues.device)
-    qvalue_lbd_true = torch.zeros(B, T, P, device = state_qvalues.device)
-    qvalue_td1_true = torch.zeros(B, T, P, device = state_qvalues.device)
+    device = state_qvalues.device
+    dtype = state_qvalues.dtype
 
-    for t in range(T - 1, -1, -1):
-        next_qvalue = next_qvalue * discount_gamma + rewards[:, t]
-        next_qerror = next_qerror * discount_gamma
+    # Vectorized exact equivalence of the backward TD(lambda) recurrence:
+    #   qvalue_td1_true[:, t] = rewards[:, t] + gamma * value[:, t + 1]  (with value[:, T] = 0)
+    #   qerror[:, t] = delta[:, t] + (gamma * lambda) * qerror[:, t + 1]
+    #                = sum_{s=t}^{T-1} (gamma * lambda)^(s - t) * delta[:, s]
+    next_value = torch.cat(
+        [
+            value[:, 1:, :],
+            torch.zeros((B, 1, P), device = device, dtype = dtype),
+        ],
+        dim = 1,
+    )
+    qvalue_td1_true = next_value * discount_gamma + rewards
+    delta = qvalue_td1_true - qvalue_pred
 
-        qvalue_td1_true[:, t] = next_qvalue
-
-        delta = next_qvalue - qvalue_pred[:, t]
-        next_qerror = delta + next_qerror * gae_lambda
-        qvalue_lbd_true[:, t] = qvalue_pred[:, t] + next_qerror
-
-        next_qvalue = value[:, t]
+    decay = float(discount_gamma) * float(gae_lambda)
+    if decay == 0.0:
+        qvalue_lbd_true = qvalue_td1_true
+    else:
+        idx = torch.arange(T, device = device)
+        diff = idx.unsqueeze(0) - idx.unsqueeze(1)  # [T, T]: s - t
+        upper_mask = diff >= 0
+        # Compute discount matrix in float32 for precision, then cast to dtype.
+        discount_matrix = torch.where(
+            upper_mask,
+            torch.pow(
+                torch.as_tensor(decay, device = device, dtype = torch.float32),
+                diff.clamp(min = 0).to(dtype = torch.float32),
+            ),
+            torch.zeros((T, T), device = device, dtype = torch.float32),
+        ).to(dtype = dtype)
+        qerror = torch.einsum("ts,bsp->btp", discount_matrix, delta)
+        qvalue_lbd_true = qvalue_pred + qerror
 
     advantages = qvalue_lbd_true - value
     player_mask = history_mask & (player_ids >= 0)

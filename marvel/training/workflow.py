@@ -6,12 +6,14 @@ from typing import Any, Mapping
 import torch
 
 from marvel.config import TrainConfig
+from marvel.device import is_tpu_device
 from marvel.eval import TrainingEvaluator
 from marvel.model import BaseMarvelModule
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointState, load_checkpoint_into_state
 from marvel.runtime.distributed import DistributedContext
 from marvel.runtime.intervals import IntervalTimer
 from marvel.runtime.orchestra import TrainingRuntime as RuntimeOrchestrator
+from marvel.runtime.persistence import find_latest_local_checkpoint
 from marvel.runtime.sampler import Sampler, SamplerConfig
 from marvel.utils import compute_commit_step_counts, unwrap_distributed_module
 
@@ -24,11 +26,18 @@ class ResumePolicy:
 
     def resume(self, state: CheckpointState) -> None:
         runtime = self.runtime
-        if not runtime.cfg.resume_from:
+        resume_locator = runtime.cfg.resume_from
+        if not resume_locator and bool(getattr(runtime.cfg, "auto_resume", False)):
+            latest = find_latest_local_checkpoint(runtime.checkpoint_dir)
+            if latest is not None:
+                resume_locator = str(latest)
+                if runtime.is_primary:
+                    print(f"[Resume] auto_resume located latest checkpoint: {resume_locator}")
+        if not resume_locator:
             runtime.start_iteration = 1
             return
 
-        checkpoint_path = runtime.resolve_checkpoint_path(runtime.cfg.resume_from, broadcast = True)
+        checkpoint_path = runtime.resolve_checkpoint_path(resume_locator, broadcast = True)
 
         # Determine device from first model in state.
         target_device = torch.device("cpu")
@@ -88,13 +97,26 @@ class CheckpointPolicy:
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
         self.timer = IntervalTimer(runtime.cfg.checkpoint_interval, total_steps = runtime.cfg.total_iterations)
+        self.checkpoint_minutes = float(getattr(runtime.cfg, "checkpoint_minutes", 0.0) or 0.0)
+        import time as _time
+        self._last_save_time = _time.monotonic()
 
     def due(self, iteration: int) -> bool:
         """Check whether a checkpoint should be saved at this iteration."""
-        return self.runtime.is_primary and self.timer.triggered(iteration)
+        if not self.runtime.is_primary:
+            return False
+        if self.timer.triggered(iteration):
+            return True
+        if self.checkpoint_minutes > 0.0:
+            import time as _time
+            if (_time.monotonic() - self._last_save_time) >= self.checkpoint_minutes * 60.0:
+                return True
+        return False
 
     def save(self, state: CheckpointState) -> None:
+        import time as _time
         self.runtime.checkpoint_manager.save_from_state(state)
+        self._last_save_time = _time.monotonic()
 
 
 class TrainingWorkflow(RuntimeOrchestrator):
@@ -143,6 +165,12 @@ class TrainingWorkflow(RuntimeOrchestrator):
         collect_batch_size = int(self.cfg.collect_batch_size) // self.world_size
         env_seed = self.cfg.seed + self.rank
 
+        raw_buf_dev = str(getattr(self.cfg, "sampler_buffer_device", "auto") or "auto").strip().lower()
+        if raw_buf_dev == "auto":
+            buffer_device: torch.device | str = "cpu" if is_tpu_device(self.device) else self.device
+        else:
+            buffer_device = raw_buf_dev
+
         return Sampler(
             config = SamplerConfig(
                 game = self.game,
@@ -150,6 +178,8 @@ class TrainingWorkflow(RuntimeOrchestrator):
                 rollout_batch_size = rollout_batch_size,
                 collect_batch_size = collect_batch_size,
                 env_seed = env_seed,
+                buffer_device = buffer_device,
+                amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
             )
         )
 
