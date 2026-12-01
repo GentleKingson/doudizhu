@@ -561,6 +561,23 @@ print("REMOTE_SHA256:" + h.hexdigest())
             f"Remote upload SHA-256 mismatch for {best_name}: expected {dl['sha256']} got {remote_sha}"
         )
     print(f"[Recovery] Uploaded & verified {remote_ckpt_path} on session '{session}'.")
+
+    # Also restore metrics.csv from Drive so cross-session metric history remains continuous.
+    metrics_meta = manifest.get("logs", {}).get("metrics.csv")
+    if isinstance(metrics_meta, dict) and metrics_meta.get("file_id"):
+        try:
+            local_metrics = local_stage_dir / "restored" / "metrics.csv"
+            drive_store.download_file_verified(
+                str(metrics_meta["file_id"]),
+                out_path = local_metrics,
+                expected_sha256 = metrics_meta.get("sha256"),
+                expected_size = metrics_meta.get("size_bytes"),
+            )
+            colab_upload_file(session, local_metrics, f"{remote_run_dir}/metrics.csv")
+            print(f"[Recovery] Restored continuous metrics.csv ({local_metrics.stat().st_size} B) on '{session}'.")
+        except Exception as exc:
+            print(f"[Recovery] Warning: could not restore metrics.csv ({exc}); continuing with checkpoint only.")
+
     return remote_ckpt_path, best_iter
 
 
