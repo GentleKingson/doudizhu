@@ -283,17 +283,26 @@ class TransformerAttention(nn.Module):
         if is_tpu_device(query_states.device) and dropout == 0.0:
             if query_states.shape[-2] == 1:
                 # Vectorized VPU multiply-sum avoids 128x128 MXU padding waste on T_q=1 (37x faster on TPU).
-                scores = (key_states * query_states).sum(dim = -1) * self.scaling  # [B, H, T_kv]
+                scores = (key_states * query_states).sum(dim = -1).float() * self.scaling  # [B, H, T_kv]
                 if causal_mask is not None:
-                    scores = scores + causal_mask.squeeze(2).to(dtype = scores.dtype)
-                attn_weights = torch.softmax(scores.float(), dim = -1).to(dtype = value_states.dtype)
+                    mask_3d = causal_mask.squeeze(2)
+                    invalid = mask_3d < -1e4
+                    scores = scores.masked_fill(invalid, -1e9)
+                    attn_weights = torch.softmax(scores, dim = -1)
+                    attn_weights = attn_weights.masked_fill(invalid, 0.0).to(dtype = value_states.dtype)
+                else:
+                    attn_weights = torch.softmax(scores, dim = -1).to(dtype = value_states.dtype)
                 attn_output = (value_states * attn_weights.unsqueeze(-1)).sum(dim = -2, keepdim = True)
             else:
                 # Explicit matmul attention avoids masked SDPA fallback overhead on TPU (2.6x faster for T=177).
-                scores = torch.matmul(query_states, key_states.transpose(-2, -1)) * self.scaling
+                scores = torch.matmul(query_states, key_states.transpose(-2, -1)).float() * self.scaling
                 if causal_mask is not None:
-                    scores = scores + causal_mask.to(dtype = scores.dtype)
-                attn_weights = torch.softmax(scores.float(), dim = -1).to(dtype = value_states.dtype)
+                    invalid = causal_mask < -1e4
+                    scores = scores.masked_fill(invalid, -1e9)
+                    attn_weights = torch.softmax(scores, dim = -1)
+                    attn_weights = attn_weights.masked_fill(invalid, 0.0).to(dtype = value_states.dtype)
+                else:
+                    attn_weights = torch.softmax(scores, dim = -1).to(dtype = value_states.dtype)
                 attn_output = torch.matmul(attn_weights, value_states)
         else:
             attn_output = torch.nn.functional.scaled_dot_product_attention(
