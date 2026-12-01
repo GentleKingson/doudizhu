@@ -123,5 +123,8 @@ def compute_commit_step_counts(
     """
     time = torch.arange(avail_is_commit.shape[1], device = avail_is_commit.device)
     active_mask = time.unsqueeze(0) < num_steps.unsqueeze(1)
-    taken_commit = avail_is_commit.gather(dim = 2, index = action_taken.unsqueeze(-1)).squeeze(-1)
+    taken_commit = avail_is_commit.gather(
+        dim = 2,
+        index = action_taken.to(dtype = torch.long).unsqueeze(-1),
+    ).squeeze(-1)
     return (taken_commit.to(torch.bool) & active_mask).sum(dim = 1)

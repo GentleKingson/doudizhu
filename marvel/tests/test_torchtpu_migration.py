@@ -265,6 +265,15 @@ def test_compact_replay_buffer_exact_roundtrip() -> None:
     # Exact multiset equality by matching num_steps + rewards sum
     assert int(sampled["obs_tokens"].sum().item()) == int(rollout["obs_tokens"].sum().item())
     assert int(sampled["avail_tokens"].sum().item()) == int(rollout["avail_tokens"].sum().item())
+    # Verify compute_commit_step_counts handles compact int16 action_taken seamlessly
+    from marvel.utils import compute_commit_step_counts
+    c64 = compute_commit_step_counts(rollout["avail_is_commit"], rollout["action_taken"], rollout["num_steps"])
+    c16 = compute_commit_step_counts(
+        rollout["avail_is_commit"],
+        rollout["action_taken"].to(dtype = torch.int16),
+        rollout["num_steps"],
+    )
+    assert torch.equal(c64, c16)
 
 
 def test_kvcache_direct_append_and_branchless_reset() -> None:
