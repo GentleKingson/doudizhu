@@ -194,7 +194,7 @@ class GDriveExperimentStore:
         return self._root_folder_id
 
     def list_folder(self, folder_id: str) -> list[dict[str, Any]]:
-        res = self._run_gdrive(["readonly", "ls", folder_id])
+        res = self._run_gdrive(["readonly", "ls", folder_id, "--max", "0"])
         return self._extract_items(res)
 
     def _find_child(self, parent_id: str, name: str) -> dict[str, Any] | None:

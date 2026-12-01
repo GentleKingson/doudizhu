@@ -155,7 +155,7 @@ class Sampler:
                         refresh_vocab()
                 self.prepare_agent_cache(agent_model = agent_model)
                 while self.commit_buffer_size < self.collect_batch_size:
-                    self.rollout_step(agent_model = agent_model)
+                    self.rollout_step(agent_model = agent_model, sync_step_outputs_to_device = False)
         finally:
             if callable(clear_vocab):
                 clear_vocab()
@@ -274,6 +274,7 @@ class Sampler:
         *,
         agent_model: Any,
         forced_action_indices: torch.Tensor | None = None,
+        sync_step_outputs_to_device: bool = True,
     ) -> torch.Tensor:
         """Advance environments by one step and return the per-env is_terminal mask for that step.
 
@@ -390,12 +391,16 @@ class Sampler:
         outcome = next_parsed_envs_step.outcome
 
         step_done_mask = outcome["is_terminal"].to(dtype = torch.bool)
-        self.last_step_rewards = outcome["rewards"].to(dtype = torch.float32, device = self.device).clone()
-        self.last_step_is_terminal = step_done_mask.to(device = self.device).clone()
+        if sync_step_outputs_to_device:
+            self.last_step_rewards = outcome["rewards"].to(dtype = torch.float32, device = self.device).clone()
+            self.last_step_is_terminal = step_done_mask.to(device = self.device).clone()
+        else:
+            self.last_step_rewards = None
+            self.last_step_is_terminal = None
         transition = self.parsed_envs_step.build_transition(outcome)
         self.rollout_buffer.add_step(self._micro_buffer_range, transition)
         if bool(step_done_mask.any().item()):
             self._commit_done(step_done_mask)
 
         self.parsed_envs_step = next_parsed_envs_step
-        return step_done_mask.to(device = self.device)
+        return step_done_mask.to(device = self.device) if sync_step_outputs_to_device else step_done_mask
