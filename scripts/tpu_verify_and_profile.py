@@ -31,7 +31,7 @@ from marvel.device import (
 from marvel.model import Agent, CentralCritic, KVCache
 from marvel.model.tensordict import TensorDict
 from marvel.runtime.compilation import ModuleCompiler, TorchCompileSettings
-from marvel.training.gae import compute_gae_from_qvalue
+from marvel.training.gae import compute_gae_from_qvalue, compute_gae_from_value
 from marvel.training.losses import compute_clipped_pg_loss, compute_qvalue_loss, compute_value_loss
 from marvel.utils import set_global_seed
 from yomi.config import ModelConfig as YomiModelConfig
@@ -204,7 +204,7 @@ def run_numerical_parity(golden_path: Path | None, game_name: str = "doudizhu") 
         agent_sd = {k: v.detach().clone() for k, v in agent_ref.state_dict().items()}
         critic_sd = {k: v.detach().clone() for k, v in critic_ref.state_dict().items()}
         sampler = Sampler(
-            SamplerConfig(game = cfg_ref.game, device = "cpu", rollout_batch_size = 8, collect_batch_size = 8, env_seed = 1234)
+            config = SamplerConfig(game = cfg_ref.game, device = "cpu", rollout_batch_size = 8, collect_batch_size = 8, env_seed = 1234)
         )
         with torch.no_grad():
             rollout_cpu = sampler.collect(agent_model = agent_ref.eval())
@@ -214,8 +214,14 @@ def run_numerical_parity(golden_path: Path | None, game_name: str = "doudizhu") 
         oc = critic_ref(rollout = rollout_cpu)
         with torch.no_grad():
             gae = compute_gae_from_qvalue(rollout_cpu, oc.qvalues.detach().float(), avail_probs_new = oa.avail_probs.detach().float())
+            gae_v = compute_gae_from_value(rollout_cpu, oa.state_values.detach().float())
         pg = compute_clipped_pg_loss(rollout_cpu, clip_coef = 0.02, avail_probs_new = oa.avail_probs.float(), player_advantage = gae.player_advantage)
-        vl = compute_value_loss(rollout_cpu, oa.state_values.float(), value_true = gae.state_value)
+        sv_pred_cpu = oa.state_values.float().gather(2, rollout_cpu["player_ids"].clamp(min = 0).unsqueeze(-1)).squeeze(-1)
+        vl = compute_value_loss(
+            rollout_cpu,
+            player_state_value_pred = sv_pred_cpu,
+            player_state_value_target = gae_v.player_state_value,
+        )
         ql = compute_qvalue_loss(rollout_cpu, oc.qvalues.float(), qvalue_lbd_true = gae.qvalue_lbd_true, qvalue_td1_true = gae.qvalue_td1_true)
         (pg.pg_loss_mean + 0.1 * pg.kl_unif_mean + vl.value_loss_mean).backward()
         ql.qv_lbd_loss_mean.backward()
@@ -268,8 +274,14 @@ def run_numerical_parity(golden_path: Path | None, game_name: str = "doudizhu") 
             oc = critic_fn(rollout = rollout_tpu)
         with torch.no_grad():
             gae = compute_gae_from_qvalue(rollout_tpu, oc.qvalues.detach().float(), avail_probs_new = oa.avail_probs.detach().float())
+            gae_v = compute_gae_from_value(rollout_tpu, oa.state_values.detach().float())
         pg = compute_clipped_pg_loss(rollout_tpu, clip_coef = 0.02, avail_probs_new = oa.avail_probs.float(), player_advantage = gae.player_advantage)
-        vl = compute_value_loss(rollout_tpu, oa.state_values.float(), value_true = gae.state_value)
+        sv_pred_tpu = oa.state_values.float().gather(2, rollout_tpu["player_ids"].clamp(min = 0).unsqueeze(-1)).squeeze(-1)
+        vl = compute_value_loss(
+            rollout_tpu,
+            player_state_value_pred = sv_pred_tpu,
+            player_state_value_target = gae_v.player_state_value,
+        )
         ql = compute_qvalue_loss(rollout_tpu, oc.qvalues.float(), qvalue_lbd_true = gae.qvalue_lbd_true, qvalue_td1_true = gae.qvalue_td1_true)
         (pg.pg_loss_mean + 0.1 * pg.kl_unif_mean + vl.value_loss_mean).backward()
         ql.qv_lbd_loss_mean.backward()

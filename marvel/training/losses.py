@@ -141,6 +141,22 @@ def compute_clipped_pg_loss(
     )
 
 
+def _huber_loss_elementwise(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    delta: float = 10.0,
+) -> torch.Tensor:
+    """Elementwise Huber loss using TPU-native primitive ops (aten::huber_loss is unsupported on torch_tpu)."""
+    diff = pred - target
+    abs_diff = diff.abs()
+    return torch.where(
+        abs_diff < delta,
+        0.5 * diff * diff,
+        delta * (abs_diff - 0.5 * delta),
+    )
+
+
 def compute_value_loss(
     rollout: TensorDict,
     *,
@@ -167,10 +183,9 @@ def compute_value_loss(
     history_mask = time_range < num_steps.unsqueeze(1)
     player_mask = history_mask & (player_ids >= 0)
 
-    per_elem = F.huber_loss(
+    per_elem = _huber_loss_elementwise(
         player_state_value_pred,
         player_state_value_target,
-        reduction = "none",
         delta = 10.0,
     )
     mask_f = player_mask.to(dtype = per_elem.dtype)
@@ -220,8 +235,8 @@ def compute_qvalue_loss(
     # environment-controlled prefix chance (-2) from critic loss.
     train_mask = history_mask & (player_ids >= -1)
 
-    per_elem_lbd = F.huber_loss(qvalue_pred, qvalue_lbd_true, reduction = "none", delta = 10.0)
-    per_elem_td1 = F.huber_loss(qvalue_pred, qvalue_td1_true, reduction = "none", delta = 10.0)
+    per_elem_lbd = _huber_loss_elementwise(qvalue_pred, qvalue_lbd_true, delta = 10.0)
+    per_elem_td1 = _huber_loss_elementwise(qvalue_pred, qvalue_td1_true, delta = 10.0)
     mask_f = train_mask.to(dtype = per_elem_lbd.dtype).unsqueeze(-1)
     denom = (mask_f.sum() * float(P)).clamp(min = 1.0)
     qv_lbd_loss_mean = (per_elem_lbd * mask_f).sum() / denom

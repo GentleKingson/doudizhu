@@ -129,11 +129,14 @@ def masked_reward_to_go_huber(
         raise RuntimeError(f"reward_to_go Huber delta must be positive, got {float(delta)}.")
 
     diff = pred.to(dtype = torch.float32) - target.to(dtype = torch.float32)
-    per_sequence_loss = F.huber_loss(
-        pred.to(dtype = torch.float32),
-        target.to(dtype = torch.float32),
-        reduction = "none",
-        delta = float(delta),
+    abs_diff = diff.abs()
+    delta_f = float(delta)
+    # Primitive-op Huber loss: matches F.huber_loss(..., reduction="none", delta=delta) while
+    # remaining supported on native TorchTPU where aten::huber_loss is unimplemented.
+    per_sequence_loss = torch.where(
+        abs_diff < delta_f,
+        0.5 * diff * diff,
+        delta_f * (abs_diff - 0.5 * delta_f),
     )
     active_f = active.to(dtype = torch.float32)
     denom = active_f.sum().clamp(min = 1.0)

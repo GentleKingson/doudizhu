@@ -26,6 +26,20 @@ def _tpu_module() -> Any | None:
 
 def is_tpu_available() -> bool:
     """Return True when native TorchTPU (`torch_tpu`) is installed and a TPU device is available."""
+    if not import_tpu_if_available():
+        return False
+
+    # PyTorch 2.x + torch_tpu >= 0.2 requires torch.accelerator.* (torch.tpu.is_available is internal).
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "is_available", None)):
+        try:
+            if bool(accel.is_available()):
+                current = accel.current_accelerator()
+                if current is not None and str(getattr(current, "type", current)) == "tpu":
+                    return True
+        except Exception:
+            pass
+
     tpu_mod = _tpu_module()
     if tpu_mod is not None:
         is_avail = getattr(tpu_mod, "is_available", None)
@@ -33,23 +47,11 @@ def is_tpu_available() -> bool:
             try:
                 return bool(is_avail())
             except Exception:
-                return False
+                pass
         device_count_fn = getattr(tpu_mod, "device_count", None)
         if callable(device_count_fn):
             try:
                 return int(device_count_fn()) > 0
-            except Exception:
-                return False
-
-    # Fallback probe via PyTorch 2.x generic accelerator API if torch_tpu registered PrivateUse1.
-    if import_tpu_if_available():
-        accel = getattr(torch, "accelerator", None)
-        if accel is not None and callable(getattr(accel, "is_available", None)):
-            try:
-                if bool(accel.is_available()):
-                    current = accel.current_accelerator()
-                    if current is not None and str(getattr(current, "type", current)) == "tpu":
-                        return True
             except Exception:
                 pass
     return False
@@ -59,6 +61,12 @@ def tpu_device_count() -> int:
     """Return the number of visible native TPU devices."""
     if not is_tpu_available():
         return 0
+    accel = getattr(torch, "accelerator", None)
+    if accel is not None and callable(getattr(accel, "device_count", None)):
+        try:
+            return int(accel.device_count())
+        except Exception:
+            pass
     tpu_mod = _tpu_module()
     if tpu_mod is not None:
         count_fn = getattr(tpu_mod, "device_count", None)
@@ -67,12 +75,6 @@ def tpu_device_count() -> int:
                 return int(count_fn())
             except Exception:
                 pass
-    accel = getattr(torch, "accelerator", None)
-    if accel is not None and callable(getattr(accel, "device_count", None)):
-        try:
-            return int(accel.device_count())
-        except Exception:
-            pass
     return 1
 
 
@@ -172,15 +174,15 @@ def synchronize_device(device: torch.device | str | None = None) -> None:
         if torch.cuda.is_available():
             torch.cuda.synchronize(device if isinstance(device, torch.device) else None)
     elif dev_type == "tpu":
-        tpu_mod = _tpu_module()
-        sync_fn = getattr(tpu_mod, "synchronize", None) if tpu_mod is not None else None
-        if callable(sync_fn):
-            sync_fn()
-            return
         accel = getattr(torch, "accelerator", None)
         accel_sync = getattr(accel, "synchronize", None) if accel is not None else None
         if callable(accel_sync):
             accel_sync()
+            return
+        tpu_mod = _tpu_module()
+        sync_fn = getattr(tpu_mod, "synchronize", None) if tpu_mod is not None else None
+        if callable(sync_fn):
+            sync_fn()
 
 
 def seed_device(seed: int) -> None:

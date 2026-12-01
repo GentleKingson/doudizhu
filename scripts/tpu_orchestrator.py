@@ -106,7 +106,12 @@ def ensure_tpu_session(
 
 
 def remote_exec_py(session: str, code: str, *, check: bool = True, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
-    proc = run_colab(["exec", "-s", session], stdin_text = code, check = False, timeout = timeout)
+    proc = run_colab(
+        ["exec", "-s", session, "--timeout", str(max(60, timeout))],
+        stdin_text = code,
+        check = False,
+        timeout = timeout + 60,
+    )
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"Remote python exec failed on '{session}' (rc={proc.returncode}):\n"
@@ -119,9 +124,14 @@ def remote_bash(session: str, script: str, *, check: bool = True, timeout: int =
     py_wrapper = (
         "import subprocess, sys\n"
         f"_script = {script!r}\n"
-        "_p = subprocess.run(['bash', '-euo', 'pipefail', '-c', _script])\n"
-        "if _p.returncode != 0:\n"
-        "    sys.exit(_p.returncode)\n"
+        "_p = subprocess.Popen(['bash', '-euo', 'pipefail', '-c', _script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
+        "assert _p.stdout is not None\n"
+        "for _line in _p.stdout:\n"
+        "    sys.stdout.write(_line)\n"
+        "    sys.stdout.flush()\n"
+        "_rc = _p.wait()\n"
+        "if _rc != 0:\n"
+        "    sys.exit(_rc)\n"
     )
     return remote_exec_py(session, py_wrapper, check = check, timeout = timeout)
 
