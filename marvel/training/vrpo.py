@@ -165,6 +165,16 @@ class VRPOTrainer(AlgorithmTrainer):
                         )
                         replay_buffer.add(replay_source)
 
+                        # Prefetch first replay batch early so CPU random-gather overlaps the entire policy phase!
+                        next_replay_future: Future | None = None
+                        if prefetch_pool is not None and aux_phase_epochs > 1:
+                            next_replay_future = prefetch_pool.submit(
+                                replay_buffer.sample,
+                                collect_batch_size,
+                                keys = replay_keys,
+                                cast_to_long = False,
+                            )
+
                         log_param_stats = runtime.param_stats_due()
 
                         # Policy updates (defer metric .item() host syncs until end of phase!)
@@ -238,7 +248,6 @@ class VRPOTrainer(AlgorithmTrainer):
                         # Critic updates — first epoch uses fresh rollout (on-policy),
                         # remaining epochs sample uniformly from replay.
                         collect_batch = rollout.select(*replay_keys).to(runtime.device)
-                        next_replay_future: Future | None = None
                         deferred_critic_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
                         refresh_vocab = getattr(agent_model_base, "refresh_action_vocab_cache", None)
                         clear_vocab = getattr(agent_model_base, "clear_action_vocab_cache", None)
@@ -247,13 +256,14 @@ class VRPOTrainer(AlgorithmTrainer):
                                 refresh_vocab()
                         try:
                             for aux_ep in range(aux_phase_epochs):
-                                if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
+                                if aux_ep > 0 and prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
                                     next_replay_future = prefetch_pool.submit(
                                         replay_buffer.sample,
                                         collect_batch_size,
                                         keys = replay_keys,
+                                        cast_to_long = False,
                                     )
-                                else:
+                                elif aux_ep > 0:
                                     next_replay_future = None
 
                                 total_trajectories = int(collect_batch.batch_size[0])
@@ -319,15 +329,22 @@ class VRPOTrainer(AlgorithmTrainer):
                                             )
                                         )
 
-                                # Sample replay for next epoch (using prefetched host batch when available).
+                                # Sample replay for next epoch (transfer compact uint8/int16 over PCIe, cast on TPU!).
                                 if aux_ep + 1 < aux_phase_epochs:
                                     if next_replay_future is not None:
-                                        collect_batch = next_replay_future.result().to(runtime.device)
+                                        host_replay = next_replay_future.result()
+                                        collect_batch = TrajectoryBuffer.restore_long_dtypes(
+                                            host_replay.to(runtime.device)
+                                        )
                                     else:
-                                        collect_batch = replay_buffer.sample(
+                                        host_replay = replay_buffer.sample(
                                             collect_batch_size,
                                             keys = replay_keys,
-                                        ).to(runtime.device)
+                                            cast_to_long = False,
+                                        )
+                                        collect_batch = TrajectoryBuffer.restore_long_dtypes(
+                                            host_replay.to(runtime.device)
+                                        )
                         finally:
                             if callable(clear_vocab):
                                 clear_vocab()

@@ -277,6 +277,7 @@ class TrajectoryBuffer:
         batch_size: int,
         *,
         keys: tuple[str, ...] | None = None,
+        cast_to_long: bool = True,
     ) -> TensorDict:
         """Sample trajectories uniformly at random without replacement."""
         if self._size == 0:
@@ -291,7 +292,15 @@ class TrajectoryBuffer:
         compact = bool(getattr(self.config, "compact", False))
         for key in selected_keys:
             tensor = self._storage[key][indices]
-            if compact and key in _COMPACT_RESTORE_LONG_KEYS and tensor.dtype != torch.long:
+            if cast_to_long and compact and key in _COMPACT_RESTORE_LONG_KEYS and tensor.dtype != torch.long:
                 tensor = tensor.to(dtype = torch.long)
             sampled_fields[key] = tensor
         return TensorDict(sampled_fields, batch_size = [batch_size], device = self.device)
+
+    @staticmethod
+    def restore_long_dtypes(batch: TensorDict) -> TensorDict:
+        """Promote compact integer fields to ``torch.long`` in-place (ideal after H2D transfer to TPU)."""
+        for key in ("obs_tokens", "avail_tokens", "player_ids", "action_taken"):
+            if key in batch.keys() and batch[key].dtype != torch.long:
+                batch.set(key, batch[key].to(dtype = torch.long))
+        return batch

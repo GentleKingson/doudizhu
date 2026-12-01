@@ -236,6 +236,109 @@ PY
     print(proc.stdout)
 
 
+CHUNK_BYTES = 12 * 1024 * 1024  # 12 MiB chunks avoid Jupyter /api/contents 500 limits on large checkpoints.
+
+
+def colab_upload_file(session: str, local_path: Path, remote_path: str) -> None:
+    """Upload *local_path* to *remote_path*, chunking transparently for files > 12 MiB."""
+    src = Path(local_path).resolve()
+    size = src.stat().st_size
+    if size <= CHUNK_BYTES:
+        run_colab(["upload", "-s", session, str(src), remote_path], check = True)
+        return
+    remote_dir = str(Path(remote_path).parent)
+    part_dir = f"/tmp/colab_up_{int(time.time() * 1000)}_{os.getpid()}"
+    remote_bash(session, f"mkdir -p {shlex.quote(remote_dir)} {shlex.quote(part_dir)}")
+    part_names: list[str] = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with src.open("rb") as f:
+            idx = 0
+            while True:
+                chunk = f.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                pname = f"part_{idx:04d}.bin"
+                pfile = Path(tmpdir) / pname
+                pfile.write_bytes(chunk)
+                run_colab(["upload", "-s", session, str(pfile), f"{part_dir}/{pname}"], check = True)
+                part_names.append(pname)
+                idx += 1
+    remote_exec_py(
+        session,
+        f"""
+from pathlib import Path
+pdir = Path({part_dir!r})
+dst = Path({remote_path!r})
+tmp = dst.with_suffix(dst.suffix + ".reassemble")
+with tmp.open("wb") as out:
+    for name in {part_names!r}:
+        out.write((pdir / name).read_bytes())
+tmp.replace(dst)
+for name in {part_names!r}:
+    (pdir / name).unlink(missing_ok=True)
+pdir.rmdir()
+""",
+    )
+
+
+def colab_download_file(session: str, remote_path: str, local_path: Path) -> None:
+    """Download *remote_path* to *local_path*, chunking transparently for files > 12 MiB."""
+    dst = Path(local_path).resolve()
+    dst.parent.mkdir(parents = True, exist_ok = True)
+    probe = remote_exec_py(
+        session,
+        f"""
+import os
+p = {remote_path!r}
+print("REMOTE_SIZE:" + str(os.path.getsize(p)))
+""",
+    )
+    rsize = 0
+    for line in probe.stdout.splitlines():
+        if line.startswith("REMOTE_SIZE:"):
+            rsize = int(line.split(":", 1)[1].strip())
+    if rsize <= CHUNK_BYTES:
+        run_colab(["download", "-s", session, remote_path, str(dst)], check = True)
+        return
+    part_dir = f"/tmp/colab_dl_{int(time.time() * 1000)}_{os.getpid()}"
+    split_proc = remote_exec_py(
+        session,
+        f"""
+import json
+from pathlib import Path
+src = Path({remote_path!r})
+pdir = Path({part_dir!r})
+pdir.mkdir(parents=True, exist_ok=True)
+names = []
+with src.open("rb") as f:
+    idx = 0
+    while True:
+        chunk = f.read({CHUNK_BYTES})
+        if not chunk:
+            break
+        name = f"part_{{idx:04d}}.bin"
+        (pdir / name).write_bytes(chunk)
+        names.append(name)
+        idx += 1
+print("PART_NAMES:" + json.dumps(names))
+""",
+    )
+    part_names: list[str] = []
+    for line in split_proc.stdout.splitlines():
+        if line.startswith("PART_NAMES:"):
+            part_names = json.loads(line[len("PART_NAMES:") :])
+    tmp_dst = dst.with_suffix(dst.suffix + ".dl")
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir, tmp_dst.open("wb") as out:
+            for name in part_names:
+                pfile = Path(tmpdir) / name
+                run_colab(["download", "-s", session, f"{part_dir}/{name}", str(pfile)], check = True)
+                out.write(pfile.read_bytes())
+        tmp_dst.replace(dst)
+    finally:
+        remote_bash(session, f"rm -rf {shlex.quote(part_dir)}", check = False)
+
+
 def pull_and_sync_experiment_to_drive(
     *,
     session: str,
@@ -282,7 +385,7 @@ print("MANIFEST_PROBE:" + json.dumps(res))
     for fname in remote_files["checkpoints"]:
         if fname.endswith(".pt") and fname not in uploaded_ckpts:
             local_dst = local_stage_dir / "checkpoints" / fname
-            run_colab(["download", "-s", session, f"{remote_run_dir}/checkpoints/{fname}", str(local_dst)], check = True)
+            colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
             rec = drive_store.upload_file_verified(
                 local_dst,
                 parent_id = layout.checkpoints_folder_id,
@@ -292,7 +395,7 @@ print("MANIFEST_PROBE:" + json.dumps(res))
             print(f"[Drive] Verified checkpoint upload: {fname} (id={rec['file_id']}, sha256={rec['sha256'][:12]}...)")
         elif fname == "latest_checkpoint.json":
             local_dst = local_stage_dir / "checkpoints" / fname
-            run_colab(["download", "-s", session, f"{remote_run_dir}/checkpoints/{fname}", str(local_dst)], check = True)
+            colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
             rec = drive_store.upload_file_verified(
                 local_dst,
                 parent_id = layout.checkpoints_folder_id,
@@ -303,7 +406,7 @@ print("MANIFEST_PROBE:" + json.dumps(res))
     # 2. Root logs/configs (metrics.csv, config.json, train.log, etc.)
     for fname in remote_files["root"]:
         local_dst = local_stage_dir / "logs" / fname
-        run_colab(["download", "-s", session, f"{remote_run_dir}/{fname}", str(local_dst)], check = True)
+        colab_download_file(session, f"{remote_run_dir}/{fname}", local_dst)
         rec = drive_store.upload_file_verified(
             local_dst,
             parent_id = layout.logs_folder_id,
@@ -314,7 +417,7 @@ print("MANIFEST_PROBE:" + json.dumps(res))
     # 3. Eval results
     for fname in remote_files["evals"]:
         local_dst = local_stage_dir / "evals" / fname
-        run_colab(["download", "-s", session, f"{remote_run_dir}/evals/{fname}", str(local_dst)], check = True)
+        colab_download_file(session, f"{remote_run_dir}/evals/{fname}", local_dst)
         rec = drive_store.upload_file_verified(
             local_dst,
             parent_id = layout.evals_folder_id,
@@ -389,7 +492,7 @@ def restore_latest_checkpoint_from_drive(
     remote_ckpt_dir = f"{remote_run_dir}/checkpoints"
     remote_ckpt_path = f"{remote_ckpt_dir}/{best_name}"
     remote_bash(session, f"mkdir -p {shlex.quote(remote_ckpt_dir)}")
-    run_colab(["upload", "-s", session, str(local_ckpt), remote_ckpt_path], check = True)
+    colab_upload_file(session, local_ckpt, remote_ckpt_path)
 
     # Verify remote hash matches Drive hash!
     check_proc = remote_exec_py(
@@ -483,12 +586,13 @@ def run_resilient_training(
         # Launch remote training as detached process so orchestrator can periodically sync to Drive!
         start_cmd = f"""
         set -euo pipefail
-        mkdir -p {shlex.quote(remote_run_dir)}
+        mkdir -p {shlex.quote(remote_run_dir)} /content/tpu_compile_cache
         cd {REMOTE_REPO_DIR}
         rm -f {shlex.quote(remote_run_dir)}/exit_code.txt
         nohup bash -c '
             export WANDB_DISABLED=true
             export PYTHONUNBUFFERED=1
+            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=/content/tpu_compile_cache
             python3 -m marvel.train --logging-dir {shlex.quote(remote_run_dir)} --run-name {shlex.quote(layout.experiment_id)} --auto-resume {args_str}
             rc=$?
             echo "$rc" > {shlex.quote(remote_run_dir)}/exit_code.txt

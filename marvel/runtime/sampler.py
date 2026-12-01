@@ -85,7 +85,14 @@ class Sampler:
         self._action_vocab_num_tokens = (
             game_attr("num_tokens") if self._action_vocab_spec is not None else None
         )
-        if self._action_vocab_spec is not None and "avail_action_ids" not in specs:
+        compact_host_buffers = (self.buffer_device != self.device) and is_tpu_device(self.device)
+        if compact_host_buffers:
+            specs = trajectory_field_specs(
+                self.game,
+                compact = True,
+                include_action_ids = self._action_vocab_spec is not None,
+            )
+        elif self._action_vocab_spec is not None and "avail_action_ids" not in specs:
             specs["avail_action_ids"] = trajectory_field_specs(
                 self.game,
                 include_action_ids = True,
@@ -95,6 +102,7 @@ class Sampler:
             game = self.game,
             device = self.buffer_device,
             field_specs = specs,
+            compact = compact_host_buffers,
         )
         self._buffer_config = buffer_config
 
@@ -195,6 +203,11 @@ class Sampler:
                 # Skip transferring unused [B, T, 35, 5] int64 avail_tokens to TPU when vocab IDs are ready.
                 transfer_keys = tuple(k for k in transfer_keys if k not in {"avail_tokens", "avail_is_commit", "is_terminal"})
             collect_batch = collect_batch.select(*transfer_keys).to(self.device)
+            if self._buffer_config.compact:
+                # Cast compact uint8/int16 index fields to torch.long on TPU (avoids 4x-8x PCIe overhead!).
+                for k in ("obs_tokens", "avail_tokens", "player_ids", "action_taken"):
+                    if k in collect_batch.keys() and collect_batch[k].dtype != torch.long:
+                        collect_batch.set(k, collect_batch[k].to(dtype = torch.long))
         else:
             self.last_collect_batch_cpu = None
         return collect_batch
@@ -268,10 +281,13 @@ class Sampler:
         # avoiding torch.compile recompilation on varying T.  The attention
         # mask zeros out padding positions, so correctness is preserved.
         # cache_only=True only needs num_steps and obs_tokens (skip transferring large obs_channels/actions).
+        obs_tok_rebuild = self.rollout_buffer["obs_tokens"].to(self.device)
+        if obs_tok_rebuild.dtype != torch.long:
+            obs_tok_rebuild = obs_tok_rebuild.to(dtype = torch.long)
         rollout = TensorDict(
             {
-                "num_steps": num_steps,
-                "obs_tokens": self.rollout_buffer["obs_tokens"],
+                "num_steps": num_steps.to(self.device),
+                "obs_tokens": obs_tok_rebuild,
             },
             batch_size = [self.rollout_batch_size],
             device = self.device,

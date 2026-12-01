@@ -185,12 +185,21 @@ def profile_vrpo(
             synchronize_device(dev)
             t_ceval = time.perf_counter() - t0
 
-            # 3. Replay add (CPU-direct when available)
+            # 3. Replay add (CPU-direct when available) + early prefetch overlapping policy phase!
             t0 = time.perf_counter()
             replay_src = sampler.last_collect_batch_cpu if (sampler.last_collect_batch_cpu is not None and buf_dev.type == "cpu") else rollout
             replay_buf.add(replay_src)
             synchronize_device(dev)
             t_radd = time.perf_counter() - t0
+
+            next_fut: Future | None = None
+            if prefetch_pool is not None and aux_phase_epochs > 1:
+                next_fut = prefetch_pool.submit(
+                    replay_buf.sample,
+                    collect_batch_size,
+                    keys = replay_keys,
+                    cast_to_long = False,
+                )
 
             # 4. Policy update
             t0 = time.perf_counter()
@@ -224,9 +233,15 @@ def profile_vrpo(
                 agent_base.refresh_action_vocab_cache()
             try:
                 for aux_ep in range(aux_phase_epochs):
-                    fut: Future | None = None
-                    if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
-                        fut = prefetch_pool.submit(replay_buf.sample, collect_batch_size, keys = replay_keys)
+                    if aux_ep > 0 and prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
+                        next_fut = prefetch_pool.submit(
+                            replay_buf.sample,
+                            collect_batch_size,
+                            keys = replay_keys,
+                            cast_to_long = False,
+                        )
+                    elif aux_ep > 0:
+                        next_fut = None
                     perm = torch.randperm(collect_batch_size, device = dev)
                     for s in range(0, collect_batch_size, mini_batch_size):
                         e = min(s + mini_batch_size, collect_batch_size)
@@ -245,7 +260,8 @@ def profile_vrpo(
                         c_opt_step()
                         last_qv = ql.qv_lbd_loss_mean.detach()
                     if aux_ep + 1 < aux_phase_epochs:
-                        collect_batch = (fut.result() if fut is not None else replay_buf.sample(collect_batch_size, keys = replay_keys)).to(dev)
+                        host_r = next_fut.result() if next_fut is not None else replay_buf.sample(collect_batch_size, keys = replay_keys, cast_to_long = False)
+                        collect_batch = TrajectoryBuffer.restore_long_dtypes(host_r.to(dev))
             finally:
                 agent_base.clear_action_vocab_cache()
             synchronize_device(dev)
