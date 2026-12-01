@@ -389,6 +389,8 @@ class CheckpointManager:
         resolve_cfg = getattr(model_cls, "resolve_checkpoint_config", None)
         if callable(resolve_cfg):
             resolved_cfg = resolve_cfg(checkpoint, cfg = cfg)
+        if cfg is None and resolved_cfg is not None and hasattr(resolved_cfg, "device"):
+            resolved_cfg.device = str(device)
 
         init_kwargs = dict(model_kwargs or {})
         if resolved_cfg is None:

@@ -20,9 +20,10 @@ import numpy as np
 import torch
 
 import nanopokerlib as npl
-from marvel.device import autocast_context, resolve_device
+from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype, resolve_device
 from marvel.env_batch import EnvStepBatch
 from marvel.model import Agent, KVCache
+from marvel.model.action_vocab import ActionVocabSpec, build_doudizhu_action_vocab, lookup_action_vocab_ids_np
 from marvel.model.tensordict import TensorDict
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
 
@@ -125,12 +126,14 @@ class MarvelCheckpointPolicy:
         device: str | torch.device = "cpu",
         action_temp: float = 0.0,
         amp_dtype: str | torch.dtype | None = None,
+        use_compile: bool | None = None,
         checkpoint_state_key: str = "agent_state_dict",
     ) -> None:
         self.name = str(name)
         self.device = resolve_device(device, allow_fallback = True)
         self.action_temp = float(action_temp)
         self.amp_dtype = amp_dtype
+        self._use_compile = is_tpu_device(self.device) if use_compile is None else bool(use_compile)
 
         if agent is not None:
             self.agent = agent.to(self.device).eval()
@@ -147,6 +150,10 @@ class MarvelCheckpointPolicy:
         else:
             raise ValueError("MarvelCheckpointPolicy requires either checkpoint or agent.")
 
+        self._call_agent: Any = self.agent
+        self._compiled_once: bool = False
+        self._vocab_spec: ActionVocabSpec | None = None
+        self._num_tokens: int = 0
         self._kv: KVCache | None = None
         self._batch_size: int = 0
         self._num_players: int = 3
@@ -155,6 +162,17 @@ class MarvelCheckpointPolicy:
     def prepare(self, *, batch_size: int, game: Any) -> None:
         self._batch_size = int(batch_size)
         self._num_players = int(game.NUM_PLAYERS)
+        self._num_tokens = int(game.NUM_TOKENS)
+        self._vocab_spec = (
+            build_doudizhu_action_vocab(game)
+            if getattr(self.agent, "_action_encoder_mode", None) == "vocab"
+            else None
+        )
+        if is_tpu_device(self.device):
+            torch.set_float32_matmul_precision("medium")
+            if self._use_compile and not self._compiled_once:
+                self._call_agent = torch.compile(self.agent, backend = "tpu", dynamic = False)
+                self._compiled_once = True
         max_horizon = int(game.MAX_GAME_HORIZON)
         decoder_cfg = self.agent.decoder.config
         kv_heads = (
@@ -163,7 +181,8 @@ class MarvelCheckpointPolicy:
             else decoder_cfg.num_attention_heads
         )
         head_dim = decoder_cfg.hidden_size // decoder_cfg.num_attention_heads
-        cache_dtype = next(self.agent.parameters()).dtype
+        resolved_amp = parse_amp_dtype(self.amp_dtype)
+        cache_dtype = resolved_amp if resolved_amp is not None else next(self.agent.parameters()).dtype
         self._kv = KVCache(
             self.agent.decoder_n_layers,
             self._batch_size * self._num_players,
@@ -183,20 +202,26 @@ class MarvelCheckpointPolicy:
 
     def act_step(self, *, parsed_step: EnvStepBatch, rng: np.random.Generator) -> np.ndarray:
         assert self._kv is not None and self._ones_steps is not None
+        step_dict: dict[str, Any] = {
+            "num_steps": self._ones_steps,
+            "player_ids": parsed_step["player_ids"].unsqueeze(1),
+            "obs_tokens": parsed_step["obs_tokens"].unsqueeze(1),
+            "obs_channels": parsed_step["obs_channels"].unsqueeze(1),
+            "avail_weights": parsed_step["avail_weights"].unsqueeze(1),
+        }
+        if self._vocab_spec is not None:
+            avail_np = parsed_step["avail_tokens"].detach().cpu().numpy()
+            ids_np = lookup_action_vocab_ids_np(avail_np, self._vocab_spec, self._num_tokens)
+            step_dict["avail_action_ids"] = torch.from_numpy(ids_np).unsqueeze(1)
+        else:
+            step_dict["avail_tokens"] = parsed_step["avail_tokens"].unsqueeze(1)
         step_rollout = TensorDict(
-            {
-                "num_steps": self._ones_steps,
-                "player_ids": parsed_step["player_ids"].unsqueeze(1),
-                "obs_tokens": parsed_step["obs_tokens"].unsqueeze(1),
-                "obs_channels": parsed_step["obs_channels"].unsqueeze(1),
-                "avail_tokens": parsed_step["avail_tokens"].unsqueeze(1),
-                "avail_weights": parsed_step["avail_weights"].unsqueeze(1),
-            },
+            step_dict,
             batch_size = [self._batch_size],
             device = self.device,
         )
         with torch.inference_mode(), autocast_context(self.device, amp_dtype = self.amp_dtype):
-            out = self.agent(
+            out = self._call_agent(
                 rollout = step_rollout,
                 use_cache = True,
                 past_key_values = self._kv,
