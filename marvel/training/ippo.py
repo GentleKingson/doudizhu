@@ -4,7 +4,7 @@ import math
 import torch
 import torch.nn as nn
 
-from marvel.device import autocast_context
+from marvel.device import autocast_context, is_tpu_device
 from marvel.model import Agent
 from marvel.optim.common import ExponentialMovingAverageUpdater, apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
@@ -43,6 +43,26 @@ class IPPOTrainer(AlgorithmTrainer):
             agent_model_merge_updater.set_reference_iteration(state.iteration)
 
             agent_model = runtime.prepare(agent_model_base)
+            compile_step = (
+                bool(getattr(cfg, "use_compile", False))
+                and bool(getattr(cfg, "compile_train_step", True))
+                and is_tpu_device(runtime.device)
+            )
+            agent_params = list(agent_model_base.parameters())
+            if compile_step:
+                agent_opt_step = torch.compile(agent_optimizer.step, backend = "tpu", dynamic = False)
+                agent_clip_grad = torch.compile(
+                    lambda: nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm),
+                    backend = "tpu",
+                    dynamic = False,
+                )
+                pg_loss_fn = torch.compile(compute_clipped_pg_loss, backend = "tpu", dynamic = False)
+                val_loss_fn = torch.compile(compute_value_loss, backend = "tpu", dynamic = False)
+            else:
+                agent_opt_step = agent_optimizer.step
+                agent_clip_grad = lambda: nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm)
+                pg_loss_fn = compute_clipped_pg_loss
+                val_loss_fn = compute_value_loss
 
             policy_epochs = cfg.ppo.agent_epoch
             amp_dtype = getattr(cfg, "amp_dtype", "none")
@@ -81,6 +101,7 @@ class IPPOTrainer(AlgorithmTrainer):
 
                     log_param_stats = runtime.param_stats_due()
 
+                    deferred_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
                     for epoch in range(policy_epochs):
                         indices = torch.randperm(collect_batch_size, device = runtime.device)
 
@@ -99,13 +120,13 @@ class IPPOTrainer(AlgorithmTrainer):
                                 mb_agent_output = agent_model(rollout = mb_rollout)
 
                             mb_avail_probs_new = mb_agent_output.avail_probs.float()
-                            pg_loss = compute_clipped_pg_loss(
+                            pg_loss = pg_loss_fn(
                                 mb_rollout,
                                 clip_coef = sched.clip_coef,
                                 avail_probs_new = mb_avail_probs_new,
                                 player_advantage = roll_gae.player_advantage[mb_indices],
                             )
-                            value_loss = compute_value_loss(
+                            value_loss = val_loss_fn(
                                 mb_rollout,
                                 player_state_value_pred = mb_agent_output.player_state_value.float(),
                                 player_state_value_target = roll_gae.player_state_value[mb_indices],
@@ -119,24 +140,32 @@ class IPPOTrainer(AlgorithmTrainer):
 
                             agent_optimizer.zero_grad(set_to_none = True)
                             agent_loss_mean.backward()
-                            nn.utils.clip_grad_norm_(agent_model_base.parameters(), cfg.optimizer.grad_max_norm)
+                            agent_clip_grad()
                             if is_first and log_param_stats:
                                 runtime.capture_param_stats(agent_model_base, "agent_stats")
-                            agent_optimizer.step()
+                            agent_opt_step()
 
                             if is_first or is_last:
                                 tag = "agent_initial" if is_first else "agent"
-                                runtime.capture_metrics(
-                                    {
-                                        f"{tag}/pg_loss": runtime.reduce_mean(pg_loss.pg_loss_mean),
-                                        f"{tag}/kl_unif": runtime.reduce_mean(pg_loss.kl_unif_mean),
-                                        f"{tag}/kl_ref": runtime.reduce_mean(pg_loss.kl_ref_mean),
-                                        f"{tag}/clip_frac": runtime.reduce_mean(pg_loss.clip_frac),
-                                        f"{tag}/value_loss": runtime.reduce_mean(value_loss.value_loss_mean),
-                                        f"{tag}/adv_mean": runtime.reduce_mean(pg_loss.adv_mean),
-                                        f"{tag}/adv_std": runtime.reduce_mean(pg_loss.adv_std),
-                                    }
+                                deferred_metrics.append(
+                                    (
+                                        tag,
+                                        {
+                                            "pg_loss": pg_loss.pg_loss_mean.detach(),
+                                            "kl_unif": pg_loss.kl_unif_mean.detach(),
+                                            "kl_ref": pg_loss.kl_ref_mean.detach(),
+                                            "clip_frac": pg_loss.clip_frac.detach(),
+                                            "value_loss": value_loss.value_loss_mean.detach(),
+                                            "adv_mean": pg_loss.adv_mean.detach(),
+                                            "adv_std": pg_loss.adv_std.detach(),
+                                        },
+                                    )
                                 )
+
+                    for tag, mdict in deferred_metrics:
+                        runtime.capture_metrics(
+                            {f"{tag}/{k}": runtime.reduce_mean(v) for k, v in mdict.items()}
+                        )
 
                     agent_model_merge_updater.step(iteration = iteration)
 

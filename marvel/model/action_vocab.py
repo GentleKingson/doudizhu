@@ -12,8 +12,10 @@ and cutting action-encoder FLOPs and HBM by orders of magnitude on TPU.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
+import numpy as np
 import torch
 
 
@@ -206,9 +208,50 @@ def lookup_action_vocab_ids(
     return flat_table[key].to(dtype = torch.long)
 
 
+@dataclass(frozen = True)
+class _NumpyVocabLookup:
+    slot_luts: tuple[np.ndarray, ...]
+    strides: tuple[int, ...]
+    flat_table: np.ndarray
+    num_tokens: int
+
+
+_NUMPY_LOOKUP_CACHE: dict[int, _NumpyVocabLookup] = {}
+
+
+def lookup_action_vocab_ids_np(
+    avail_tokens_np: np.ndarray,
+    spec: ActionVocabSpec,
+    num_tokens: int,
+) -> np.ndarray:
+    """Fast CPU NumPy lookup mapping ``[..., 5]`` action tokens -> ``[...]`` int16 vocab IDs (>=0)."""
+    cache_key = id(spec)
+    np_lut = _NUMPY_LOOKUP_CACHE.get(cache_key)
+    if np_lut is None:
+        np_lut = _NumpyVocabLookup(
+            slot_luts = tuple(t.detach().cpu().numpy().astype(np.int64, copy = True) for t in spec.slot_luts),
+            strides = tuple(int(s) for s in spec.strides),
+            flat_table = spec.flat_table.detach().cpu().numpy().astype(np.int16, copy = True),
+            num_tokens = int(num_tokens),
+        )
+        _NUMPY_LOOKUP_CACHE[cache_key] = np_lut
+
+    clamped = np.clip(avail_tokens_np, 0, np_lut.num_tokens - 1)
+    key = (
+        np_lut.slot_luts[0][clamped[..., 0]] * np_lut.strides[0]
+        + np_lut.slot_luts[1][clamped[..., 1]] * np_lut.strides[1]
+        + np_lut.slot_luts[2][clamped[..., 2]] * np_lut.strides[2]
+        + np_lut.slot_luts[3][clamped[..., 3]] * np_lut.strides[3]
+        + np_lut.slot_luts[4][clamped[..., 4]] * np_lut.strides[4]
+    )
+    ids = np_lut.flat_table[key]
+    return np.maximum(ids, np.int16(0))
+
+
 __all__ = [
     "ActionVocabSpec",
     "build_doudizhu_action_vocab",
     "is_doudizhu_game",
     "lookup_action_vocab_ids",
+    "lookup_action_vocab_ids_np",
 ]

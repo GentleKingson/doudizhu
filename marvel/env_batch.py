@@ -8,6 +8,7 @@ import torch
 from marvel.model.tensordict import TensorDict
 
 from marvel.config import TrainConfig
+from marvel.model.action_vocab import lookup_action_vocab_ids_np
 
 __all__ = [
     "EnvOutcome",
@@ -49,16 +50,25 @@ class EnvStepBatch:
             )
         )
 
+        obs_dict = {
+            "obs_tokens": envs_step.observations.tokens.astype(np.int64),
+            # Channels are 0/1 indicators; store as uint8 to shrink buffer footprint.
+            "obs_channels": envs_step.observations.channels.astype(np.uint8),
+            "player_ids": envs_step.player_ids.astype(np.int64),
+            "avail_tokens": envs_step.available_actions.tokens.astype(np.int64),
+            "avail_weights": envs_step.available_actions.weights,
+            "avail_is_commit": envs_step.available_actions.is_commit.astype(bool),
+        }
+        vocab_spec = getattr(cfg, "action_vocab_spec", None)
+        num_tokens = getattr(cfg, "action_vocab_num_tokens", None)
+        if vocab_spec is not None and num_tokens is not None:
+            obs_dict["avail_action_ids"] = lookup_action_vocab_ids_np(
+                envs_step.available_actions.tokens,
+                vocab_spec,
+                int(num_tokens),
+            )
         observation = TensorDict(
-            {
-                "obs_tokens": envs_step.observations.tokens.astype(np.int64),
-                # Channels are 0/1 indicators; store as uint8 to shrink buffer footprint.
-                "obs_channels": envs_step.observations.channels.astype(np.uint8),
-                "player_ids": envs_step.player_ids.astype(np.int64),
-                "avail_tokens": envs_step.available_actions.tokens.astype(np.int64),
-                "avail_weights": envs_step.available_actions.weights,
-                "avail_is_commit": envs_step.available_actions.is_commit.astype(bool),
-            },
+            obs_dict,
             batch_size = [batch],
             device = device,
         )

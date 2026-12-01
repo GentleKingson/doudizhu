@@ -442,9 +442,15 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         if not isinstance(rollout, TensorDict):
             raise TypeError(f"rollout must be TensorDict, got {type(rollout).__name__}.")
 
+        use_precomputed_action_ids = (
+            require_actions
+            and self._use_action_vocab()
+            and ("avail_action_ids" in rollout.keys())
+        )
         required = ("num_steps", "player_ids", "obs_tokens", "obs_channels")
         if require_actions:
-            required = required + ("avail_tokens", "avail_weights")
+            action_key = "avail_action_ids" if use_precomputed_action_ids else "avail_tokens"
+            required = required + (action_key, "avail_weights")
 
         missing = [k for k in required if k not in rollout.keys()]
         if missing:
@@ -459,10 +465,14 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         if mismatched:
             raise ValueError(f"rollout fields must share one device; mismatched: {', '.join(mismatched)}.")
 
-        long_keys = ("num_steps", "player_ids", "obs_tokens") + (("avail_tokens",) if require_actions else ())
+        long_keys = ("num_steps", "player_ids", "obs_tokens") + (
+            ("avail_tokens",) if (require_actions and not use_precomputed_action_ids) else ()
+        )
         for key in long_keys:
             if rollout[key].dtype != torch.long:
                 raise TypeError(f"rollout['{key}'] must use torch.long dtype.")
+        if use_precomputed_action_ids and rollout["avail_action_ids"].dtype not in self._INTEGRAL_DTYPES:
+            raise TypeError("rollout['avail_action_ids'] must use an integral dtype.")
         if rollout["obs_channels"].dtype not in self._INTEGRAL_DTYPES:
             raise TypeError("rollout['obs_channels'] must use an integral dtype.")
         float_keys = ("avail_weights",) if require_actions else ()
@@ -476,7 +486,10 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         self._shape(rollout["player_ids"], (B, T), "player_ids")
         self._shape(rollout["obs_channels"], (B, T, self.num_players, self.num_channels), "obs_channels")
         if require_actions:
-            _, _, A, _ = self._shape(rollout["avail_tokens"], (B, T, None, None), "avail_tokens")
+            if use_precomputed_action_ids:
+                _, _, A = self._shape(rollout["avail_action_ids"], (B, T, None), "avail_action_ids")
+            else:
+                _, _, A, _ = self._shape(rollout["avail_tokens"], (B, T, None, None), "avail_tokens")
             self._shape(rollout["avail_weights"], (B, T, A), "avail_weights")
 
     @staticmethod

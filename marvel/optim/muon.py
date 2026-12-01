@@ -131,7 +131,7 @@ class Muon(Optimizer):
     def __init__(
         self,
         params: Iterable[torch.nn.Parameter],
-        lr: float = 0.02,
+        lr: float | torch.Tensor = 0.02,
         momentum: float = 0.95,
         weight_decay: float = 0.0,
         nesterov: bool = True,
@@ -144,7 +144,7 @@ class Muon(Optimizer):
         cast_dtype: torch.dtype = torch.float32,
         batch_by_shape: bool = True,
     ) -> None:
-        if lr < 0:
+        if not isinstance(lr, torch.Tensor) and lr < 0:
             raise ValueError(f"Invalid lr: {lr}")
         if not (0.0 <= momentum < 1.0):
             raise ValueError(f"Invalid momentum: {momentum}")
@@ -249,7 +249,10 @@ class Muon(Optimizer):
 
                     # Optional per-parameter LR multiplier (handy in some speedrun setups)
                     lr_mul = float(getattr(p, "lr_mul", 1.0))
-                    p.add_(upd, alpha = -(lr * lr_mul))
+                    if isinstance(lr, torch.Tensor):
+                        p.add_(upd * (-(lr * lr_mul).to(dtype = p.dtype)))
+                    else:
+                        p.add_(upd, alpha = -(lr * lr_mul))
                 continue
 
             # Batched orthogonalization path: group matrices by canonical 2D shape and process as a
@@ -326,7 +329,10 @@ class Muon(Optimizer):
                         adamw_beta1 = b1,
                     )
                     upd = unflatten(orth2d * scale)
-                    p.add_(upd, alpha = -(lr * lr_mul))
+                    if isinstance(lr, torch.Tensor):
+                        p.add_(upd * (-(lr * lr_mul).to(dtype = p.dtype)))
+                    else:
+                        p.add_(upd, alpha = -(lr * lr_mul))
                     continue
 
                 batch = torch.stack([t.to(dtype = cast_dtype) for t in tensors], dim = 0)
@@ -357,7 +363,10 @@ class Muon(Optimizer):
                         adamw_beta1 = b1,
                     )
                     upd = unflatten(orth2d * scale)
-                    p.add_(upd, alpha = -(lr * lr_mul))
+                    if isinstance(lr, torch.Tensor):
+                        p.add_(upd * (-(lr * lr_mul).to(dtype = p.dtype)))
+                    else:
+                        p.add_(upd, alpha = -(lr * lr_mul))
 
         return loss
 

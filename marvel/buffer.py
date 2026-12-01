@@ -27,6 +27,7 @@ __all__ = [
 _COMPACT_RESTORE_LONG_KEYS = frozenset({
     "obs_tokens",
     "avail_tokens",
+    "avail_action_ids",
     "player_ids",
     "action_taken",
 })
@@ -37,6 +38,7 @@ def trajectory_field_specs(
     *,
     compact: bool = False,
     keys: tuple[str, ...] | None = None,
+    include_action_ids: bool = False,
 ) -> dict[str, FieldSpecLike]:
     """Return the standard trajectory field specs for a game.
 
@@ -77,6 +79,10 @@ def trajectory_field_specs(
         "rewards": lambda B, device: torch.zeros([B, T, P], device = device),
         "is_terminal": lambda B, device: torch.zeros([B, T], dtype = torch.bool, device = device),
     }
+    if include_action_ids or (keys is not None and "avail_action_ids" in keys):
+        specs["avail_action_ids"] = lambda B, device: torch.zeros(
+            [B, T, A], dtype = torch.int16, device = device
+        )
     if keys is not None:
         key_set = set(keys)
         specs = {k: v for k, v in specs.items() if k in key_set}
@@ -212,6 +218,8 @@ class TrajectoryBuffer:
                     "Include it in BufferConfig.field_specs before constructing the buffer."
                 )
             target = self._storage.get(key)
+            if value.dtype != target.dtype:
+                value = value.to(dtype = target.dtype)
             target[batch_indices, time_indices] = value
             self._storage.set_(key, target)
 

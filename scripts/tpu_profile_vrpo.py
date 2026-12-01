@@ -54,8 +54,10 @@ def profile_vrpo(
     warmup_iters: int = 1,
     measure_iters: int = 3,
     seed: int = 42,
+    matmul_precision: str = "high",
 ) -> dict[str, Any]:
     import_tpu_if_available()
+    torch.set_float32_matmul_precision(matmul_precision)
     set_global_seed(seed)
     dev = resolve_device(device)
     amp_dtype = parse_amp_dtype(amp_dtype_str)
@@ -90,6 +92,26 @@ def profile_vrpo(
     agent = compiler.compile(agent_base)
     critic = compiler.compile(critic_base)
 
+    compile_step = use_compile and is_tpu_device(dev)
+    a_params = list(agent_base.parameters())
+    c_params = list(critic_base.parameters())
+    if compile_step:
+        a_opt_step = torch.compile(agent_opt.step, backend = "tpu", dynamic = False)
+        c_opt_step = torch.compile(critic_opt.step, backend = "tpu", dynamic = False)
+        a_clip = torch.compile(lambda: nn.utils.clip_grad_norm_(a_params, cfg.optimizer.grad_max_norm), backend = "tpu", dynamic = False)
+        c_clip = torch.compile(lambda: nn.utils.clip_grad_norm_(c_params, cfg.optimizer.grad_max_norm), backend = "tpu", dynamic = False)
+        gae_fn = torch.compile(compute_gae_from_qvalue, backend = "tpu", dynamic = False)
+        pg_fn = torch.compile(compute_clipped_pg_loss, backend = "tpu", dynamic = False)
+        qv_fn = torch.compile(compute_qvalue_loss, backend = "tpu", dynamic = False)
+    else:
+        a_opt_step = agent_opt.step
+        c_opt_step = critic_opt.step
+        a_clip = lambda: nn.utils.clip_grad_norm_(a_params, cfg.optimizer.grad_max_norm)
+        c_clip = lambda: nn.utils.clip_grad_norm_(c_params, cfg.optimizer.grad_max_norm)
+        gae_fn = compute_gae_from_qvalue
+        pg_fn = compute_clipped_pg_loss
+        qv_fn = compute_qvalue_loss
+
     buf_dev = torch.device("cpu") if is_tpu_device(dev) else dev
     sampler = Sampler(
         config = SamplerConfig(
@@ -102,17 +124,23 @@ def profile_vrpo(
             env_seed = seed,
         )
     )
+    use_vocab_ids = bool(agent_base._use_action_vocab() and critic_base._use_action_vocab())
     replay_keys = (
         "num_steps",
         "player_ids",
         "obs_tokens",
         "obs_channels",
-        "avail_tokens",
+        "avail_action_ids" if use_vocab_ids else "avail_tokens",
         "avail_weights",
         "action_taken",
         "rewards",
     )
-    replay_specs = trajectory_field_specs(cfg.game, compact = replay_buffer_compact, keys = replay_keys)
+    replay_specs = trajectory_field_specs(
+        cfg.game,
+        compact = replay_buffer_compact,
+        keys = replay_keys,
+        include_action_ids = use_vocab_ids,
+    )
     replay_buf = TrajectoryBuffer(
         max(replay_buffer_scale * collect_batch_size, 1),
         BufferConfig(game = cfg.game, device = buf_dev, field_specs = replay_specs, compact = replay_buffer_compact),
@@ -157,9 +185,10 @@ def profile_vrpo(
             synchronize_device(dev)
             t_ceval = time.perf_counter() - t0
 
-            # 3. Replay add
+            # 3. Replay add (CPU-direct when available)
             t0 = time.perf_counter()
-            replay_buf.add(rollout)
+            replay_src = sampler.last_collect_batch_cpu if (sampler.last_collect_batch_cpu is not None and buf_dev.type == "cpu") else rollout
+            replay_buf.add(replay_src)
             synchronize_device(dev)
             t_radd = time.perf_counter() - t0
 
@@ -176,13 +205,13 @@ def profile_vrpo(
                         oa = agent(rollout = mb)
                     probs_new = oa.avail_probs.float()
                     with torch.no_grad():
-                        gae = compute_gae_from_qvalue(mb, roll_q[idx], avail_probs_new = probs_new, discount_gamma = cfg.discount_gamma, gae_lambda = cfg.ppo.gae_lambda)
-                    pg = compute_clipped_pg_loss(mb, clip_coef = 0.02, avail_probs_new = probs_new, player_advantage = gae.player_advantage)
+                        gae = gae_fn(mb, roll_q[idx], avail_probs_new = probs_new, discount_gamma = cfg.discount_gamma, gae_lambda = cfg.ppo.gae_lambda)
+                    pg = pg_fn(mb, clip_coef = 0.02, avail_probs_new = probs_new, player_advantage = gae.player_advantage)
                     loss = pg.pg_loss_mean + 0.05 * pg.kl_unif_mean
                     agent_opt.zero_grad(set_to_none = True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(agent_base.parameters(), cfg.optimizer.grad_max_norm)
-                    agent_opt.step()
+                    a_clip()
+                    a_opt_step()
                     last_pg = pg.pg_loss_mean.detach()
             synchronize_device(dev)
             t_pol = time.perf_counter() - t0
@@ -191,29 +220,34 @@ def profile_vrpo(
             t0 = time.perf_counter()
             collect_batch = rollout.select(*replay_keys).to(dev)
             last_qv = None
-            for aux_ep in range(aux_phase_epochs):
-                fut: Future | None = None
-                if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
-                    fut = prefetch_pool.submit(replay_buf.sample, collect_batch_size, keys = replay_keys)
-                perm = torch.randperm(collect_batch_size, device = dev)
-                for s in range(0, collect_batch_size, mini_batch_size):
-                    e = min(s + mini_batch_size, collect_batch_size)
-                    mb = collect_batch[perm[s:e]]
-                    with torch.no_grad():
+            with autocast_context(dev, amp_dtype = amp_dtype):
+                agent_base.refresh_action_vocab_cache()
+            try:
+                for aux_ep in range(aux_phase_epochs):
+                    fut: Future | None = None
+                    if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
+                        fut = prefetch_pool.submit(replay_buf.sample, collect_batch_size, keys = replay_keys)
+                    perm = torch.randperm(collect_batch_size, device = dev)
+                    for s in range(0, collect_batch_size, mini_batch_size):
+                        e = min(s + mini_batch_size, collect_batch_size)
+                        mb = collect_batch[perm[s:e]]
+                        with torch.no_grad():
+                            with autocast_context(dev, amp_dtype = amp_dtype):
+                                probs_new = agent(rollout = mb).avail_probs.float()
                         with autocast_context(dev, amp_dtype = amp_dtype):
-                            probs_new = agent(rollout = mb).avail_probs.float()
-                    with autocast_context(dev, amp_dtype = amp_dtype):
-                        qv = critic(rollout = mb).qvalues.float()
-                    with torch.no_grad():
-                        gae = compute_gae_from_qvalue(mb, qv, avail_probs_new = probs_new, discount_gamma = cfg.discount_gamma, gae_lambda = cfg.vrpo.gae_lambda)
-                    ql = compute_qvalue_loss(mb, qv, qvalue_lbd_true = gae.qvalue_lbd_true, qvalue_td1_true = gae.qvalue_td1_true)
-                    critic_opt.zero_grad(set_to_none = True)
-                    ql.qv_lbd_loss_mean.backward()
-                    nn.utils.clip_grad_norm_(critic_base.parameters(), cfg.optimizer.grad_max_norm)
-                    critic_opt.step()
-                    last_qv = ql.qv_lbd_loss_mean.detach()
-                if aux_ep + 1 < aux_phase_epochs:
-                    collect_batch = (fut.result() if fut is not None else replay_buf.sample(collect_batch_size, keys = replay_keys)).to(dev)
+                            qv = critic(rollout = mb).qvalues.float()
+                        with torch.no_grad():
+                            gae = gae_fn(mb, qv, avail_probs_new = probs_new, discount_gamma = cfg.discount_gamma, gae_lambda = cfg.vrpo.gae_lambda)
+                        ql = qv_fn(mb, qv, qvalue_lbd_true = gae.qvalue_lbd_true, qvalue_td1_true = gae.qvalue_td1_true)
+                        critic_opt.zero_grad(set_to_none = True)
+                        ql.qv_lbd_loss_mean.backward()
+                        c_clip()
+                        c_opt_step()
+                        last_qv = ql.qv_lbd_loss_mean.detach()
+                    if aux_ep + 1 < aux_phase_epochs:
+                        collect_batch = (fut.result() if fut is not None else replay_buf.sample(collect_batch_size, keys = replay_keys)).to(dev)
+            finally:
+                agent_base.clear_action_vocab_cache()
             synchronize_device(dev)
             t_crit = time.perf_counter() - t0
             t_total = time.perf_counter() - t_iter0
@@ -281,6 +315,7 @@ def main() -> None:
     p.add_argument("--use-sparse-encoding", action = "store_true")
     p.add_argument("--warmup-iters", type = int, default = 1)
     p.add_argument("--measure-iters", type = int, default = 3)
+    p.add_argument("--matmul-precision", default = "high")
     p.add_argument("--out-json", type = Path, default = None)
     args = p.parse_args()
 
@@ -299,6 +334,7 @@ def main() -> None:
         use_sparse_encoding = args.use_sparse_encoding,
         warmup_iters = args.warmup_iters,
         measure_iters = args.measure_iters,
+        matmul_precision = args.matmul_precision,
     )
     txt = json.dumps(res, indent = 2)
     print(txt)

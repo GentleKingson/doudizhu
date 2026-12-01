@@ -8,7 +8,7 @@ import torch.nn as nn
 
 from marvel.buffer import BufferConfig, TrajectoryBuffer, trajectory_field_specs
 from marvel.config import TrainConfig
-from marvel.device import autocast_context, resolve_device
+from marvel.device import autocast_context, is_tpu_device, resolve_device
 from marvel.model import Agent, CentralCritic
 from marvel.optim.common import ExponentialMovingAverageUpdater, apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
@@ -59,17 +59,55 @@ class VRPOTrainer(AlgorithmTrainer):
             agent_model = runtime.prepare(agent_model_base)
             critic_model = runtime.prepare(critic_model_base)
 
+            compile_step = (
+                bool(getattr(cfg, "use_compile", False))
+                and bool(getattr(cfg, "compile_train_step", True))
+                and is_tpu_device(runtime.device)
+            )
+            agent_params = list(agent_model_base.parameters())
+            critic_params = list(critic_model_base.parameters())
+            if compile_step:
+                agent_opt_step = torch.compile(agent_optimizer.step, backend = "tpu", dynamic = False)
+                critic_opt_step = torch.compile(critic_optimizer.step, backend = "tpu", dynamic = False)
+                agent_clip_grad = torch.compile(
+                    lambda: nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm),
+                    backend = "tpu",
+                    dynamic = False,
+                )
+                critic_clip_grad = torch.compile(
+                    lambda: nn.utils.clip_grad_norm_(critic_params, cfg.optimizer.grad_max_norm),
+                    backend = "tpu",
+                    dynamic = False,
+                )
+                gae_from_q_fn = torch.compile(compute_gae_from_qvalue, backend = "tpu", dynamic = False)
+                pg_loss_fn = torch.compile(compute_clipped_pg_loss, backend = "tpu", dynamic = False)
+                qv_loss_fn = torch.compile(compute_qvalue_loss, backend = "tpu", dynamic = False)
+            else:
+                agent_opt_step = agent_optimizer.step
+                critic_opt_step = critic_optimizer.step
+                agent_clip_grad = lambda: nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm)
+                critic_clip_grad = lambda: nn.utils.clip_grad_norm_(critic_params, cfg.optimizer.grad_max_norm)
+                gae_from_q_fn = compute_gae_from_qvalue
+                pg_loss_fn = compute_clipped_pg_loss
+                qv_loss_fn = compute_qvalue_loss
+
             P = int(get_game_attr(game, "num_players"))
 
             policy_epochs = cfg.ppo.agent_epoch
             aux_phase_epochs = cfg.vrpo.aux_epoch
 
+            use_vocab_ids = bool(
+                callable(getattr(agent_model_base, "_use_action_vocab", None))
+                and agent_model_base._use_action_vocab()
+                and callable(getattr(critic_model_base, "_use_action_vocab", None))
+                and critic_model_base._use_action_vocab()
+            )
             replay_keys = (
                 "num_steps",
                 "player_ids",
                 "obs_tokens",
                 "obs_channels",
-                "avail_tokens",
+                "avail_action_ids" if use_vocab_ids else "avail_tokens",
                 "avail_weights",
                 "action_taken",
                 "rewards",
@@ -79,6 +117,7 @@ class VRPOTrainer(AlgorithmTrainer):
                 game,
                 compact = compact_replay,
                 keys = replay_keys,
+                include_action_ids = use_vocab_ids,
             )
             buffer_config = BufferConfig(
                 game = cfg.game,
@@ -118,11 +157,18 @@ class VRPOTrainer(AlgorithmTrainer):
                                     roll_critic_output = critic_model(rollout = rollout)
                                 roll_qvalues = roll_critic_output.qvalues.detach().float()
 
-                        replay_buffer.add(rollout)
+                        # Add directly from host CPU copy when available (eliminates redundant TPU->CPU D2H copy).
+                        replay_source = (
+                            runtime.last_rollout_cpu
+                            if (runtime.last_rollout_cpu is not None and rollout_buffer_device.type == "cpu")
+                            else rollout
+                        )
+                        replay_buffer.add(replay_source)
 
                         log_param_stats = runtime.param_stats_due()
 
-                        # Policy updates
+                        # Policy updates (defer metric .item() host syncs until end of phase!)
+                        deferred_policy_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
                         for epoch in range(policy_epochs):
                             indices = torch.randperm(collect_batch_size, device = runtime.device)
 
@@ -144,7 +190,7 @@ class VRPOTrainer(AlgorithmTrainer):
                                 mb_qvalues = roll_qvalues[mb_indices]
 
                                 with torch.no_grad():
-                                    mb_gae = compute_gae_from_qvalue(
+                                    mb_gae = gae_from_q_fn(
                                         mb_rollout,
                                         mb_qvalues,
                                         avail_probs_new = mb_avail_probs_new,
@@ -152,7 +198,7 @@ class VRPOTrainer(AlgorithmTrainer):
                                         gae_lambda = cfg.ppo.gae_lambda,
                                     )
 
-                                pg_loss = compute_clipped_pg_loss(
+                                pg_loss = pg_loss_fn(
                                     mb_rollout,
                                     clip_coef = sched.clip_coef,
                                     avail_probs_new = mb_avail_probs_new,
@@ -163,107 +209,133 @@ class VRPOTrainer(AlgorithmTrainer):
 
                                 agent_optimizer.zero_grad(set_to_none = True)
                                 agent_loss_mean.backward()
-                                nn.utils.clip_grad_norm_(agent_model_base.parameters(), cfg.optimizer.grad_max_norm)
+                                agent_clip_grad()
                                 if is_first and log_param_stats:
                                     runtime.capture_param_stats(agent_model_base, "agent_stats")
-                                agent_optimizer.step()
+                                agent_opt_step()
 
                                 if is_first or is_last:
                                     tag = "agent_initial" if is_first else "agent"
-                                    runtime.capture_metrics(
-                                        {
-                                            f"{tag}/pg_loss": runtime.reduce_mean(pg_loss.pg_loss_mean),
-                                            f"{tag}/kl_unif": runtime.reduce_mean(pg_loss.kl_unif_mean),
-                                            f"{tag}/kl_ref": runtime.reduce_mean(pg_loss.kl_ref_mean),
-                                            f"{tag}/clip_frac": runtime.reduce_mean(pg_loss.clip_frac),
-                                            f"{tag}/adv_mean": runtime.reduce_mean(pg_loss.adv_mean),
-                                            f"{tag}/adv_std": runtime.reduce_mean(pg_loss.adv_std),
-                                        }
+                                    deferred_policy_metrics.append(
+                                        (
+                                            tag,
+                                            {
+                                                "pg_loss": pg_loss.pg_loss_mean.detach(),
+                                                "kl_unif": pg_loss.kl_unif_mean.detach(),
+                                                "kl_ref": pg_loss.kl_ref_mean.detach(),
+                                                "clip_frac": pg_loss.clip_frac.detach(),
+                                                "adv_mean": pg_loss.adv_mean.detach(),
+                                                "adv_std": pg_loss.adv_std.detach(),
+                                            },
+                                        )
                                     )
+
+                        for tag, mdict in deferred_policy_metrics:
+                            runtime.capture_metrics(
+                                {f"{tag}/{k}": runtime.reduce_mean(v) for k, v in mdict.items()}
+                            )
 
                         # Critic updates — first epoch uses fresh rollout (on-policy),
                         # remaining epochs sample uniformly from replay.
                         collect_batch = rollout.select(*replay_keys).to(runtime.device)
                         next_replay_future: Future | None = None
-                        for aux_ep in range(aux_phase_epochs):
-                            if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
-                                next_replay_future = prefetch_pool.submit(
-                                    replay_buffer.sample,
-                                    collect_batch_size,
-                                    keys = replay_keys,
-                                )
-                            else:
-                                next_replay_future = None
-
-                            total_trajectories = int(collect_batch.batch_size[0])
-                            if total_trajectories == 0:
-                                continue
-
-                            perm = torch.randperm(total_trajectories, device = runtime.device)
-
-                            for start in range(0, total_trajectories, mini_batch_size):
-                                end = min(start + mini_batch_size, total_trajectories)
-                                batch_idx = perm[start:end]
-                                if batch_idx.numel() == 0:
-                                    continue
-
-                                is_first_critic = (aux_ep == 0 and start == 0)
-                                is_last_critic = (aux_ep == aux_phase_epochs - 1 and end >= collect_batch_size)
-
-                                mb_rollout = collect_batch[batch_idx]
-
-                                with torch.no_grad():
-                                    with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                        mb_agent_output = agent_model(rollout = mb_rollout)
-                                    mb_avail_probs_new = mb_agent_output.avail_probs.float()
-
-                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                    mb_critic_out = critic_model(rollout = mb_rollout)
-                                mb_qvalues = mb_critic_out.qvalues.float()
-
-                                with torch.no_grad():
-                                    mb_gae = compute_gae_from_qvalue(
-                                        mb_rollout,
-                                        mb_qvalues,
-                                        avail_probs_new = mb_avail_probs_new,
-                                        discount_gamma = cfg.discount_gamma,
-                                        gae_lambda = cfg.vrpo.gae_lambda,
-                                    )
-
-                                qvalue_loss = compute_qvalue_loss(
-                                    mb_rollout,
-                                    mb_qvalues,
-                                    qvalue_lbd_true = mb_gae.qvalue_lbd_true,
-                                    qvalue_td1_true = mb_gae.qvalue_td1_true,
-                                )
-                                qv_lbd_loss_mean = qvalue_loss.qv_lbd_loss_mean
-                                qv_td1_loss_mean = qvalue_loss.qv_td1_loss_mean
-
-                                critic_optimizer.zero_grad(set_to_none = True)
-                                qv_lbd_loss_mean.backward()
-                                nn.utils.clip_grad_norm_(critic_model_base.parameters(), cfg.optimizer.grad_max_norm)
-                                if is_first_critic and log_param_stats:
-                                    runtime.capture_param_stats(critic_model_base, "critic_stats")
-                                critic_optimizer.step()
-
-                                if is_first_critic or is_last_critic:
-                                    tag = "critic_initial" if is_first_critic else "critic"
-                                    runtime.capture_metrics(
-                                        {
-                                            f"{tag}/qv_lbd_loss": runtime.reduce_mean(qv_lbd_loss_mean),
-                                            f"{tag}/qv_td1_loss": runtime.reduce_mean(qv_td1_loss_mean),
-                                        }
-                                    )
-
-                            # Sample replay for next epoch (using prefetched host batch when available).
-                            if aux_ep + 1 < aux_phase_epochs:
-                                if next_replay_future is not None:
-                                    collect_batch = next_replay_future.result().to(runtime.device)
-                                else:
-                                    collect_batch = replay_buffer.sample(
+                        deferred_critic_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
+                        refresh_vocab = getattr(agent_model_base, "refresh_action_vocab_cache", None)
+                        clear_vocab = getattr(agent_model_base, "clear_action_vocab_cache", None)
+                        if callable(refresh_vocab):
+                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                refresh_vocab()
+                        try:
+                            for aux_ep in range(aux_phase_epochs):
+                                if prefetch_pool is not None and aux_ep + 1 < aux_phase_epochs:
+                                    next_replay_future = prefetch_pool.submit(
+                                        replay_buffer.sample,
                                         collect_batch_size,
                                         keys = replay_keys,
-                                    ).to(runtime.device)
+                                    )
+                                else:
+                                    next_replay_future = None
+
+                                total_trajectories = int(collect_batch.batch_size[0])
+                                if total_trajectories == 0:
+                                    continue
+
+                                perm = torch.randperm(total_trajectories, device = runtime.device)
+
+                                for start in range(0, total_trajectories, mini_batch_size):
+                                    end = min(start + mini_batch_size, total_trajectories)
+                                    batch_idx = perm[start:end]
+                                    if batch_idx.numel() == 0:
+                                        continue
+
+                                    is_first_critic = (aux_ep == 0 and start == 0)
+                                    is_last_critic = (aux_ep == aux_phase_epochs - 1 and end >= collect_batch_size)
+
+                                    mb_rollout = collect_batch[batch_idx]
+
+                                    with torch.no_grad():
+                                        with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                            mb_agent_output = agent_model(rollout = mb_rollout)
+                                        mb_avail_probs_new = mb_agent_output.avail_probs.float()
+
+                                    with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                        mb_critic_out = critic_model(rollout = mb_rollout)
+                                    mb_qvalues = mb_critic_out.qvalues.float()
+
+                                    with torch.no_grad():
+                                        mb_gae = gae_from_q_fn(
+                                            mb_rollout,
+                                            mb_qvalues,
+                                            avail_probs_new = mb_avail_probs_new,
+                                            discount_gamma = cfg.discount_gamma,
+                                            gae_lambda = cfg.vrpo.gae_lambda,
+                                        )
+
+                                    qvalue_loss = qv_loss_fn(
+                                        mb_rollout,
+                                        mb_qvalues,
+                                        qvalue_lbd_true = mb_gae.qvalue_lbd_true,
+                                        qvalue_td1_true = mb_gae.qvalue_td1_true,
+                                    )
+                                    qv_lbd_loss_mean = qvalue_loss.qv_lbd_loss_mean
+                                    qv_td1_loss_mean = qvalue_loss.qv_td1_loss_mean
+
+                                    critic_optimizer.zero_grad(set_to_none = True)
+                                    qv_lbd_loss_mean.backward()
+                                    critic_clip_grad()
+                                    if is_first_critic and log_param_stats:
+                                        runtime.capture_param_stats(critic_model_base, "critic_stats")
+                                    critic_opt_step()
+
+                                    if is_first_critic or is_last_critic:
+                                        tag = "critic_initial" if is_first_critic else "critic"
+                                        deferred_critic_metrics.append(
+                                            (
+                                                tag,
+                                                {
+                                                    "qv_lbd_loss": qv_lbd_loss_mean.detach(),
+                                                    "qv_td1_loss": qv_td1_loss_mean.detach(),
+                                                },
+                                            )
+                                        )
+
+                                # Sample replay for next epoch (using prefetched host batch when available).
+                                if aux_ep + 1 < aux_phase_epochs:
+                                    if next_replay_future is not None:
+                                        collect_batch = next_replay_future.result().to(runtime.device)
+                                    else:
+                                        collect_batch = replay_buffer.sample(
+                                            collect_batch_size,
+                                            keys = replay_keys,
+                                        ).to(runtime.device)
+                        finally:
+                            if callable(clear_vocab):
+                                clear_vocab()
+
+                        for tag, mdict in deferred_critic_metrics:
+                            runtime.capture_metrics(
+                                {f"{tag}/{k}": runtime.reduce_mean(v) for k, v in mdict.items()}
+                            )
 
                         agent_model_merge_updater.step(iteration = iteration)
 

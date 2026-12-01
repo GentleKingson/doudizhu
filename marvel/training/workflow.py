@@ -151,6 +151,11 @@ class TrainingWorkflow(RuntimeOrchestrator):
         self.checkpoint_policy = CheckpointPolicy(self)
         self.attach_sampler(self._make_sampler())
         self._state: CheckpointState | None = None
+        self.last_rollout_cpu: Any = None
+        if is_tpu_device(self.device):
+            prec = str(getattr(self.cfg, "tpu_matmul_precision", "medium") or "medium").strip().lower()
+            if prec in {"medium", "high", "highest"}:
+                torch.set_float32_matmul_precision(prec)
 
     def _make_sampler(self) -> Sampler:
         if int(self.cfg.rollout_batch_size) % self.world_size != 0:
@@ -198,6 +203,7 @@ class TrainingWorkflow(RuntimeOrchestrator):
     def collect_trajectories(self, agent_model: torch.nn.Module) -> Any:
         sampler = self._require_sampler()
         rollout = sampler.collect(agent_model = agent_model)
+        self.last_rollout_cpu = getattr(sampler, "last_collect_batch_cpu", None)
         self.sync_step_totals_from_sampler()
         # Auto-sync step totals into checkpoint state.
         if self._state is not None:
@@ -211,23 +217,24 @@ class TrainingWorkflow(RuntimeOrchestrator):
         self,
         rollout: Any,
     ) -> None:
-        collect_batch_size = int(rollout["rewards"].shape[0])
+        source = self.last_rollout_cpu if self.last_rollout_cpu is not None else rollout
+        collect_batch_size = int(source["rewards"].shape[0])
         if int(collect_batch_size) <= 0:
             raise ValueError("rollout batch dimension must be positive when logging statistics.")
 
         env_steps_total = self.env_steps_total
         game_steps_total = self.game_steps_total
         game_steps_info = compute_commit_step_counts(
-            rollout["avail_is_commit"],
-            rollout["action_taken"],
-            rollout["num_steps"],
+            source["avail_is_commit"],
+            source["action_taken"],
+            source["num_steps"],
         )
-        hand_return0_mean = rollout["rewards"][:, :, 0].sum() / int(collect_batch_size)
+        hand_return0_mean = source["rewards"][:, :, 0].sum() / int(collect_batch_size)
         metrics: dict[str, float | int | None] = {
             "statistics/env_steps_total": env_steps_total,
             "statistics/game_steps_total": game_steps_total,
             "statistics/return0_mean": self.reduce_mean(hand_return0_mean),
-            "statistics/env_steps_mean": self.reduce_mean(rollout["num_steps"].float().mean()),
+            "statistics/env_steps_mean": self.reduce_mean(source["num_steps"].float().mean()),
             "statistics/game_steps_mean": self.reduce_mean(game_steps_info.float().mean()),
         }
         self.capture_metrics(metrics)

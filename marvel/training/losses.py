@@ -83,9 +83,11 @@ def compute_clipped_pg_loss(
     mask_f = player_mask.to(dtype = avail_probs_new.dtype)
     valid_count = mask_f.sum().clamp(min = 1.0)
 
-    action_index = action_taken.clamp(min = 0, max = A - 1).unsqueeze(-1)
-    action_prob_new = avail_probs_new.gather(dim = 2, index = action_index).squeeze(-1)
-    action_prob_ref = avail_probs_ref.gather(dim = 2, index = action_index).squeeze(-1)
+    action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
+        dtype = avail_probs_new.dtype
+    )
+    action_prob_new = (avail_probs_new * action_oh).sum(dim = 2)
+    action_prob_ref = (avail_probs_ref * action_oh).sum(dim = 2)
 
     avail_probs_unif = avail_weights / avail_weights.sum(dim = -1, keepdim = True).clamp(min = 1e-8)
 
@@ -226,8 +228,11 @@ def compute_qvalue_loss(
     if qvalue_td1_true.shape != (B, T, P):
         raise ValueError("qvalue_td1_true must have shape [B, T, P].")
 
-    action_index = action_taken.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, P)
-    qvalue_pred = state_qvalues.gather(dim = 2, index = action_index).squeeze(2)  # [B, T, P]
+    A = state_qvalues.shape[2]
+    action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
+        dtype = state_qvalues.dtype
+    ).unsqueeze(-1)
+    qvalue_pred = (state_qvalues * action_oh).sum(dim = 2)  # [B, T, P]
 
     time_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
     history_mask = time_range < num_steps.unsqueeze(1)

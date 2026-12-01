@@ -157,12 +157,13 @@ class TrainConfig:
     use_compile: bool = True
     compile_backend: str = "auto"
     amp_dtype: str = "none"
+    tpu_matmul_precision: str = "medium"
     use_sparse_encoding: bool | None = None
     action_encoder_mode: str = "auto"
     sampler_buffer_device: str = "auto"
     vectorized_gae: bool = True
     chunked_critic_eval: bool = True
-    compile_train_step: bool = False
+    compile_train_step: bool = True
 
     resume_from: str | None = None
     resume_optimizer: bool = True

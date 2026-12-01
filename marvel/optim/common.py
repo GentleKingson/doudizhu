@@ -138,8 +138,17 @@ class IterationWeightedAverageUpdater(ExponentialMovingAverageUpdater):
 
 
 def apply_learning_rate(optimizer: Optimizer | MultiOptimizer, lr: float) -> None:
+    lr_f = float(lr)
     for group in optimizer.param_groups:
-        group["lr"] = lr
+        current = group.get("lr")
+        if isinstance(current, torch.Tensor):
+            params = group.get("params")
+            if params and current.device != params[0].device:
+                current = current.to(device = params[0].device)
+                group["lr"] = current
+            current.fill_(lr_f)
+        else:
+            group["lr"] = lr_f
 
 
 __all__ = [

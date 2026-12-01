@@ -8,9 +8,10 @@ import torch
 from marvel.model.tensordict import TensorDict
 
 from marvel.buffer import BufferConfig, FieldSpecLike, TrajectoryBuffer, trajectory_field_specs
-from marvel.device import autocast_context, parse_amp_dtype
+from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype
 from marvel.env_batch import EnvStepBatch
 from marvel.model import KVCache
+from marvel.model.action_vocab import build_doudizhu_action_vocab
 from marvel.utils import unwrap_distributed_module
 
 
@@ -38,7 +39,8 @@ class SamplerConfig:
         if not math.isfinite(temperature):
             raise ValueError("sampling_temperature must be finite.")
         if self.field_specs is None:
-            specs = trajectory_field_specs(self.game)
+            include_ids = build_doudizhu_action_vocab(self.game) is not None
+            specs = trajectory_field_specs(self.game, include_action_ids = include_ids)
             object.__setattr__(self, "field_specs", specs)
 
 
@@ -79,6 +81,16 @@ class Sampler:
         self._use_commit_buffer = self.collect_batch_size > 0
 
         specs = dict(config.field_specs)
+        self._action_vocab_spec = build_doudizhu_action_vocab(self.game)
+        self._action_vocab_num_tokens = (
+            game_attr("num_tokens") if self._action_vocab_spec is not None else None
+        )
+        if self._action_vocab_spec is not None and "avail_action_ids" not in specs:
+            specs["avail_action_ids"] = trajectory_field_specs(
+                self.game,
+                include_action_ids = True,
+                keys = ("avail_action_ids",),
+            )["avail_action_ids"]
         buffer_config = BufferConfig(
             game = self.game,
             device = self.buffer_device,
@@ -87,10 +99,17 @@ class Sampler:
         self._buffer_config = buffer_config
 
         class _EnvDeviceCfg:
-            def __init__(self, device: torch.device) -> None:
+            def __init__(self, device: torch.device, vocab_spec: Any, num_tokens: int | None) -> None:
                 self.device = device
+                self.action_vocab_spec = vocab_spec
+                self.action_vocab_num_tokens = num_tokens
 
-        self._env_step_cfg = _EnvDeviceCfg(self.buffer_device)
+        self._env_step_cfg = _EnvDeviceCfg(
+            self.buffer_device,
+            self._action_vocab_spec,
+            self._action_vocab_num_tokens,
+        )
+        self.last_collect_batch_cpu: TensorDict | None = None
         self.envs = envs if envs is not None else self.game.EnvBatch(self.rollout_batch_size)
         if parsed_envs_step is None:
             seed = self._env_seed if self._env_seed is not None else 0
@@ -163,7 +182,21 @@ class Sampler:
         collect_batch = self.commit_buffer[: self.collect_batch_size].clone()
         self.consume(self.collect_batch_size)
         if collect_batch.device != self.device:
-            collect_batch = collect_batch.to(self.device)
+            # Keep a reference to the host CPU copy so VRPOTrainer can insert directly into
+            # a CPU replay buffer without a redundant device->host copy.
+            self.last_collect_batch_cpu = collect_batch
+            transfer_keys = tuple(collect_batch.keys())
+            if (
+                is_tpu_device(self.device)
+                and "avail_action_ids" in collect_batch.keys()
+                and callable(getattr(base_agent, "_use_action_vocab", None))
+                and base_agent._use_action_vocab()
+            ):
+                # Skip transferring unused [B, T, 35, 5] int64 avail_tokens to TPU when vocab IDs are ready.
+                transfer_keys = tuple(k for k in transfer_keys if k not in {"avail_tokens", "avail_is_commit", "is_terminal"})
+            collect_batch = collect_batch.select(*transfer_keys).to(self.device)
+        else:
+            self.last_collect_batch_cpu = None
         return collect_batch
 
     def consume(self, batch_size: int) -> None:
@@ -234,15 +267,25 @@ class Sampler:
         # Use the full horizon so the tensor shape is static across calls,
         # avoiding torch.compile recompilation on varying T.  The attention
         # mask zeros out padding positions, so correctness is preserved.
+        rollout_fields = {
+            "num_steps": num_steps,
+            "player_ids": self.rollout_buffer["player_ids"],
+            "obs_tokens": self.rollout_buffer["obs_tokens"],
+            "obs_channels": self.rollout_buffer["obs_channels"],
+            "avail_weights": self.rollout_buffer["avail_weights"],
+        }
+        base_agent = unwrap_distributed_module(agent_model)
+        use_vocab_ids = (
+            "avail_action_ids" in self.rollout_buffer.storage.keys()
+            and callable(getattr(base_agent, "_use_action_vocab", None))
+            and base_agent._use_action_vocab()
+        )
+        if use_vocab_ids:
+            rollout_fields["avail_action_ids"] = self.rollout_buffer["avail_action_ids"]
+        else:
+            rollout_fields["avail_tokens"] = self.rollout_buffer["avail_tokens"]
         rollout = TensorDict(
-            {
-                "num_steps": num_steps,
-                "player_ids": self.rollout_buffer["player_ids"],
-                "obs_tokens": self.rollout_buffer["obs_tokens"],
-                "obs_channels": self.rollout_buffer["obs_channels"],
-                "avail_tokens": self.rollout_buffer["avail_tokens"],
-                "avail_weights": self.rollout_buffer["avail_weights"],
-            },
+            rollout_fields,
             batch_size = [self.rollout_batch_size],
             device = self.device,
         )
@@ -309,15 +352,25 @@ class Sampler:
 
         self.total_env_steps += self.rollout_batch_size
 
+        step_fields = {
+            "num_steps": self._ones_step_device,
+            "player_ids": self.parsed_envs_step["player_ids"].unsqueeze(1),
+            "obs_tokens": self.parsed_envs_step["obs_tokens"].unsqueeze(1),
+            "obs_channels": self.parsed_envs_step["obs_channels"].unsqueeze(1),
+            "avail_weights": self.parsed_envs_step["avail_weights"].unsqueeze(1),
+        }
+        base_agent = unwrap_distributed_module(agent_model)
+        use_vocab_ids = (
+            "avail_action_ids" in self.parsed_envs_step._observation.keys()
+            and callable(getattr(base_agent, "_use_action_vocab", None))
+            and base_agent._use_action_vocab()
+        )
+        if use_vocab_ids:
+            step_fields["avail_action_ids"] = self.parsed_envs_step["avail_action_ids"].unsqueeze(1)
+        else:
+            step_fields["avail_tokens"] = self.parsed_envs_step["avail_tokens"].unsqueeze(1)
         step_rollout = TensorDict(
-            {
-                "num_steps": self._ones_step_device,
-                "player_ids": self.parsed_envs_step["player_ids"].unsqueeze(1),
-                "obs_tokens": self.parsed_envs_step["obs_tokens"].unsqueeze(1),
-                "obs_channels": self.parsed_envs_step["obs_channels"].unsqueeze(1),
-                "avail_tokens": self.parsed_envs_step["avail_tokens"].unsqueeze(1),
-                "avail_weights": self.parsed_envs_step["avail_weights"].unsqueeze(1),
-            },
+            step_fields,
             batch_size = [self.rollout_batch_size],
             device = self.device,
         )

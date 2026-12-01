@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 from marvel.model.tensordict import TensorDict
 
 
@@ -183,8 +184,10 @@ def compute_gae_from_qvalue(
     value = (state_qvalues * avail_probs_new.unsqueeze(-1)).sum(dim = 2)  # [B, T, P]
     value = value * history_mask_f
 
-    action_index = action_taken.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, P)
-    qvalue_pred = state_qvalues.gather(dim = 2, index = action_index).squeeze(2)  # [B, T, P]
+    action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
+        dtype = state_qvalues.dtype
+    ).unsqueeze(-1)
+    qvalue_pred = (state_qvalues * action_oh).sum(dim = 2)  # [B, T, P]
     qvalue_pred = qvalue_pred * history_mask_f
 
     rewards = rewards * history_mask_f
@@ -227,8 +230,10 @@ def compute_gae_from_qvalue(
     advantages = qvalue_lbd_true - value
     player_mask = history_mask & (player_ids >= 0)
     acting_players = player_ids.clamp(min = 0)
-    acting_idx = acting_players.unsqueeze(-1)
-    player_advantage = advantages.gather(dim = 2, index = acting_idx).squeeze(-1)
+    player_oh = F.one_hot(acting_players.to(dtype = torch.long), num_classes = P).to(
+        dtype = advantages.dtype
+    )
+    player_advantage = (advantages * player_oh).sum(dim = 2)
     player_advantage = player_advantage * player_mask.to(player_advantage.dtype)
 
     return GAEFromQValueOutput(
