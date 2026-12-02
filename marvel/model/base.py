@@ -233,6 +233,11 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             torch.arange(self.num_players, dtype = torch.long).view(1, 1, self.num_players),
             persistent = False,
         )
+        self.register_buffer(
+            "_channel_bit_shifts",
+            torch.arange(8, dtype = torch.uint8),
+            persistent = False,
+        )
 
         self.state_input_dim = self.history_dim + self.num_channels
         self.mlp_expansion_ratio = int(getattr(self.model_cfg, "ffn_ratio", 2))
@@ -314,6 +319,7 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         self._action_vocab_strides: tuple[int, ...] = ()
         self._action_vocab_num_valid: int = 0
         self._cached_action_vocab: torch.Tensor | None = None
+        self._use_cached_action_vocab: bool = False
         if vocab_spec is not None and self._action_encoder_mode == "vocab":
             self.register_buffer("_action_vocab_tokens", vocab_spec.vocab_tokens, persistent = False)
             for idx, lut in enumerate(vocab_spec.slot_luts):
@@ -352,7 +358,8 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
 
     def _get_action_vocab_encoded(self) -> torch.Tensor:
         if (
-            self._cached_action_vocab is not None
+            self._use_cached_action_vocab
+            and self._cached_action_vocab is not None
             and not torch.is_grad_enabled()
             and self._cached_action_vocab.device == self._action_vocab_tokens.device
         ):
@@ -363,12 +370,23 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         """Precompute the static action-vocabulary embeddings for frozen rollout inference."""
         if not self._use_action_vocab():
             self._cached_action_vocab = None
+            self._use_cached_action_vocab = False
             return
-        with torch.no_grad():
-            self._cached_action_vocab = self._encode_action_vocab().detach()
+        with torch.inference_mode(False), torch.no_grad():
+            encoded = self._encode_action_vocab().detach()
+            if (
+                self._cached_action_vocab is not None
+                and self._cached_action_vocab.shape == encoded.shape
+                and self._cached_action_vocab.dtype == encoded.dtype
+                and self._cached_action_vocab.device == encoded.device
+            ):
+                self._cached_action_vocab.copy_(encoded)
+            else:
+                self._cached_action_vocab = encoded.clone()
+            self._use_cached_action_vocab = True
 
     def clear_action_vocab_cache(self) -> None:
-        self._cached_action_vocab = None
+        self._use_cached_action_vocab = False
 
     @staticmethod
     def checkpoint_architecture(cfg: TrainConfig | None) -> str | None:
@@ -456,8 +474,8 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             device = rollout["num_steps"].device
             if rollout["obs_tokens"].device != device:
                 raise ValueError("rollout fields must share one device; mismatched: obs_tokens.")
-            if rollout["num_steps"].dtype != torch.long or rollout["obs_tokens"].dtype != torch.long:
-                raise TypeError("rollout['num_steps'] and rollout['obs_tokens'] must use torch.long dtype.")
+            if rollout["num_steps"].dtype not in self._INTEGRAL_DTYPES or rollout["obs_tokens"].dtype not in self._INTEGRAL_DTYPES:
+                raise TypeError("rollout['num_steps'] and rollout['obs_tokens'] must use integral dtypes.")
             B = self._shape(rollout["obs_tokens"], (None, None, self.num_players, None), "obs_tokens")[0]
             self._shape(rollout["num_steps"], (B,), "num_steps")
             return
@@ -485,14 +503,12 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         if mismatched:
             raise ValueError(f"rollout fields must share one device; mismatched: {', '.join(mismatched)}.")
 
-        long_keys = ("num_steps", "player_ids", "obs_tokens") + (
-            ("avail_tokens",) if (require_actions and not use_precomputed_action_ids) else ()
+        int_keys = ("num_steps", "player_ids", "obs_tokens") + (
+            ("avail_action_ids",) if use_precomputed_action_ids else (("avail_tokens",) if require_actions else ())
         )
-        for key in long_keys:
-            if rollout[key].dtype != torch.long:
-                raise TypeError(f"rollout['{key}'] must use torch.long dtype.")
-        if use_precomputed_action_ids and rollout["avail_action_ids"].dtype not in self._INTEGRAL_DTYPES:
-            raise TypeError("rollout['avail_action_ids'] must use an integral dtype.")
+        for key in int_keys:
+            if rollout[key].dtype not in self._INTEGRAL_DTYPES:
+                raise TypeError(f"rollout['{key}'] must use an integral dtype.")
         if rollout["obs_channels"].dtype not in self._INTEGRAL_DTYPES:
             raise TypeError("rollout['obs_channels'] must use an integral dtype.")
         float_keys = ("avail_weights",) if require_actions else ()
@@ -504,7 +520,9 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         T = rollout["player_ids"].shape[1]
         self._shape(rollout["num_steps"], (B,), "num_steps")
         self._shape(rollout["player_ids"], (B, T), "player_ids")
-        self._shape(rollout["obs_channels"], (B, T, self.num_players, self.num_channels), "obs_channels")
+        is_packed_ch = self._is_packed_obs_channels(rollout["obs_channels"])
+        expected_ch = (self.num_channels // 8) if is_packed_ch else self.num_channels
+        self._shape(rollout["obs_channels"], (B, T, self.num_players, expected_ch), "obs_channels")
         if require_actions:
             if use_precomputed_action_ids:
                 _, _, A = self._shape(rollout["avail_action_ids"], (B, T, None), "avail_action_ids")
@@ -568,26 +586,53 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         return torch.arange(T, device = time_mask.device).unsqueeze(0).expand(B, T)
 
     def _embed_tokens(self, tokens: torch.Tensor, player_ids: torch.Tensor) -> torch.Tensor:
-        embeds = self.state_tokens_embed(tokens).sum(dim = -2)
-        safe_ids = player_ids.clamp(min = -1)
-        return embeds + self.state_player_embed(safe_ids.long() + 1)
+        embeds = self.state_tokens_embed(tokens.to(dtype = torch.long)).sum(dim = -2)
+        safe_ids = player_ids.to(dtype = torch.long).clamp(min = -1)
+        return embeds + self.state_player_embed(safe_ids + 1)
 
-    def _encode_channels(self, obs_channels: torch.Tensor, time_mask: torch.Tensor) -> torch.Tensor:
-        B, T, _ = self._shape(obs_channels, (None, None, self.num_channels), "obs_channels")
+    def _is_packed_obs_channels(self, obs_channels: torch.Tensor) -> bool:
+        return (
+            self.num_channels > 0
+            and self.num_channels % 8 == 0
+            and obs_channels.dtype == torch.uint8
+            and int(obs_channels.shape[-1]) == self.num_channels // 8
+        )
+
+    def _unpack_obs_channels(self, obs_channels: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+        if self._is_packed_obs_channels(obs_channels):
+            bits = (obs_channels.unsqueeze(-1) >> self._channel_bit_shifts) & 1
+            return bits.reshape(*obs_channels.shape[:-1], self.num_channels).to(dtype = dtype)
+        return obs_channels.to(dtype = dtype)
+
+    def _encode_channels(
+        self,
+        obs_channels: torch.Tensor,
+        time_mask: torch.Tensor,
+        *,
+        target_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        B, T = obs_channels.shape[:2]
         self._shape(time_mask, (B, T), "time_mask")
         leading = (B, T)
+        out_dtype = (
+            target_dtype
+            if (target_dtype is not None and self.channel_encoder is None)
+            else self.state_tokens_embed.weight.dtype
+        )
 
         if self.num_channels == 0:
             empty = torch.zeros(
                 (*leading, 0),
                 device = obs_channels.device,
-                dtype = self.state_tokens_embed.weight.dtype,
+                dtype = out_dtype,
             )
             return self._apply_mask(empty, time_mask)
 
-        channel_input = obs_channels.to(
-            dtype = self.state_tokens_embed.weight.dtype,
+        channel_input = self._unpack_obs_channels(
+            obs_channels,
+            dtype = out_dtype,
         )
+        self._shape(channel_input, (B, T, self.num_channels), "obs_channels")
         feats = (
             channel_input
             if self.channel_encoder is None
@@ -640,11 +685,17 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             pos = position_ids
             if pos is None:
                 pos = torch.arange(T, device = inputs_embeds.device).unsqueeze(0).expand(B, T)
+            # `attention_mask` here is built from `_build_time_mask(num_steps, T)` which is strictly
+            # left-aligned (1s for t < num_steps, 0s for t >= num_steps). For causal self-attention,
+            # every valid query i < num_steps only attends to keys j <= i < num_steps (all valid),
+            # and padded queries i >= num_steps are masked out immediately below. Thus pure causal
+            # attention is mathematically identical while eliminating the 4D [BP, 1, T, T] mask!
             decoded = self.decoder(
                 inputs_embeds = inputs_embeds,
-                attention_mask = attention_mask.long(),
+                attention_mask = None,
                 position_ids = pos,
                 use_cache = False,
+                pure_causal = True,
                 return_dict = True,
             ).last_hidden_state
         return self._apply_mask(decoded, attention_mask)
@@ -697,7 +748,11 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
         use_sparse: bool | None = None,
     ) -> torch.Tensor:
         resolved_sparse = self._default_use_sparse if use_sparse is None else bool(use_sparse)
-        channel_feats = self._encode_channels(obs_channels, time_mask)
+        channel_feats = self._encode_channels(
+            obs_channels,
+            time_mask,
+            target_dtype = decoded_feats.dtype,
+        )
         self._ensure(
             decoded_feats.shape[:-1] == channel_feats.shape[:-1],
             "decoded_feats and obs_channels must align before the feature dimension.",

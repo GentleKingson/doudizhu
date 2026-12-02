@@ -61,62 +61,180 @@ def compute_gae_from_value(
     if player_ids.device != device:
         player_ids = player_ids.to(device)
 
-    time_range = torch.arange(T, device = device).unsqueeze(0)
-    history_mask = time_range < num_steps.unsqueeze(1)
-    player_mask = history_mask & (player_ids >= 0)
+    if T == 0:
+        empty = torch.zeros((B, 0), device = device, dtype = state_values.dtype)
+        return GAEFromValueOutput(player_advantage = empty, player_state_value = empty)
 
-    history_mask_f = history_mask.to(rewards.dtype).unsqueeze(-1)  # [B, T, 1]
+    dtype = state_values.dtype
+    rewards = rewards.to(dtype = dtype)
+    time_range = torch.arange(T, device = device)
+    history_mask = time_range.unsqueeze(0) < num_steps.unsqueeze(1)  # [B, T]
+    player_mask = history_mask & (player_ids >= 0)  # [B, T]
+
+    history_mask_f = history_mask.to(dtype = dtype).unsqueeze(-1)  # [B, T, 1]
     rewards = rewards * history_mask_f
     state_values = state_values * history_mask_f
 
-    player_advantage = torch.zeros((B, T), device = device, dtype = state_values.dtype)
-    player_state_value = torch.zeros((B, T), device = device, dtype = state_values.dtype)
+    player_range = torch.arange(P, device = device).view(1, 1, P)
+    acting_mask = (
+        (player_ids.unsqueeze(-1) == player_range)
+        & (player_ids.unsqueeze(-1) >= 0)
+        & history_mask.unsqueeze(-1)
+    )  # [B, T, P]
+    acting_mask_f = acting_mask.to(dtype = dtype)
 
-    reward_buffer = torch.zeros(B, P, device = device, dtype = rewards.dtype)
-    discounted_next_value = torch.zeros(B, P, device = device, dtype = rewards.dtype)
-    gae = torch.zeros(B, P, device = device, dtype = rewards.dtype)
+    # Vectorized exact equivalence of the backward per-player GAE recurrence (zero Python loop!).
+    # For each acting step t of player p, let next_t = min{s > t : acting_mask[b, s, p]} (or T if none).
+    #   reward_seg[b, t, p] = sum_{s=t}^{next_t - 1} gamma^(s - t) * rewards[b, s, p]
+    #   delta[b, t, p] = reward_seg[b, t, p] + gamma^(next_t - t) * V[b, next_t, p] - V[b, t, p]
+    #   gae[b, t, p] = sum_{s=t}^{T - 1} (gamma * lambda)^(s - t) * (acting_mask[b, s, p] * delta[b, s, p])
+    acting_bpt = acting_mask.transpose(1, 2)  # [B, P, T]
+    s_idx = time_range.view(1, 1, 1, T)
+    t_idx = time_range.view(1, 1, T, 1)
+    strict_upper = s_idx > t_idx  # [1, 1, T, T]
+    t_sentinel = torch.full((1, 1, 1, 1), T, device = device, dtype = torch.long)
+    cand = torch.where(
+        strict_upper & acting_bpt.unsqueeze(2),
+        s_idx.expand(B, P, T, T),
+        t_sentinel,
+    )
+    next_t = cand.amin(dim = -1)  # [B, P, T] in 1..T
 
-    gamma_tensor = torch.as_tensor(discount_gamma, dtype = rewards.dtype, device = device)
-    gae_lambda_tensor = torch.as_tensor(gae_lambda, dtype = rewards.dtype, device = device)
-    player_range = torch.arange(P, device = device).view(1, P)
+    diff = time_range.unsqueeze(0) - time_range.unsqueeze(1)  # [T, T]: s - t
+    upper_mask = diff >= 0
+    gamma_f = float(discount_gamma)
+    if gamma_f == 0.0:
+        gamma_matrix = torch.eye(T, device = device, dtype = dtype)
+    else:
+        gamma_matrix = torch.where(
+            upper_mask,
+            torch.pow(
+                torch.as_tensor(gamma_f, device = device, dtype = torch.float32),
+                diff.clamp(min = 0).to(dtype = torch.float32),
+            ),
+            torch.zeros((T, T), device = device, dtype = torch.float32),
+        ).to(dtype = dtype)
 
-    for t in range(T - 1, -1, -1):
-        reward_t = rewards[:, t]
-        value_t = state_values[:, t]
+    seg_mask = (s_idx >= t_idx) & (s_idx < next_t.unsqueeze(-1))  # [B, P, T, T]
+    seg_weights = gamma_matrix.view(1, 1, T, T) * seg_mask.to(dtype = dtype)
+    rewards_bpt = rewards.transpose(1, 2)  # [B, P, T]
+    reward_seg = torch.matmul(seg_weights, rewards_bpt.unsqueeze(-1)).squeeze(-1).transpose(1, 2)  # [B, T, P]
 
-        reward_buffer = reward_t + gamma_tensor * reward_buffer
-        discounted_next_value = gamma_tensor * discounted_next_value
-        gae = gamma_tensor * gae_lambda_tensor * gae
+    values_padded = torch.cat(
+        [
+            state_values.transpose(1, 2),
+            torch.zeros((B, P, 1), device = device, dtype = dtype),
+        ],
+        dim = -1,
+    )  # [B, P, T + 1]
+    next_val = torch.gather(values_padded, dim = -1, index = next_t)  # [B, P, T]
+    if gamma_f == 0.0:
+        discounted_next_value = torch.zeros((B, T, P), device = device, dtype = dtype)
+    else:
+        dt = (next_t - time_range.view(1, 1, T)).clamp(min = 1)
+        gamma_dt = torch.pow(
+            torch.as_tensor(gamma_f, device = device, dtype = torch.float32),
+            dt.to(dtype = torch.float32),
+        ).to(dtype = dtype)
+        discounted_next_value = (next_val * gamma_dt).transpose(1, 2)  # [B, T, P]
 
-        acting_player_t = player_ids[:, t]
-        acting_mask_t = (acting_player_t.unsqueeze(-1) == player_range) & (
-            acting_player_t.unsqueeze(-1) >= 0
-        )
-        acting_mask_t = acting_mask_t & history_mask[:, t].unsqueeze(-1)
-        mask_f_t = acting_mask_t.to(rewards.dtype)
+    delta_masked = (reward_seg + discounted_next_value - state_values) * acting_mask_f
+    decay = gamma_f * float(gae_lambda)
+    if decay == 0.0:
+        gae_all = delta_masked
+    else:
+        decay_matrix = torch.where(
+            upper_mask,
+            torch.pow(
+                torch.as_tensor(decay, device = device, dtype = torch.float32),
+                diff.clamp(min = 0).to(dtype = torch.float32),
+            ),
+            torch.zeros((T, T), device = device, dtype = torch.float32),
+        ).to(dtype = dtype)
+        gae_all = torch.einsum("ts,bsp->btp", decay_matrix, delta_masked)
 
-        delta = reward_buffer + discounted_next_value - value_t
-        updated_gae = delta + gae
-        gae = torch.where(acting_mask_t, updated_gae, gae)
-
-        masked_gae = gae * mask_f_t
-        player_advantage[:, t] = masked_gae.sum(dim = -1)
-        player_state_value[:, t] = ((value_t + masked_gae) * mask_f_t).sum(dim = -1)
-
-        reward_buffer = torch.where(
-            acting_mask_t,
-            torch.zeros_like(reward_buffer),
-            reward_buffer,
-        )
-        discounted_next_value = torch.where(acting_mask_t, value_t, discounted_next_value)
-
-    player_mask_f = player_mask.to(player_advantage.dtype)
-    player_advantage = player_advantage * player_mask_f
-    player_state_value = player_state_value * player_mask_f
+    masked_gae = gae_all * acting_mask_f
+    player_mask_f = player_mask.to(dtype = dtype)
+    player_advantage = masked_gae.sum(dim = -1) * player_mask_f
+    player_state_value = ((state_values + masked_gae) * acting_mask_f).sum(dim = -1) * player_mask_f
 
     return GAEFromValueOutput(
         player_advantage = player_advantage,
         player_state_value = player_state_value,
+    )
+
+
+def compute_gae_from_value_and_qpred(
+    rollout: TensorDict,
+    *,
+    value: torch.Tensor,
+    qvalue_pred: torch.Tensor,
+    discount_gamma: float = 1.0,
+    gae_lambda: float = 0.95,
+) -> GAEFromQValueOutput:
+    """Compute TD(lambda)/TD(1) targets and advantages directly from [B, T, P] V_pi and Q_taken."""
+    num_steps = rollout["num_steps"]
+    player_ids = rollout["player_ids"]
+    dtype = qvalue_pred.dtype
+    device = qvalue_pred.device
+    rewards = rollout["rewards"].to(dtype = dtype)
+
+    B, T = player_ids.shape
+    P = rewards.shape[-1]
+    if value.shape != (B, T, P):
+        raise ValueError(f"value must have shape {(B, T, P)}, received {tuple(value.shape)}.")
+    if qvalue_pred.shape != (B, T, P):
+        raise ValueError(f"qvalue_pred must have shape {(B, T, P)}, received {tuple(qvalue_pred.shape)}.")
+
+    time_range = torch.arange(T, device = device).unsqueeze(0)
+    history_mask = time_range < num_steps.unsqueeze(1)
+    history_mask_f = history_mask.to(dtype = dtype).unsqueeze(-1)  # [B, T, 1]
+
+    value = value.to(dtype = dtype) * history_mask_f
+    qvalue_pred = qvalue_pred * history_mask_f
+    rewards = rewards * history_mask_f
+
+    next_value = torch.cat(
+        [
+            value[:, 1:, :],
+            torch.zeros((B, 1, P), device = device, dtype = dtype),
+        ],
+        dim = 1,
+    )
+    qvalue_td1_true = next_value * discount_gamma + rewards
+    delta = qvalue_td1_true - qvalue_pred
+
+    decay = float(discount_gamma) * float(gae_lambda)
+    if decay == 0.0:
+        qvalue_lbd_true = qvalue_td1_true
+    else:
+        idx = torch.arange(T, device = device)
+        diff = idx.unsqueeze(0) - idx.unsqueeze(1)  # [T, T]: s - t
+        upper_mask = diff >= 0
+        discount_matrix = torch.where(
+            upper_mask,
+            torch.pow(
+                torch.as_tensor(decay, device = device, dtype = torch.float32),
+                diff.clamp(min = 0).to(dtype = torch.float32),
+            ),
+            torch.zeros((T, T), device = device, dtype = torch.float32),
+        ).to(dtype = dtype)
+        qerror = torch.einsum("ts,bsp->btp", discount_matrix, delta)
+        qvalue_lbd_true = qvalue_pred + qerror
+
+    advantages = qvalue_lbd_true - value
+    player_mask = history_mask & (player_ids >= 0)
+    acting_players = player_ids.clamp(min = 0)
+    player_oh = F.one_hot(acting_players.to(dtype = torch.long), num_classes = P).to(
+        dtype = advantages.dtype
+    )
+    player_advantage = (advantages * player_oh).sum(dim = 2)
+    player_advantage = player_advantage * player_mask.to(player_advantage.dtype)
+
+    return GAEFromQValueOutput(
+        player_advantage = player_advantage,
+        qvalue_lbd_true = qvalue_lbd_true,
+        qvalue_td1_true = qvalue_td1_true,
     )
 
 
@@ -177,69 +295,18 @@ def compute_gae_from_qvalue(
     if state_qvalues.shape[-1] != P:
         raise ValueError("state_qvalues player dim must match rollout rewards.")
 
-    time_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
-    history_mask = time_range < num_steps.unsqueeze(1)
-    history_mask_f = history_mask.to(state_qvalues.dtype).unsqueeze(-1)  # [B, T, 1]
-
     value = (state_qvalues * avail_probs_new.unsqueeze(-1)).sum(dim = 2)  # [B, T, P]
-    value = value * history_mask_f
-
     action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
         dtype = state_qvalues.dtype
     ).unsqueeze(-1)
     qvalue_pred = (state_qvalues * action_oh).sum(dim = 2)  # [B, T, P]
-    qvalue_pred = qvalue_pred * history_mask_f
 
-    rewards = rewards * history_mask_f
-    device = state_qvalues.device
-    dtype = state_qvalues.dtype
-
-    # Vectorized exact equivalence of the backward TD(lambda) recurrence:
-    #   qvalue_td1_true[:, t] = rewards[:, t] + gamma * value[:, t + 1]  (with value[:, T] = 0)
-    #   qerror[:, t] = delta[:, t] + (gamma * lambda) * qerror[:, t + 1]
-    #                = sum_{s=t}^{T-1} (gamma * lambda)^(s - t) * delta[:, s]
-    next_value = torch.cat(
-        [
-            value[:, 1:, :],
-            torch.zeros((B, 1, P), device = device, dtype = dtype),
-        ],
-        dim = 1,
-    )
-    qvalue_td1_true = next_value * discount_gamma + rewards
-    delta = qvalue_td1_true - qvalue_pred
-
-    decay = float(discount_gamma) * float(gae_lambda)
-    if decay == 0.0:
-        qvalue_lbd_true = qvalue_td1_true
-    else:
-        idx = torch.arange(T, device = device)
-        diff = idx.unsqueeze(0) - idx.unsqueeze(1)  # [T, T]: s - t
-        upper_mask = diff >= 0
-        # Compute discount matrix in float32 for precision, then cast to dtype.
-        discount_matrix = torch.where(
-            upper_mask,
-            torch.pow(
-                torch.as_tensor(decay, device = device, dtype = torch.float32),
-                diff.clamp(min = 0).to(dtype = torch.float32),
-            ),
-            torch.zeros((T, T), device = device, dtype = torch.float32),
-        ).to(dtype = dtype)
-        qerror = torch.einsum("ts,bsp->btp", discount_matrix, delta)
-        qvalue_lbd_true = qvalue_pred + qerror
-
-    advantages = qvalue_lbd_true - value
-    player_mask = history_mask & (player_ids >= 0)
-    acting_players = player_ids.clamp(min = 0)
-    player_oh = F.one_hot(acting_players.to(dtype = torch.long), num_classes = P).to(
-        dtype = advantages.dtype
-    )
-    player_advantage = (advantages * player_oh).sum(dim = 2)
-    player_advantage = player_advantage * player_mask.to(player_advantage.dtype)
-
-    return GAEFromQValueOutput(
-        player_advantage = player_advantage,
-        qvalue_lbd_true = qvalue_lbd_true,
-        qvalue_td1_true = qvalue_td1_true,
+    return compute_gae_from_value_and_qpred(
+        rollout,
+        value = value,
+        qvalue_pred = qvalue_pred,
+        discount_gamma = discount_gamma,
+        gae_lambda = gae_lambda,
     )
 
 
@@ -247,5 +314,6 @@ __all__ = [
     "GAEFromValueOutput",
     "GAEFromQValueOutput",
     "compute_gae_from_value",
+    "compute_gae_from_value_and_qpred",
     "compute_gae_from_qvalue",
 ]

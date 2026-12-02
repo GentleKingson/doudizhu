@@ -2,7 +2,7 @@
 # One-command resilient Colab TPU training launcher with automatic Google Drive persistence & recovery.
 #
 # Usage:
-#   bash scripts/launch_tpu_vrpo.sh [--tpu v6e1|v5e1] [--preset high_throughput_preset|upstream_matched_batch_preset] \
+#   bash scripts/launch_tpu_vrpo.sh [--tpu v5e1|v6e1] [--preset high_throughput_preset|upstream_matched_batch_preset] \
 #       [--session doudizhu-tpu] [--experiment-id <id>] [--label vrpo] [--sync-interval-sec 180] [--stop-when-done] \
 #       [-- <extra marvel.train overrides>]
 set -euo pipefail
@@ -14,7 +14,7 @@ if [[ ! -x "${PYTHON_BIN}" ]]; then
     PYTHON_BIN="$(command -v python3)"
 fi
 
-TPU_TYPE="v6e1"
+TPU_TYPE="v5e1"
 PRESET="high_throughput_preset"
 SESSION="doudizhu-tpu"
 EXPERIMENT_ID=""

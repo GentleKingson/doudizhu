@@ -174,6 +174,12 @@ class BeliefDecoderConcat(nn.Module):
     def _group_params_for_wd(
         self,
     ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[str]]:
+        no_wd_param_ids: set[int] = set()
+        for mod in self.modules():
+            if getattr(mod, "_no_weight_decay", False):
+                for p in mod.parameters(recurse = False):
+                    no_wd_param_ids.add(id(p))
+
         wd_params: list[torch.nn.Parameter] = []
         no_wd_params: list[torch.nn.Parameter] = []
         wd_names: list[str] = []
@@ -181,8 +187,9 @@ class BeliefDecoderConcat(nn.Module):
             if not param.requires_grad:
                 continue
             lower = name.lower()
+            is_marked_no_wd = getattr(param, "_no_weight_decay", False) or (id(param) in no_wd_param_ids)
             use_wd = (
-                not getattr(param, "_no_weight_decay", False)
+                not is_marked_no_wd
                 and param.dim() >= 2
                 and not name.endswith("bias")
                 and "norm" not in lower
@@ -204,11 +211,20 @@ class BeliefDecoderConcat(nn.Module):
         if not wd_params and not no_wd_params:
             raise RuntimeError("No trainable parameters found for optimizer construction.")
 
+        sample_param = wd_params[0] if wd_params else no_wd_params[0]
+        use_tensor_lr = is_tpu_device(sample_param.device)
+        adamw_kwargs = {"capturable": True} if use_tensor_lr else {}
+
+        def _make_lr() -> float | torch.Tensor:
+            if use_tensor_lr:
+                return torch.tensor(float(lr), dtype = torch.float32, device = sample_param.device)
+            return float(lr)
+
         if optimizer.use_muon and wd_params:
             muon_cast = parse_amp_dtype(getattr(optimizer, "muon_cast_dtype", "fp32")) or torch.float32
             muon = Muon(
                 wd_params,
-                lr = float(lr),
+                lr = _make_lr(),
                 momentum = float(optimizer.muon_beta1),
                 weight_decay = float(optimizer.weight_decay),
                 adamw_beta1_for_rms_match = float(optimizer.adam_beta1),
@@ -218,8 +234,9 @@ class BeliefDecoderConcat(nn.Module):
                 return muon
             adamw = torch.optim.AdamW(
                 [{"params": no_wd_params, "weight_decay": 0.0}],
-                lr = float(lr),
+                lr = _make_lr(),
                 betas = (float(optimizer.adam_beta1), float(optimizer.adam_beta2)),
+                **adamw_kwargs,
             )
             return MultiOptimizer({"muon": muon, "adamw": adamw})
 
@@ -228,8 +245,9 @@ class BeliefDecoderConcat(nn.Module):
                 {"params": wd_params, "weight_decay": float(optimizer.weight_decay)},
                 {"params": no_wd_params, "weight_decay": 0.0},
             ],
-            lr = float(lr),
+            lr = _make_lr(),
             betas = (float(optimizer.adam_beta1), float(optimizer.adam_beta2)),
+            **adamw_kwargs,
         )
 
     @property

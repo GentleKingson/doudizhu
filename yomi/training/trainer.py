@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from marvel.device import import_tpu_if_available
+from marvel.device import import_tpu_if_available, is_tpu_device, tpu_eager_mode_context
 from marvel.optim.common import apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
 from marvel.training.trainer import AlgorithmTrainer
@@ -38,7 +38,7 @@ class BeliefTrainer(AlgorithmTrainer):
         runtime = self._make_runtime()
         self._set_seed(runtime)
 
-        with runtime:
+        with runtime, tpu_eager_mode_context("defer_and_fuse"):
             device = runtime.device
             pad_token = int(runtime.game.PAD_TOKEN)
 
@@ -51,6 +51,18 @@ class BeliefTrainer(AlgorithmTrainer):
                 optimizer = self.cfg.optimizer,
             )
             model = runtime.prepare(model_base)
+            model_params = list(model_base.parameters())
+            grad_max_norm_f = float(self.cfg.optimizer.grad_max_norm)
+
+            def _yomi_clip_and_step() -> None:
+                torch.nn.utils.clip_grad_norm_(model_params, grad_max_norm_f)
+                optimizer.step()
+
+            clip_and_step_fn = (
+                torch.compile(_yomi_clip_and_step, backend = "tpu", dynamic = False)
+                if (bool(getattr(self.cfg, "use_compile", False)) and is_tpu_device(device))
+                else None
+            )
 
             state = CheckpointState({
                 "model_state_dict": model,
@@ -101,6 +113,7 @@ class BeliefTrainer(AlgorithmTrainer):
                     grad_max_norm = float(self.cfg.optimizer.grad_max_norm),
                     reward_to_go_loss_weight = float(self.cfg.reward_to_go_loss_weight),
                     amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
+                    clip_and_step_fn = clip_and_step_fn,
                 )
 
                 batch_n = int(batch.batch_size[0])

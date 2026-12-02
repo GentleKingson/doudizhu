@@ -286,18 +286,25 @@ class TransformerAttention(nn.Module):
                 scores = (key_states * query_states).sum(dim = -1).float() * self.scaling  # [B, H, T_kv]
                 if causal_mask is not None:
                     mask_3d = causal_mask.squeeze(2)
-                    invalid = mask_3d < -1e4
+                    invalid = mask_3d if mask_3d.dtype == torch.bool else (mask_3d < -1e4)
                     scores = scores.masked_fill(invalid, -1e9)
                     attn_weights = torch.softmax(scores, dim = -1)
                     attn_weights = attn_weights.masked_fill(invalid, 0.0).to(dtype = value_states.dtype)
                 else:
                     attn_weights = torch.softmax(scores, dim = -1).to(dtype = value_states.dtype)
                 attn_output = (value_states * attn_weights.unsqueeze(-1)).sum(dim = -2, keepdim = True)
+            elif causal_mask is not None and causal_mask.dtype == torch.bool and causal_mask.shape[0] == 1:
+                # Pure static 2D causal attention (no per-batch 4D padding mask): keeps QK^T in native
+                # input dtype (bf16 under autocast, fp32 otherwise) with fp32 softmax for full stability.
+                scores = torch.matmul(query_states, key_states.transpose(-2, -1)) * self.scaling
+                scores = scores.masked_fill(causal_mask, -1e9)
+                attn_weights = torch.softmax(scores, dim = -1, dtype = torch.float32).to(dtype = value_states.dtype)
+                attn_output = torch.matmul(attn_weights, value_states)
             else:
-                # Explicit matmul attention avoids masked SDPA fallback overhead on TPU (2.6x faster for T=177).
+                # Explicit matmul attention avoids masked SDPA fallback overhead on TPU.
                 scores = torch.matmul(query_states, key_states.transpose(-2, -1)).float() * self.scaling
                 if causal_mask is not None:
-                    invalid = causal_mask < -1e4
+                    invalid = causal_mask if causal_mask.dtype == torch.bool else (causal_mask < -1e4)
                     scores = scores.masked_fill(invalid, -1e9)
                     attn_weights = torch.softmax(scores, dim = -1)
                     attn_weights = attn_weights.masked_fill(invalid, 0.0).to(dtype = value_states.dtype)
@@ -305,14 +312,25 @@ class TransformerAttention(nn.Module):
                     attn_weights = torch.softmax(scores, dim = -1).to(dtype = value_states.dtype)
                 attn_output = torch.matmul(attn_weights, value_states)
         else:
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask = causal_mask,
-                dropout_p = dropout,
-                scale = self.scaling,
-            )
+            if causal_mask is not None and causal_mask.dtype == torch.bool and causal_mask.shape[0] == 1:
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask = None,
+                    dropout_p = dropout,
+                    is_causal = True,
+                    scale = self.scaling,
+                )
+            else:
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask = causal_mask,
+                    dropout_p = dropout,
+                    scale = self.scaling,
+                )
         attn_output = attn_output.transpose(1, 2).contiguous()
 
         if self.gate_proj is not None:
@@ -465,12 +483,20 @@ class TransformerModel(nn.Module):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
 
-        causal_mask = self._update_causal_mask(
-            attention_mask,
-            inputs_embeds,
-            cache_position,
-            past_key_values,
-        )
+        pure_causal = bool(kwargs.pop("pure_causal", False))
+        if pure_causal and (not use_cache or past_key_values is None or inputs_embeds.shape[1] > 1):
+            seq_len = int(inputs_embeds.shape[1])
+            causal_mask = torch.triu(
+                torch.ones((seq_len, seq_len), device = inputs_embeds.device, dtype = torch.bool),
+                diagonal = 1,
+            )[None, None]
+        else:
+            causal_mask = self._update_causal_mask(
+                attention_mask,
+                inputs_embeds,
+                cache_position,
+                past_key_values,
+            )
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)

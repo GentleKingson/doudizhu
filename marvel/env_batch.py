@@ -29,9 +29,59 @@ class EnvOutcome:
 class EnvStepBatch:
     """Parsed environment response used as agent input and for buffer commits."""
 
-    def __init__(self, observation: TensorDict, outcome: EnvOutcome):
+    def __init__(
+        self,
+        observation: TensorDict,
+        outcome: EnvOutcome,
+        *,
+        tpu_packet: np.ndarray | None = None,
+    ):
         self._observation = observation
         self._outcome = outcome
+        self.tpu_packet = tpu_packet
+
+    @classmethod
+    def from_packed_dict(cls, packed: Dict[str, np.ndarray], device: torch.device | str) -> "EnvStepBatch":
+        """Zero-copy wrap of C++ EnvBatch.reset_packed()/step_packed() output dict."""
+        target_dev = torch.device(device)
+        rewards = torch.from_numpy(packed["rewards"])
+        is_terminal = torch.from_numpy(packed["is_terminal"])
+        batch = int(rewards.shape[0])
+        if target_dev.type != "cpu":
+            rewards = rewards.to(device = target_dev)
+            is_terminal = is_terminal.to(device = target_dev)
+        outcome = EnvOutcome(
+            TensorDict(
+                {
+                    "rewards": rewards,
+                    "is_terminal": is_terminal,
+                },
+                batch_size = [batch],
+                device = target_dev,
+            )
+        )
+        obs_dict: Dict[str, torch.Tensor] = {}
+        for key in (
+            "obs_tokens",
+            "obs_channels",
+            "player_ids",
+            "avail_tokens",
+            "avail_action_ids",
+            "avail_weights",
+            "avail_is_commit",
+        ):
+            if key in packed:
+                t = torch.from_numpy(packed[key])
+                if target_dev.type != "cpu":
+                    t = t.to(device = target_dev)
+                obs_dict[key] = t
+        observation = TensorDict(
+            obs_dict,
+            batch_size = [batch],
+            device = target_dev,
+        )
+        tpu_packet = packed.get("tpu_packet")
+        return cls(observation, outcome, tpu_packet = tpu_packet)
 
     @classmethod
     def from_env_step(cls, envs_step, cfg: TrainConfig) -> "EnvStepBatch":

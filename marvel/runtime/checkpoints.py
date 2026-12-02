@@ -290,6 +290,8 @@ def load_checkpoint_into_state(
         load_sd = getattr(obj, "load_state_dict", None)
         if callable(load_sd) and _is_stateful_object(obj):
             load_sd(checkpoint[key])
+            from marvel.optim.common import normalize_optimizer_for_device
+            normalize_optimizer_for_device(obj)
             continue
 
         # Scalar value

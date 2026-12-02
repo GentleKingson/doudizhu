@@ -33,7 +33,7 @@ class QValueLossOutput:
 def compute_clipped_pg_loss(
     rollout: TensorDict,
     *,
-    clip_coef: float,
+    clip_coef: float | torch.Tensor,
     avail_probs_new: torch.Tensor,
     player_advantage: torch.Tensor,
 ) -> ClippedPGLossOutput:
@@ -115,7 +115,8 @@ def compute_clipped_pg_loss(
     kl_unif_mean = (kl_unif * mask_f).sum() / valid_count
     kl_ref_mean = (kl_ref * mask_f).sum() / valid_count
 
-    clipped = ((ratio - 1.0).abs() > clip_coef).to(dtype = mask_f.dtype)
+    clip_t = clip_coef.to(dtype = ratio.dtype, device = ratio.device) if isinstance(clip_coef, torch.Tensor) else clip_coef
+    clipped = ((ratio - 1.0).abs() > clip_t).to(dtype = mask_f.dtype)
     clip_frac = (clipped * mask_f).sum() / valid_count
 
     adv = player_advantage.to(dtype = avail_probs_new.dtype)
@@ -128,8 +129,8 @@ def compute_clipped_pg_loss(
     pg_loss1 = -norm_adv * ratio
     pg_loss2 = -norm_adv * torch.clamp(
         ratio,
-        1.0 - clip_coef,
-        1.0 + clip_coef,
+        1.0 - clip_t,
+        1.0 + clip_t,
     )
     pg_loss_mean = (torch.max(pg_loss1, pg_loss2) * mask_f).sum() / valid_count
 
@@ -196,43 +197,25 @@ def compute_value_loss(
     return ValueLossOutput(value_loss_mean = value_loss_mean)
 
 
-def compute_qvalue_loss(
+def compute_qvalue_loss_from_pred(
     rollout: TensorDict,
-    state_qvalues: torch.Tensor,
+    qvalue_pred: torch.Tensor,
     *,
     qvalue_lbd_true: torch.Tensor,
     qvalue_td1_true: torch.Tensor,
 ) -> QValueLossOutput:
-    """Compute critic regression losses for taken-action Q-values.
-
-    Loss terms
-    ----------
-    qv_lbd_loss_mean:
-        Mean Huber loss of Q_pred vs Q_lambda_target over valid critic-training timesteps.
-    qv_td1_loss_mean:
-        Mean Huber loss of Q_pred vs Q_td1_target over the same mask.
-    """
+    """Compute critic regression losses directly from taken-action predictions [B, T, P]."""
     num_steps = rollout["num_steps"]
     player_ids = rollout["player_ids"]
-    action_taken = rollout["action_taken"].to(dtype = torch.long)
 
     B, T = player_ids.shape
-    if state_qvalues.shape[:2] != (B, T):
-        raise ValueError("state_qvalues leading dims must match rollout [B, T].")
-    if action_taken.shape != (B, T):
-        raise ValueError("rollout['action_taken'] must have shape [B, T].")
-
-    P = state_qvalues.shape[3]
+    if qvalue_pred.dim() != 3 or qvalue_pred.shape[:2] != (B, T):
+        raise ValueError("qvalue_pred must have shape [B, T, P].")
+    P = qvalue_pred.shape[2]
     if qvalue_lbd_true.shape != (B, T, P):
         raise ValueError("qvalue_lbd_true must have shape [B, T, P].")
     if qvalue_td1_true.shape != (B, T, P):
         raise ValueError("qvalue_td1_true must have shape [B, T, P].")
-
-    A = state_qvalues.shape[2]
-    action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
-        dtype = state_qvalues.dtype
-    ).unsqueeze(-1)
-    qvalue_pred = (state_qvalues * action_oh).sum(dim = 2)  # [B, T, P]
 
     time_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
     history_mask = time_range < num_steps.unsqueeze(1)
@@ -252,11 +235,50 @@ def compute_qvalue_loss(
         qv_td1_loss_mean = qv_td1_loss_mean,
     )
 
+
+def compute_qvalue_loss(
+    rollout: TensorDict,
+    state_qvalues: torch.Tensor,
+    *,
+    qvalue_lbd_true: torch.Tensor,
+    qvalue_td1_true: torch.Tensor,
+) -> QValueLossOutput:
+    """Compute critic regression losses for taken-action Q-values.
+
+    Loss terms
+    ----------
+    qv_lbd_loss_mean:
+        Mean Huber loss of Q_pred vs Q_lambda_target over valid critic-training timesteps.
+    qv_td1_loss_mean:
+        Mean Huber loss of Q_pred vs Q_td1_target over the same mask.
+    """
+    player_ids = rollout["player_ids"]
+    action_taken = rollout["action_taken"].to(dtype = torch.long)
+
+    B, T = player_ids.shape
+    if state_qvalues.shape[:2] != (B, T):
+        raise ValueError("state_qvalues leading dims must match rollout [B, T].")
+    if action_taken.shape != (B, T):
+        raise ValueError("rollout['action_taken'] must have shape [B, T].")
+
+    A = state_qvalues.shape[2]
+    action_oh = F.one_hot(action_taken.clamp(min = 0, max = A - 1), num_classes = A).to(
+        dtype = state_qvalues.dtype
+    ).unsqueeze(-1)
+    qvalue_pred = (state_qvalues * action_oh).sum(dim = 2)  # [B, T, P]
+    return compute_qvalue_loss_from_pred(
+        rollout,
+        qvalue_pred,
+        qvalue_lbd_true = qvalue_lbd_true,
+        qvalue_td1_true = qvalue_td1_true,
+    )
+
 __all__ = [
     "ClippedPGLossOutput",
     "ValueLossOutput",
     "QValueLossOutput",
     "compute_clipped_pg_loss",
     "compute_value_loss",
+    "compute_qvalue_loss_from_pred",
     "compute_qvalue_loss",
 ]

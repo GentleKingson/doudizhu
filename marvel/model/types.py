@@ -29,6 +29,7 @@ class ActiveAgentOutput:
 @dataclass
 class CriticOutput:
     qvalues: torch.Tensor | None = None  # [B, T, A, P]
+    taken_qvalues: torch.Tensor | None = None  # [B, T, P] taken-action Q-values
     state_values: torch.Tensor | None = None
     player_state_value: torch.Tensor | None = None  # [B, T] gathered acting-player values
     past_key_values: Optional[KVCache] = None

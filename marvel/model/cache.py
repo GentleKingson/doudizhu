@@ -300,14 +300,21 @@ class KVCache(Cache):
         if key_states.size(-1) != self.head_dim or value_states.size(-1) != self.value_head_dim:
             raise ValueError("head dimension mismatch")
 
-        if key_states.size(-2) == self.max_past_len and value_states.size(-2) == self.max_past_len:
-            # Static full-sequence prefill directly into per-layer buffers (compileable, zero DynamicCache).
-            key_view.copy_(key_states.to(dtype = key_view.dtype, device = key_view.device))
-            value_view.copy_(value_states.to(dtype = value_view.dtype, device = value_view.device))
-            return key_view, value_view
+        if 1 < key_states.size(-2) <= self.max_past_len and value_states.size(-2) == key_states.size(-2):
+            # Static sequence prefill directly into per-layer buffers (compileable, zero DynamicCache).
+            t_len = int(key_states.size(-2))
+            k_cast = key_states.to(dtype = key_view.dtype, device = key_view.device)
+            v_cast = value_states.to(dtype = value_view.dtype, device = value_view.device)
+            if t_len == self.max_past_len:
+                key_view.copy_(k_cast)
+                value_view.copy_(v_cast)
+                return key_view, value_view
+            key_view[:, :, :t_len, :].copy_(k_cast)
+            value_view[:, :, :t_len, :].copy_(v_cast)
+            return k_cast, v_cast
 
         if key_states.size(-2) != 1 or value_states.size(-2) != 1:
-            raise ValueError("KVCache only supports seq_len=1 cached updates or full max_ctx_len prefill")
+            raise ValueError("KVCache only supports seq_len=1 cached updates or static prefix prefill")
 
         device = key_view.device
         step_mask = self._step_mask.to(device = device, dtype = self._seq_lens.dtype)

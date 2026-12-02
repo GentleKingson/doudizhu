@@ -6,7 +6,7 @@ from typing import Any, Mapping
 import torch
 
 from marvel.config import TrainConfig
-from marvel.device import is_tpu_device
+from marvel.device import is_tpu_device, tpu_eager_mode_context
 from marvel.eval import TrainingEvaluator
 from marvel.model import BaseMarvelModule
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointState, load_checkpoint_into_state
@@ -152,10 +152,27 @@ class TrainingWorkflow(RuntimeOrchestrator):
         self.attach_sampler(self._make_sampler())
         self._state: CheckpointState | None = None
         self.last_rollout_cpu: Any = None
+        self._tpu_eager_cm: Any | None = None
         if is_tpu_device(self.device):
             prec = str(getattr(self.cfg, "tpu_matmul_precision", "medium") or "medium").strip().lower()
             if prec in {"medium", "high", "highest"}:
                 torch.set_float32_matmul_precision(prec)
+
+    def __enter__(self) -> "TrainingWorkflow":
+        super().__enter__()
+        if is_tpu_device(self.device):
+            eager_mode = str(getattr(self.cfg, "tpu_eager_mode", "defer_and_fuse") or "defer_and_fuse")
+            self._tpu_eager_cm = tpu_eager_mode_context(eager_mode)
+            self._tpu_eager_cm.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        try:
+            if self._tpu_eager_cm is not None:
+                self._tpu_eager_cm.__exit__(exc_type, exc_val, exc_tb)
+                self._tpu_eager_cm = None
+        finally:
+            super().__exit__(exc_type, exc_val, exc_tb)
 
     def _make_sampler(self) -> Sampler:
         if int(self.cfg.rollout_batch_size) % self.world_size != 0:
@@ -176,6 +193,12 @@ class TrainingWorkflow(RuntimeOrchestrator):
         else:
             buffer_device = raw_buf_dev
 
+        raw_action_mode = str(getattr(self.cfg, "action_encoder_mode", "auto") or "auto").strip().lower()
+        use_action_vocab: bool | None = (
+            True
+            if raw_action_mode == "vocab"
+            else (False if raw_action_mode in {"sparse", "dense"} else None)
+        )
         return Sampler(
             config = SamplerConfig(
                 game = self.game,
@@ -185,6 +208,9 @@ class TrainingWorkflow(RuntimeOrchestrator):
                 env_seed = env_seed,
                 buffer_device = buffer_device,
                 amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
+                seq_buckets = tuple(getattr(self.cfg, "tpu_seq_buckets", (128,))) if is_tpu_device(self.device) else (),
+                rollout_streams = int(getattr(self.cfg, "tpu_rollout_streams", 2)) if is_tpu_device(self.device) else 1,
+                use_action_vocab = use_action_vocab,
             )
         )
 

@@ -494,3 +494,467 @@ def test_gdrive_store_parses_plaintext_mutate_and_caches_folders(tmp_path: Path,
     # Folder cache should prevent redundant `readonly ls` calls on the checkpoints folder
     ls_ckpt_calls = [c for c in calls if c[:4] == ["gdrive", "readonly", "ls", layout.checkpoints_folder_id]]
     assert len(ls_ckpt_calls) == 0
+
+
+def test_no_weight_decay_survives_parameter_replacement_for_tpu_move() -> None:
+    """Simulate nn.Module._apply on PrivateUse1/TPU which replaces nn.Parameter instances."""
+    cfg = TrainConfig(game_name = "doudizhu_tiny", device = "cpu", use_compile = False)
+    agent = Agent(cfg, enable_value_head = True)
+    critic = CentralCritic(cfg, output_mode = "qvalue")
+    yomi = BeliefDecoderConcat(game = npl.doudizhu_tiny, model_cfg = YomiModelConfig())
+
+    for model in (agent, critic, yomi):
+        wd_before, nowd_before, names_before = model._group_params_for_wd()
+        # Replace every Parameter with a fresh nn.Parameter (drops parameter-level custom attrs)
+        for mod in model.modules():
+            for pname, p in list(mod._parameters.items()):
+                if p is not None:
+                    mod._parameters[pname] = nn.Parameter(p.detach().clone(), requires_grad = p.requires_grad)
+        wd_after, nowd_after, names_after = model._group_params_for_wd()
+        assert names_after == names_before
+        assert len(wd_after) == len(wd_before)
+        assert len(nowd_after) == len(nowd_before)
+        # Ensure output heads and input projections stay out of Muon/WD
+        for forbidden in ("logit_head.weight", "value_head.weight", "state_mlp.0.weight", "action_mlp.0.weight", "candidate_logit_head.weight", "reward_to_go_head.weight"):
+            assert forbidden not in names_after
+
+
+def test_cross_device_optimizer_resume_and_tensor_clip_coef() -> None:
+    cfg = TrainConfig(game_name = "doudizhu_tiny", device = "cpu", use_compile = False)
+    agent = Agent(cfg, enable_value_head = False)
+    opt = agent.configure_optimizer(lr = 4e-4, optimizer = cfg.optimizer)
+    # Run one step so state is populated
+    for p in agent.parameters():
+        p.grad = torch.randn_like(p) * 1e-3
+    opt.step()
+
+    # Mutate saved state_dict to mimic a TPU checkpoint (capturable=True + 0D tensor lr)
+    sd = opt.state_dict()
+    for sub in sd["optimizers"].values():
+        for g in sub["param_groups"]:
+            g["lr"] = torch.tensor(4e-4, dtype = torch.float32)
+            if "capturable" in g:
+                g["capturable"] = True
+
+    agent2 = Agent(cfg, enable_value_head = False)
+    opt2 = agent2.configure_optimizer(lr = 4e-4, optimizer = cfg.optimizer)
+    opt2.load_state_dict(sd)
+    # Must execute cleanly on CPU without capturable AssertionError
+    for p in agent2.parameters():
+        p.grad = torch.randn_like(p) * 1e-3
+    opt2.step()
+
+    # Verify tensor clip_coef matches float clip_coef exactly
+    rollout = _collect_tiny_rollout(batch_size = 4, seed = 17)
+    probs = rollout["avail_probs"].float()
+    adv = torch.randn(rollout["player_ids"].shape)
+    out_f = compute_clipped_pg_loss(rollout, clip_coef = 0.02, avail_probs_new = probs, player_advantage = adv)
+    out_t = compute_clipped_pg_loss(
+        rollout,
+        clip_coef = torch.tensor(0.02, dtype = torch.float32),
+        avail_probs_new = probs,
+        player_advantage = adv,
+    )
+    assert torch.allclose(out_f.pg_loss_mean, out_t.pg_loss_mean, atol = 1e-7)
+    assert torch.allclose(out_f.clip_frac, out_t.clip_frac, atol = 1e-7)
+
+
+def _pack_channels_bits(obs_channels: torch.Tensor) -> torch.Tensor:
+    """Pack binary {0, 1} obs_channels [..., C] (C % 8 == 0) into uint8 [..., C // 8]."""
+    assert obs_channels.shape[-1] % 8 == 0
+    bits = obs_channels.to(dtype = torch.uint8).reshape(*obs_channels.shape[:-1], -1, 8)
+    shifts = torch.arange(8, dtype = torch.uint8, device = obs_channels.device)
+    return (bits << shifts).sum(dim = -1, dtype = torch.int32).to(dtype = torch.uint8)
+
+
+def test_bitpacked_channels_agent_and_critic_exact_parity() -> None:
+    rollout = _collect_tiny_rollout(batch_size = 4, seed = 61)
+    # Build packed copy with compact integer dtypes (uint8/int16)
+    packed_rollout = rollout.clone()
+    packed_rollout["obs_channels"] = _pack_channels_bits(rollout["obs_channels"])
+    packed_rollout["obs_tokens"] = rollout["obs_tokens"].to(dtype = torch.uint8)
+    packed_rollout["player_ids"] = rollout["player_ids"].to(dtype = torch.int16)
+    packed_rollout["action_taken"] = rollout["action_taken"].to(dtype = torch.int16)
+
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        use_compile = False,
+        use_sparse_encoding = False,
+        action_encoder_mode = "vocab",
+    )
+    torch.manual_seed(123)
+    agent_a = Agent(cfg, enable_value_head = True)
+    agent_b = Agent(cfg, enable_value_head = True)
+    agent_b.load_state_dict(agent_a.state_dict())
+
+    out_a = agent_a(rollout = rollout)
+    out_b = agent_b(rollout = packed_rollout)
+    assert float((out_a.avail_probs - out_b.avail_probs).abs().max().item()) < 1e-6
+    assert float((out_a.state_values - out_b.state_values).abs().max().item()) < 1e-6
+
+    (out_a.avail_probs.pow(2).sum() + out_a.state_values.pow(2).sum()).backward()
+    (out_b.avail_probs.pow(2).sum() + out_b.state_values.pow(2).sum()).backward()
+    for (n, pa), (_, pb) in zip(agent_a.named_parameters(), agent_b.named_parameters()):
+        assert pa.grad is not None and pb.grad is not None
+        assert float((pa.grad - pb.grad).abs().max().item()) < 1e-5, f"agent grad mismatch on {n}"
+
+    critic_a = CentralCritic(cfg, output_mode = "qvalue")
+    critic_b = CentralCritic(cfg, output_mode = "qvalue")
+    critic_b.load_state_dict(critic_a.state_dict())
+    cq_a = critic_a(rollout = rollout).qvalues
+    cq_b = critic_b(rollout = packed_rollout).qvalues
+    assert float((cq_a - cq_b).abs().max().item()) < 1e-6
+
+
+def test_agent_vocab_matmul_vs_embed_fwd_and_bwd_parity() -> None:
+    torch.manual_seed(9)
+    B, T, A, V, D = 4, 16, 35, 1081, 64
+    proj1 = torch.randn(B, T, D, requires_grad = True)
+    vocab1 = torch.randn(V, D, requires_grad = True)
+    proj2 = proj1.detach().clone().requires_grad_(True)
+    vocab2 = vocab1.detach().clone().requires_grad_(True)
+    action_ids = torch.randint(0, V, (B, T, A))
+    grad_out = torch.randn(B, T, A)
+
+    logits_embed = Agent._score_actions_vocab_embed(proj1, vocab1, action_ids)
+    logits_matmul = Agent._score_actions_vocab_matmul(proj2, vocab2, action_ids)
+    assert float((logits_embed - logits_matmul).abs().max().item()) < 1e-5
+
+    (logits_embed * grad_out).sum().backward()
+    (logits_matmul * grad_out).sum().backward()
+    assert float((proj1.grad - proj2.grad).abs().max().item()) < 1e-5
+    assert float((vocab1.grad - vocab2.grad).abs().max().item()) < 1e-5
+
+
+def test_critic_taken_only_training_pair_fwd_and_bwd_exact_parity() -> None:
+    from marvel.training.gae import compute_gae_from_value_and_qpred
+    from marvel.training.losses import compute_qvalue_loss_from_pred
+
+    rollout = _collect_tiny_rollout(batch_size = 4, seed = 73)
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        use_compile = False,
+        use_sparse_encoding = False,
+        action_encoder_mode = "vocab",
+    )
+    torch.manual_seed(42)
+    agent = Agent(cfg, enable_value_head = False)
+    with torch.no_grad():
+        avail_probs_new = agent(rollout = rollout).avail_probs.float()
+
+    critic_ref = CentralCritic(cfg, output_mode = "qvalue")
+    critic_fast = CentralCritic(cfg, output_mode = "qvalue")
+    critic_fast.load_state_dict(critic_ref.state_dict())
+
+    # Reference path: full [B, T, A, P] qvalues -> compute_gae_from_qvalue -> compute_qvalue_loss
+    q_ref = critic_ref(rollout = rollout).qvalues.float()
+    with torch.no_grad():
+        gae_ref = compute_gae_from_qvalue(
+            rollout,
+            q_ref,
+            avail_probs_new = avail_probs_new,
+            discount_gamma = 0.99,
+            gae_lambda = 0.95,
+        )
+    loss_ref = compute_qvalue_loss(
+        rollout,
+        q_ref,
+        qvalue_lbd_true = gae_ref.qvalue_lbd_true,
+        qvalue_td1_true = gae_ref.qvalue_td1_true,
+    )
+    loss_ref.qv_lbd_loss_mean.backward()
+
+    # Fast path: taken-only grad + detached V_pi -> compute_gae_from_value_and_qpred -> compute_qvalue_loss_from_pred
+    out_fast = critic_fast(rollout = rollout, avail_probs_for_value = avail_probs_new)
+    assert out_fast.qvalues is None
+    assert out_fast.taken_qvalues is not None and out_fast.state_values is not None
+    assert out_fast.taken_qvalues.requires_grad
+    assert not out_fast.state_values.requires_grad
+    with torch.no_grad():
+        gae_fast = compute_gae_from_value_and_qpred(
+            rollout,
+            value = out_fast.state_values.float(),
+            qvalue_pred = out_fast.taken_qvalues.detach().float(),
+            discount_gamma = 0.99,
+            gae_lambda = 0.95,
+        )
+    loss_fast = compute_qvalue_loss_from_pred(
+        rollout,
+        out_fast.taken_qvalues.float(),
+        qvalue_lbd_true = gae_fast.qvalue_lbd_true,
+        qvalue_td1_true = gae_fast.qvalue_td1_true,
+    )
+    loss_fast.qv_lbd_loss_mean.backward()
+
+    assert float((gae_ref.player_advantage - gae_fast.player_advantage).abs().max().item()) < 1e-5
+    assert float((gae_ref.qvalue_lbd_true - gae_fast.qvalue_lbd_true).abs().max().item()) < 1e-5
+    assert float((gae_ref.qvalue_td1_true - gae_fast.qvalue_td1_true).abs().max().item()) < 1e-5
+    assert float((loss_ref.qv_lbd_loss_mean - loss_fast.qv_lbd_loss_mean).abs().item()) < 1e-6
+    assert float((loss_ref.qv_td1_loss_mean - loss_fast.qv_td1_loss_mean).abs().item()) < 1e-6
+
+    for (name, p_ref), (_, p_fast) in zip(critic_ref.named_parameters(), critic_fast.named_parameters()):
+        if p_ref.grad is None:
+            assert p_fast.grad is None, f"Unexpected grad on {name}"
+        else:
+            assert p_fast.grad is not None, f"Missing grad on {name}"
+            diff = float((p_ref.grad - p_fast.grad).abs().max().item())
+            assert diff < 1e-5, f"Critic grad mismatch on {name}: max_diff={diff}"
+
+
+def test_kvcache_prefix_prefill_and_fused_reset_parity() -> None:
+    rollout = _collect_tiny_rollout(batch_size = 4, seed = 88)
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        use_compile = False,
+        use_sparse_encoding = False,
+        action_encoder_mode = "vocab",
+    )
+    agent = Agent(cfg, enable_value_head = False).eval()
+    T = int(cfg.game.MAX_GAME_HORIZON)
+    prefix_bucket = min(16, T - 1)
+    prefix_lens = torch.tensor([4, 6, 3, 5], dtype = torch.long)
+    prefix_td = TensorDict(
+        {
+            "num_steps": prefix_lens,
+            "obs_tokens": rollout["obs_tokens"][:, :prefix_bucket],
+        },
+        batch_size = [4],
+        device = "cpu",
+    )
+    with torch.no_grad():
+        full_probs = agent(rollout = rollout, use_cache = False).avail_probs
+        kv = KVCache(
+            agent.decoder_n_layers,
+            4 * 3,
+            max_ctx_len = T,
+            num_heads = agent.decoder.config.num_key_value_heads,
+            head_dim = agent.decoder.config.hidden_size // agent.decoder.config.num_attention_heads,
+            dtype = torch.float32,
+            device = "cpu",
+            sliding_window = False,
+        )
+        # Static prefix prefill where prefix_bucket < max_past_len
+        agent(rollout = prefix_td, use_cache = True, past_key_values = kv, cache_only = True)
+        # Step 1 further per env at each env's prefix_len, resetting env 2 inside forward()
+        reset_mask = torch.tensor([False, False, True, False], dtype = torch.bool)
+        next_t = torch.where(reset_mask, torch.zeros_like(prefix_lens), prefix_lens)
+        idx = torch.arange(4)
+        step_td = TensorDict(
+            {
+                "num_steps": torch.ones(4, dtype = torch.long),
+                "player_ids": rollout["player_ids"][idx, next_t].unsqueeze(1),
+                "obs_tokens": rollout["obs_tokens"][idx, next_t].unsqueeze(1),
+                "obs_channels": rollout["obs_channels"][idx, next_t].unsqueeze(1),
+                "avail_tokens": rollout["avail_tokens"][idx, next_t].unsqueeze(1),
+                "avail_weights": rollout["avail_weights"][idx, next_t].unsqueeze(1),
+            },
+            batch_size = [4],
+            device = "cpu",
+        )
+        step_out = agent(
+            rollout = step_td,
+            use_cache = True,
+            past_key_values = kv,
+            kv_reset_mask = reset_mask,
+        ).avail_probs[:, 0]
+        expected = full_probs[idx, next_t]
+        assert float((step_out - expected).abs().max().item()) < 1e-5
+
+
+def test_vectorized_compute_gae_from_value_matches_reference_loop() -> None:
+    from marvel.training.gae import compute_gae_from_value
+
+    def ref_loop(rollout_td, state_values, gamma, lam):
+        num_steps = rollout_td["num_steps"]
+        player_ids = rollout_td["player_ids"]
+        rewards = rollout_td["rewards"].to(state_values.dtype)
+        B, T, P = rewards.shape
+        device = rewards.device
+        time_range = torch.arange(T, device = device).unsqueeze(0)
+        history_mask = time_range < num_steps.unsqueeze(1)
+        player_mask = history_mask & (player_ids >= 0)
+        hf = history_mask.to(state_values.dtype).unsqueeze(-1)
+        rewards = rewards * hf
+        state_values = state_values * hf
+        adv = torch.zeros((B, T), device = device, dtype = state_values.dtype)
+        val_t_out = torch.zeros((B, T), device = device, dtype = state_values.dtype)
+        rb = torch.zeros(B, P, device = device, dtype = state_values.dtype)
+        dnv = torch.zeros(B, P, device = device, dtype = state_values.dtype)
+        gae = torch.zeros(B, P, device = device, dtype = state_values.dtype)
+        pr = torch.arange(P, device = device).view(1, P)
+        for t in range(T - 1, -1, -1):
+            rb = rewards[:, t] + gamma * rb
+            dnv = gamma * dnv
+            gae = gamma * lam * gae
+            ap = player_ids[:, t].unsqueeze(-1)
+            am = (ap == pr) & (ap >= 0) & history_mask[:, t].unsqueeze(-1)
+            mf = am.to(state_values.dtype)
+            delta = rb + dnv - state_values[:, t]
+            gae = torch.where(am, delta + gae, gae)
+            mg = gae * mf
+            adv[:, t] = mg.sum(dim = -1)
+            val_t_out[:, t] = ((state_values[:, t] + mg) * mf).sum(dim = -1)
+            rb = torch.where(am, torch.zeros_like(rb), rb)
+            dnv = torch.where(am, state_values[:, t], dnv)
+        pmf = player_mask.to(state_values.dtype)
+        return adv * pmf, val_t_out * pmf
+
+    torch.manual_seed(2026)
+    B, T, P = 6, 32, 3
+    num_steps = torch.tensor([0, 1, 10, 21, 32, 17], dtype = torch.long)
+    player_ids = torch.randint(-2, P, (B, T), dtype = torch.long)
+    rewards = torch.randn(B, T, P) * 5.0
+    state_values = torch.randn(B, T, P) * 3.0
+    td = TensorDict(
+        {"num_steps": num_steps, "player_ids": player_ids, "rewards": rewards},
+        batch_size = [B],
+    )
+    for gamma in (0.0, 0.5, 0.99, 1.0):
+        for lam in (0.0, 0.95, 1.0):
+            ref_adv, ref_val = ref_loop(td, state_values, gamma, lam)
+            out = compute_gae_from_value(td, state_values, discount_gamma = gamma, gae_lambda = lam)
+            assert float((out.player_advantage - ref_adv).abs().max().item()) < 1e-5, (gamma, lam)
+            assert float((out.player_state_value - ref_val).abs().max().item()) < 1e-5, (gamma, lam)
+
+
+def test_cpp_env_batch_step_packed_and_tpu_packet_bit_exact_parity() -> None:
+    import numpy as np
+    from marvel.model.action_vocab import build_doudizhu_action_vocab, lookup_action_vocab_ids_np
+
+    game = npl.doudizhu_tiny
+    vocab = build_doudizhu_action_vocab(game)
+    assert vocab is not None
+    N = 8
+    env_ref = game.EnvBatch(N)
+    env_fast = game.EnvBatch(N)
+    slot_luts = [t.to(dtype = torch.int32).tolist() for t in vocab.slot_luts]
+    strides = [int(s) for s in vocab.strides]
+    flat_table = vocab.flat_table.numpy().astype(np.int16)
+    env_fast.set_action_vocab_lut(slot_luts, strides, flat_table, int(game.NUM_TOKENS))
+
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        use_compile = False,
+        use_sparse_encoding = False,
+        action_encoder_mode = "vocab",
+    )
+    agent = Agent(cfg, enable_value_head = False).eval()
+    T = int(game.MAX_GAME_HORIZON)
+    kv_ref = KVCache(
+        agent.decoder_n_layers, N * 3, max_ctx_len = T,
+        num_heads = agent.decoder.config.num_key_value_heads,
+        head_dim = agent.decoder.config.hidden_size // agent.decoder.config.num_attention_heads,
+        dtype = torch.float32, device = "cpu", sliding_window = False,
+    )
+    kv_pkt = KVCache(
+        agent.decoder_n_layers, N * 3, max_ctx_len = T,
+        num_heads = agent.decoder.config.num_key_value_heads,
+        head_dim = agent.decoder.config.hidden_size // agent.decoder.config.num_attention_heads,
+        dtype = torch.float32, device = "cpu", sliding_window = False,
+    )
+
+    step_ref = env_ref.reset(1234)
+    packed = env_fast.reset_packed(
+        1234, pack_channels_bits = True, obs_tokens_u8 = True, include_avail_tokens = True, build_tpu_packet = True
+    )
+    rng = np.random.default_rng(7)
+    off_reset = int(game.MAX_AVAILABLE_ACTIONS) * 4 + int(game.MAX_AVAILABLE_ACTIONS) * 2 + 1
+    pending_reset = np.zeros(N, dtype = np.uint8)
+
+    for _step in range(25):
+        ref_obs = step_ref.observations
+        ref_av = step_ref.available_actions
+        assert np.array_equal(step_ref.rewards, packed["rewards"])
+        assert np.array_equal(step_ref.is_terminal.astype(bool), packed["is_terminal"])
+        assert np.array_equal(step_ref.player_ids.astype(np.int16), packed["player_ids"])
+        assert np.array_equal(ref_obs.tokens.astype(np.uint8), packed["obs_tokens"])
+        assert np.array_equal(ref_av.weights, packed["avail_weights"])
+        assert np.array_equal(ref_av.is_commit.astype(bool), packed["avail_is_commit"])
+        ref_aids = lookup_action_vocab_ids_np(ref_av.tokens, vocab, int(game.NUM_TOKENS))
+        assert np.array_equal(ref_aids, packed["avail_action_ids"])
+        unpacked_ch = agent._unpack_obs_channels(torch.from_numpy(packed["obs_channels"]), dtype = torch.uint8).numpy()
+        assert np.array_equal(ref_obs.channels.astype(np.uint8), unpacked_ch)
+
+        # Compare Agent.forward(rollout=...) vs Agent.forward(packed_step=...) with fused KV reset
+        with torch.no_grad():
+            if pending_reset.any():
+                kv_ref.reset(torch.from_numpy(pending_reset != 0).repeat_interleave(3))
+            td_ref = TensorDict(
+                {
+                    "num_steps": torch.ones(N, dtype = torch.long),
+                    "player_ids": torch.from_numpy(step_ref.player_ids.astype(np.int64)).unsqueeze(1),
+                    "obs_tokens": torch.from_numpy(ref_obs.tokens.astype(np.int64)).unsqueeze(1),
+                    "obs_channels": torch.from_numpy(ref_obs.channels.astype(np.uint8)).unsqueeze(1),
+                    "avail_weights": torch.from_numpy(ref_av.weights).unsqueeze(1),
+                    "avail_action_ids": torch.from_numpy(ref_aids).unsqueeze(1),
+                },
+                batch_size = [N],
+            )
+            out_ref = agent(rollout = td_ref, use_cache = True, past_key_values = kv_ref).avail_probs
+            pkt = packed["tpu_packet"].copy()
+            pkt[:, off_reset] = pending_reset
+            pending_reset.fill(0)
+            out_pkt = agent(
+                rollout = None,
+                use_cache = True,
+                past_key_values = kv_pkt,
+                packed_step = torch.from_numpy(pkt),
+                packed_num_actions = int(game.MAX_AVAILABLE_ACTIONS),
+                packed_obs_tokens = int(game.MAX_OBSERVATION_TOKENS),
+                packed_channel_dim = int(game.NUM_CHANNELS) // 8,
+            ).avail_probs
+            assert float((out_ref - out_pkt).abs().max().item()) < 1e-6
+
+        # Pick legal random action per env
+        weights = ref_av.weights
+        chosen = np.array([int(rng.choice(np.flatnonzero(weights[i] > 0))) for i in range(N)], dtype = np.int32)
+        ref_acts = game.actions_from_np(ref_av.tokens[np.arange(N), chosen])
+        step_ref = env_ref.step(ref_acts)
+        packed = env_fast.step_packed(
+            chosen, pack_channels_bits = True, obs_tokens_u8 = True, include_avail_tokens = True, build_tpu_packet = True
+        )
+        pending_reset = packed["is_terminal"].astype(np.uint8)
+
+
+def test_slice_rollout_to_bucket_and_ring_commit_buffer() -> None:
+    from marvel.buffer import select_seq_bucket, slice_rollout_to_bucket
+
+    rollout = _collect_tiny_rollout(batch_size = 8, seed = 91)
+    T = int(rollout["player_ids"].shape[1])
+    max_s = int(rollout["num_steps"].max().item())
+    bucket = max_s
+    assert select_seq_bucket(rollout["num_steps"], horizon = T, bucket_lens = (bucket,)) == bucket
+    sliced = slice_rollout_to_bucket(rollout, horizon = T, bucket_lens = (bucket,))
+    assert int(sliced["player_ids"].shape[1]) == bucket
+    assert int(sliced["obs_tokens"].shape[1]) == bucket
+
+    # Verify Sampler ring commit buffer wraps cleanly across multiple collect() calls
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        use_compile = False,
+        use_sparse_encoding = False,
+        action_encoder_mode = "vocab",
+    )
+    agent = Agent(cfg, enable_value_head = False).eval()
+    sampler = Sampler(
+        config = SamplerConfig(
+            game = cfg.game,
+            device = "cpu",
+            rollout_batch_size = 6,
+            collect_batch_size = 5,
+            env_seed = 11,
+            use_action_vocab = True,
+        )
+    )
+    assert sampler._use_packed_env
+    for _ in range(4):
+        b = sampler.collect(agent_model = agent)
+        assert b.batch_size == torch.Size([5])
+        assert int(b["num_steps"].min().item()) > 0
+        assert "avail_action_ids" in b.keys()
+    sampler.close()

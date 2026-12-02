@@ -5,7 +5,50 @@ from typing import Any, Callable, Mapping
 import torch
 from torch.optim import Optimizer
 
+from marvel.device import is_tpu_device
 from marvel.utils import unwrap_distributed_module
+
+
+def normalize_optimizer_for_device(optimizer: Optimizer | "MultiOptimizer") -> None:
+    """Align loaded optimizer param_groups/state with the live device (CPU/CUDA/TPU portability).
+
+    Prevents crashes when loading a TPU checkpoint (`capturable=True`, tensor `lr`) onto CPU,
+    and prevents TPU recompilations when loading a CPU checkpoint (`capturable=False`, float `lr`)
+    onto TPU.
+    """
+    sub_opts = list(optimizer.optimizers.values()) if isinstance(optimizer, MultiOptimizer) else [optimizer]
+    for sub in sub_opts:
+        for group in sub.param_groups:
+            params = group.get("params") or []
+            if not params:
+                continue
+            target_dev = params[0].device
+            on_tpu = is_tpu_device(target_dev)
+            lr_val = group.get("lr")
+            lr_float = float(lr_val.detach().cpu().item()) if isinstance(lr_val, torch.Tensor) else float(lr_val)
+            if on_tpu:
+                if isinstance(lr_val, torch.Tensor) and lr_val.device == target_dev:
+                    lr_val.fill_(lr_float)
+                else:
+                    group["lr"] = torch.tensor(lr_float, dtype = torch.float32, device = target_dev)
+                if "capturable" in group:
+                    group["capturable"] = True
+            else:
+                group["lr"] = lr_float
+                if "capturable" in group:
+                    group["capturable"] = False
+            for p in params:
+                st = sub.state.get(p)
+                if not isinstance(st, dict):
+                    continue
+                for k, v in list(st.items()):
+                    if isinstance(v, torch.Tensor):
+                        if k == "step":
+                            want_dev = target_dev if on_tpu else torch.device("cpu")
+                            if v.device != want_dev:
+                                st[k] = v.to(device = want_dev)
+                        elif v.device != target_dev:
+                            st[k] = v.to(device = target_dev)
 
 
 class MultiOptimizer:
@@ -47,6 +90,7 @@ class MultiOptimizer:
             if name not in optim_states:
                 raise KeyError(f"Missing optimizer state for '{name}'.")
             optimizer.load_state_dict(optim_states[name])
+        normalize_optimizer_for_device(self)
 
 
 class ExponentialMovingAverageUpdater:
@@ -156,4 +200,5 @@ __all__ = [
     "IterationWeightedAverageUpdater",
     "MultiOptimizer",
     "apply_learning_rate",
+    "normalize_optimizer_for_device",
 ]

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from marvel.device import is_tpu_device
+
 
 @dataclass(frozen = True)
 class BeliefCandidateLoss:
@@ -30,6 +32,8 @@ def masked_belief_candidate_nll(
     target_index: torch.Tensor,
     target_mask: torch.Tensor,
     candidate_valid: torch.Tensor,
+    validate: bool | None = None,
+    sequence_valid_mask: torch.Tensor | None = None,
 ) -> BeliefCandidateLoss:
     if logits.ndim != 3:
         raise RuntimeError(f"logits must be [B, S, A], got {tuple(logits.shape)}")
@@ -49,48 +53,69 @@ def masked_belief_candidate_nll(
             f"{tuple(candidate_valid.shape)} vs {tuple(logits.shape)}"
         )
 
+    do_validate = (not is_tpu_device(logits.device)) if validate is None else bool(validate)
     active_rows = target_mask.to(dtype = torch.bool)
-    num_active_rows = int(active_rows.sum().item())
+    if sequence_valid_mask is not None:
+        seq_valid = sequence_valid_mask.to(device = logits.device, dtype = torch.bool)
+        active_rows = active_rows & seq_valid.unsqueeze(1)
+    else:
+        seq_valid = None
+
     active_rows_per_sequence = active_rows.to(dtype = torch.int64).sum(dim = 1)
-    if bool((active_rows_per_sequence <= 0).any().item()):
-        raise RuntimeError(
-            "Per-sequence normalization requires at least one active belief row per sequence."
-        )
-
-    active_has_candidates = candidate_valid.to(dtype = torch.bool).any(dim = -1)
-    if bool((active_rows & ~active_has_candidates).any().item()):
-        raise RuntimeError("Active belief rows must have at least one valid candidate.")
-
     target_index_long = target_index.to(dtype = torch.long)
     num_candidates = int(logits.shape[-1])
-    if bool((active_rows & (target_index_long < 0)).any().item()):
-        raise RuntimeError("Active belief rows must have non-negative target_index.")
-    if bool((active_rows & (target_index_long >= num_candidates)).any().item()):
-        raise RuntimeError(
-            f"target_index out of bounds for candidate axis: num_candidates={num_candidates}."
-        )
+    safe_target_index = target_index_long.clamp(min = 0, max = max(num_candidates - 1, 0))
 
-    safe_target_index = target_index_long.clamp(min = 0)
-    active_target_valid = candidate_valid.to(dtype = torch.bool).gather(
-        dim = -1,
-        index = safe_target_index.unsqueeze(-1),
-    ).squeeze(-1)
-    if bool((active_rows & ~active_target_valid).any().item()):
-        raise RuntimeError("target_index must point to a valid candidate for every active belief row.")
+    if do_validate:
+        num_active_rows = int(active_rows.sum().item())
+        seq_check = active_rows_per_sequence <= 0
+        if seq_valid is not None:
+            seq_check = seq_check & seq_valid
+        if bool(seq_check.any().item()):
+            raise RuntimeError(
+                "Per-sequence normalization requires at least one active belief row per sequence."
+            )
+        active_has_candidates = candidate_valid.to(dtype = torch.bool).any(dim = -1)
+        if bool((active_rows & ~active_has_candidates).any().item()):
+            raise RuntimeError("Active belief rows must have at least one valid candidate.")
+        if bool((active_rows & (target_index_long < 0)).any().item()):
+            raise RuntimeError("Active belief rows must have non-negative target_index.")
+        if bool((active_rows & (target_index_long >= num_candidates)).any().item()):
+            raise RuntimeError(
+                f"target_index out of bounds for candidate axis: num_candidates={num_candidates}."
+            )
+        active_target_valid = candidate_valid.to(dtype = torch.bool).gather(
+            dim = -1,
+            index = safe_target_index.unsqueeze(-1),
+        ).squeeze(-1)
+        if bool((active_rows & ~active_target_valid).any().item()):
+            raise RuntimeError("target_index must point to a valid candidate for every active belief row.")
+    else:
+        num_active_rows = -1
 
     flat_logits = logits.reshape(-1, num_candidates)
     flat_targets = safe_target_index.reshape(-1)
     row_nll = F.cross_entropy(flat_logits, flat_targets, reduction = "none").reshape_as(target_index_long)
     active_rows_float = active_rows.to(dtype = row_nll.dtype)
     sequence_nll_sum = (row_nll * active_rows_float).sum(dim = 1)
-    sequence_nll = sequence_nll_sum / active_rows_float.sum(dim = 1)
-    loss = sequence_nll.mean()
+    row_denom = active_rows_float.sum(dim = 1).clamp(min = 1.0)
+    sequence_nll = sequence_nll_sum / row_denom
+    if seq_valid is not None:
+        seq_f = seq_valid.to(dtype = sequence_nll.dtype)
+        seq_denom = seq_f.sum().clamp(min = 1.0)
+        loss = (sequence_nll * seq_f).sum() / seq_denom
+    else:
+        loss = sequence_nll.mean()
 
     with torch.no_grad():
         pred_rows = torch.argmax(logits, dim = -1)
         row_acc = (pred_rows == safe_target_index).to(dtype = logits.dtype)
-        sequence_acc = (row_acc * active_rows_float).sum(dim = 1) / active_rows_float.sum(dim = 1)
-        acc = sequence_acc.mean()
+        sequence_acc = (row_acc * active_rows_float).sum(dim = 1) / row_denom.to(dtype = logits.dtype)
+        if seq_valid is not None:
+            seq_f_acc = seq_valid.to(dtype = logits.dtype)
+            acc = (sequence_acc * seq_f_acc).sum() / seq_f_acc.sum().clamp(min = 1.0)
+        else:
+            acc = sequence_acc.mean()
 
     return BeliefCandidateLoss(
         loss = loss,
@@ -107,6 +132,7 @@ def masked_reward_to_go_huber(
     target: torch.Tensor,
     mask: torch.Tensor,
     delta: float = 10.0,
+    validate: bool | None = None,
 ) -> RewardToGoLoss:
     if pred.ndim != 1:
         raise RuntimeError(f"reward_to_go pred must be [B], got {tuple(pred.shape)}")
@@ -121,10 +147,14 @@ def masked_reward_to_go_huber(
             f"{tuple(mask.shape)} vs {tuple(pred.shape)}"
         )
 
+    do_validate = (not is_tpu_device(pred.device)) if validate is None else bool(validate)
     active = mask.to(dtype = torch.bool)
-    num_active = int(active.sum().item())
-    if num_active <= 0:
-        raise RuntimeError("reward_to_go loss requires at least one active target.")
+    if do_validate:
+        num_active = int(active.sum().item())
+        if num_active <= 0:
+            raise RuntimeError("reward_to_go loss requires at least one active target.")
+    else:
+        num_active = -1
     if float(delta) <= 0.0:
         raise RuntimeError(f"reward_to_go Huber delta must be positive, got {float(delta)}.")
 

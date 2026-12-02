@@ -76,7 +76,7 @@ def session_is_alive(session: str) -> bool:
 def ensure_tpu_session(
     session: str,
     *,
-    tpu_type: str = "v6e1",
+    tpu_type: str = "v5e1",
     max_outer_attempts: int = 6,
     outer_sleep_sec: int = 30,
 ) -> str:
@@ -199,6 +199,7 @@ def setup_remote_tpu_env(session: str, *, force: bool = False) -> None:
 import torch, torch_tpu, nanopokerlib, marvel, tyro, tqdm
 from marvel.device import is_tpu_available, tpu_device_count
 assert is_tpu_available(), "TPU unavailable"
+assert hasattr(nanopokerlib.doudizhu.EnvBatch, "step_packed"), "nanopokerlib needs rebuild for step_packed"
 print(f"ENV_READY torch={{torch.__version__}} torch_tpu={{getattr(torch_tpu, '__version__', 'installed')}} count={{tpu_device_count()}}")
 PY
             """,
@@ -789,12 +790,12 @@ if log_p.exists():
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description = "Colab TPU v6e-1 orchestrator & Drive persistence CLI.")
+    parser = argparse.ArgumentParser(description = "Colab TPU v5e-1/v6e-1 orchestrator & Drive persistence CLI.")
     sub = parser.add_subparsers(dest = "cmd", required = True)
 
     p_prov = sub.add_parser("provision")
     p_prov.add_argument("-s", "--session", default = "doudizhu-tpu")
-    p_prov.add_argument("--tpu", default = "v6e1")
+    p_prov.add_argument("--tpu", default = "v5e1")
 
     p_sync = sub.add_parser("sync-setup")
     p_sync.add_argument("-s", "--session", default = "doudizhu-tpu")
@@ -802,7 +803,7 @@ def main() -> None:
 
     p_train = sub.add_parser("train")
     p_train.add_argument("-s", "--session", default = "doudizhu-tpu")
-    p_train.add_argument("--tpu", default = "v6e1")
+    p_train.add_argument("--tpu", default = "v5e1")
     p_train.add_argument("--experiment-id", default = None)
     p_train.add_argument("--label", default = "vrpo")
     p_train.add_argument("--sync-interval-sec", type = int, default = 120)

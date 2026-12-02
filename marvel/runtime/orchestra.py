@@ -272,6 +272,8 @@ class TrainingRuntime:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if self.sampler is not None and callable(getattr(self.sampler, "close", None)):
+            self.sampler.close()
         self.logger.close()
         if dist.is_initialized():
             dist.destroy_process_group()

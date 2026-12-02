@@ -41,17 +41,28 @@ class TrainableModule(nn.Module):
 
     @staticmethod
     def _mark_no_weight_decay(module: nn.Module) -> None:
+        # Mark both the module and its direct parameters: nn.Module._apply (used by .to("tpu"))
+        # may wrap moved PrivateUse1 tensors in new nn.Parameter instances, dropping attributes
+        # attached solely to the Parameter object while always preserving attributes on the Module.
+        module._no_weight_decay = True  # type: ignore[attr-defined]
         for param in module.parameters(recurse = False):
             param._no_weight_decay = True  # type: ignore[attr-defined]
 
     def _group_params_for_wd(self):
+        no_wd_param_ids: set[int] = set()
+        for mod in self.modules():
+            if getattr(mod, "_no_weight_decay", False):
+                for p in mod.parameters(recurse = False):
+                    no_wd_param_ids.add(id(p))
+
         wd_params, no_wd_params, wd_names = [], [], []
         for name, param in self.named_parameters():
             if not param.requires_grad:
                 continue
             lower = name.lower()
+            is_marked_no_wd = getattr(param, "_no_weight_decay", False) or (id(param) in no_wd_param_ids)
             use_wd = (
-                not getattr(param, "_no_weight_decay", False)
+                not is_marked_no_wd
                 and param.dim() >= 2
                 and not name.endswith("bias")
                 and "norm" not in lower

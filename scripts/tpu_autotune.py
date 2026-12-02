@@ -28,6 +28,8 @@ class AutotuneCandidate:
     rollout_batch_size: int
     mini_batches: int
     omp_threads: int
+    rollout_streams: int = 2
+    grad_accum_steps: int = 1
     policy_epochs: int = 2
     aux_phase_epochs: int = 2
     amp_dtype: str = "bf16"
@@ -40,36 +42,39 @@ def default_candidates(*, target_effective_batch: int | None = None, host_cpus: 
     cpus = int(host_cpus or os.cpu_count() or 8)
     t_hi = max(1, cpus)
     t_mid = max(1, cpus // 2)
+    t_low = max(1, cpus // 3)
 
     if target_effective_batch is not None:
         eb = int(target_effective_batch)
         grid: list[AutotuneCandidate] = []
-        for r in (256, 512, 1024):
+        for r in (512, 1024):
             if r > eb or eb % r != 0:
                 continue
-            for mb in (4, 8, 16):
-                if eb % mb != 0 or (eb // mb) < 32:
+            for mb, ga in ((4, 2), (8, 1), (16, 1)):
+                if eb % (mb * ga) != 0 or (eb // (mb * ga)) < 64:
                     continue
                 grid.append(
                     AutotuneCandidate(
-                        name = f"C{eb}_R{r}_MB{mb}_OMP{t_hi}",
+                        name = f"C{eb}_R{r}_MB{mb}_GA{ga}_S2_OMP{t_mid}",
                         collect_batch_size = eb,
                         rollout_batch_size = r,
                         mini_batches = mb,
-                        omp_threads = t_hi,
+                        omp_threads = t_mid,
+                        rollout_streams = 2,
+                        grad_accum_steps = ga,
                     )
                 )
         if grid:
             return grid
 
     return [
-        AutotuneCandidate("C256_R256_MB4_OMP_HI", 256, 256, 4, t_hi),
-        AutotuneCandidate("C512_R256_MB4_OMP_HI", 512, 256, 4, t_hi),
-        AutotuneCandidate("C512_R512_MB4_OMP_HI", 512, 512, 4, t_hi),
-        AutotuneCandidate("C512_R512_MB4_OMP_MID", 512, 512, 4, t_mid),
-        AutotuneCandidate("C1024_R512_MB8_OMP_HI", 1024, 512, 8, t_hi),
-        AutotuneCandidate("C2048_R512_MB16_OMP_HI", 2048, 512, 16, t_hi),
-        AutotuneCandidate("C2048_R1024_MB8_OMP_HI", 2048, 1024, 8, t_hi),
+        AutotuneCandidate("C512_R512_MB4_S2_OMP12", 512, 512, 4, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C512_R1024_MB4_S2_OMP12", 512, 1024, 4, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C1024_R1024_MB8_S2_OMP12", 1024, 1024, 8, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C1024_R1024_MB16_S2_OMP12", 1024, 1024, 16, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C2048_R1024_MB16_S2_OMP12", 2048, 1024, 16, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C2048_R2048_MB16_S2_OMP12", 2048, 2048, 16, t_mid, rollout_streams = 2),
+        AutotuneCandidate("C2048_R2048_MB4_GA4_S2_OMP12", 2048, 2048, 4, t_mid, rollout_streams = 2, grad_accum_steps = 4),
     ]
 
 
@@ -95,6 +100,8 @@ def evaluate_candidate(
             "--collect-batch-size", str(cand.collect_batch_size),
             "--rollout-batch-size", str(cand.rollout_batch_size),
             "--mini-batches", str(cand.mini_batches),
+            "--grad-accum-steps", str(cand.grad_accum_steps),
+            "--rollout-streams", str(cand.rollout_streams),
             "--policy-epochs", str(cand.policy_epochs),
             "--aux-phase-epochs", str(cand.aux_phase_epochs),
             "--amp-dtype", cand.amp_dtype,
@@ -225,6 +232,8 @@ def run_autotune(
             "--rollout-batch-size", str(c["rollout_batch_size"]),
             "--collect-batch-size", str(c["collect_batch_size"]),
             "--mini-batches", str(c["mini_batches"]),
+            "--grad-accum-steps", str(c["grad_accum_steps"]),
+            "--tpu-rollout-streams", str(c["rollout_streams"]),
             "--ppo.agent-epoch", str(c["policy_epochs"]),
             "--vrpo.aux-epoch", str(c["aux_phase_epochs"]),
             "--vrpo.replay-buffer-device", "cpu",

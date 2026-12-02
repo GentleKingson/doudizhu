@@ -197,6 +197,29 @@ void bind_common_game_structs(py::module_& m_submodule) {
             "Applies a batch of actions and returns a batch of StepResult objects."
         )
         .def(
+            "set_action_vocab_lut", &EnvBatch<Game>::set_action_vocab_lut,
+            py::arg("slot_luts"), py::arg("strides"), py::arg("flat_table"), py::arg("num_tokens"),
+            "Registers a static action-vocabulary LUT for zero-overhead C++ vocab ID lookup."
+        )
+        .def(
+            "reset_packed", &EnvBatch<Game>::reset_packed,
+            py::arg("seed") = 0,
+            py::arg("pack_channels_bits") = false,
+            py::arg("obs_tokens_u8") = true,
+            py::arg("include_avail_tokens") = false,
+            py::arg("build_tpu_packet") = false,
+            "Resets all environments and returns packed compact NumPy arrays (and optional 1-buffer TPU packet)."
+        )
+        .def(
+            "step_packed", &EnvBatch<Game>::step_packed,
+            py::arg("action_indices"),
+            py::arg("pack_channels_bits") = false,
+            py::arg("obs_tokens_u8") = true,
+            py::arg("include_avail_tokens") = false,
+            py::arg("build_tpu_packet") = false,
+            "Steps all environments by action index and returns packed compact NumPy arrays (and optional 1-buffer TPU packet)."
+        )
+        .def(
             "__getitem__", [](EnvBatch<Game>& envs, int index) -> Game& { return envs[index]; }, py::arg("index"),
             py::return_value_policy::reference_internal
         )

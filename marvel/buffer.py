@@ -20,8 +20,78 @@ __all__ = [
     "FieldSpecLike",
     "BufferFieldSpec",
     "TrajectoryBuffer",
+    "pack_obs_channels_bits",
+    "select_seq_bucket",
+    "slice_rollout_to_bucket",
+    "supports_bitpacked_channels",
     "trajectory_field_specs",
 ]
+
+
+def supports_bitpacked_channels(game: object) -> bool:
+    """Return True if *game* uses strictly binary {0, 1} obs_channels with count divisible by 8."""
+    ident = str(getattr(game, "GAME_IDENTIFIER", "") or "").strip().lower()
+    if not ident.startswith("doudizhu"):
+        return False
+    c_dim = int(get_game_attr(game, "num_channels"))
+    return c_dim > 0 and (c_dim % 8) == 0
+
+
+def pack_obs_channels_bits(obs_channels: torch.Tensor) -> torch.Tensor:
+    """Losslessly bit-pack binary {0, 1} obs_channels [..., C] (C % 8 == 0) into uint8 [..., C // 8]."""
+    c_dim = int(obs_channels.shape[-1])
+    if c_dim == 0 or (c_dim % 8) != 0:
+        raise ValueError(f"pack_obs_channels_bits requires last dim > 0 and divisible by 8; got {c_dim}.")
+    bits = obs_channels.to(dtype = torch.uint8).reshape(*obs_channels.shape[:-1], c_dim // 8, 8)
+    shifts = torch.arange(8, dtype = torch.uint8, device = obs_channels.device)
+    return (bits << shifts).sum(dim = -1, dtype = torch.int32).to(dtype = torch.uint8)
+
+
+def select_seq_bucket(
+    num_steps: torch.Tensor,
+    *,
+    horizon: int,
+    bucket_lens: tuple[int, ...] = (128,),
+) -> int:
+    """Choose the smallest static sequence-length bucket >= max(num_steps), or full horizon."""
+    h = int(horizon)
+    if not bucket_lens or num_steps.numel() == 0:
+        return h
+    candidates = sorted({int(b) for b in bucket_lens if 0 < int(b) < h})
+    if not candidates:
+        return h
+    max_len = int(num_steps.max().item())
+    for bucket in candidates:
+        if max_len <= bucket:
+            return bucket
+    return h
+
+
+def slice_rollout_to_bucket(
+    batch: TensorDict,
+    *,
+    horizon: int,
+    bucket_lens: tuple[int, ...] = (128,),
+) -> TensorDict:
+    """Slice time-dimension fields of *batch* to the smallest static bucket >= max(num_steps).
+
+    Call on CPU BEFORE H2D transfer to avoid TPU host sync and reduce PCIe transfer + compute
+    with 100% mathematical equivalence (all positions >= num_steps are masked to zero).
+    """
+    if "num_steps" not in batch.keys():
+        return batch
+    target_t = select_seq_bucket(batch["num_steps"], horizon = horizon, bucket_lens = bucket_lens)
+    if target_t >= int(horizon):
+        return batch
+    current_t = int(horizon)
+    sliced: dict[str, torch.Tensor] = {}
+    for key in batch.keys():
+        val = batch[key]
+        if val.dim() >= 2 and int(val.shape[1]) == current_t:
+            sliced[key] = val[:, :target_t].contiguous()
+        else:
+            sliced[key] = val
+    return TensorDict(sliced, batch_size = list(batch.batch_size), device = batch.device)
 
 
 _COMPACT_RESTORE_LONG_KEYS = frozenset({
@@ -39,12 +109,15 @@ def trajectory_field_specs(
     compact: bool = False,
     keys: tuple[str, ...] | None = None,
     include_action_ids: bool = False,
+    pack_channels_bits: bool = False,
 ) -> dict[str, FieldSpecLike]:
     """Return the standard trajectory field specs for a game.
 
     When ``compact=True``, integer token/index fields are stored in narrow exact
     dtypes (``uint8`` for tokens when ``num_tokens <= 255``, ``int16`` for
     player/action indices), cutting replay-buffer RAM by >2x with zero loss.
+    When ``pack_channels_bits=True`` (and ``num_channels % 8 == 0``), binary
+    ``obs_channels`` are stored 8x more compactly as bit-packed ``uint8[C // 8]``.
     """
     T = int(get_game_attr(game, "max_game_horizon"))
     A = int(get_game_attr(game, "max_available_actions"))
@@ -53,6 +126,7 @@ def trajectory_field_specs(
     L_act = int(get_game_attr(game, "max_action_tokens"))
     C = int(get_game_attr(game, "num_channels"))
     num_tokens = int(get_game_attr(game, "num_tokens"))
+    ch_dim = (C // 8) if (pack_channels_bits and C > 0 and C % 8 == 0) else C
 
     if compact:
         tok_dtype = torch.uint8 if num_tokens <= 255 else torch.int16
@@ -65,8 +139,8 @@ def trajectory_field_specs(
         "obs_tokens": lambda B, device, _dt = tok_dtype: torch.zeros(
             [B, T, P, L_obs], dtype = _dt, device = device
         ),
-        "obs_channels": lambda B, device: torch.zeros(
-            [B, T, P, C], dtype = torch.uint8, device = device
+        "obs_channels": lambda B, device, _c = ch_dim: torch.zeros(
+            [B, T, P, _c], dtype = torch.uint8, device = device
         ),
         "player_ids": lambda B, device, _dt = idx_dtype: torch.zeros([B, T], dtype = _dt, device = device),
         "avail_tokens": lambda B, device, _dt = tok_dtype: torch.zeros(
@@ -131,8 +205,11 @@ class TrajectoryBuffer:
         self._field_factories: Dict[str, FieldFactory] = {
             "num_steps": lambda B, device: torch.zeros([B], dtype = torch.long, device = device),
         }
+        self._zero_fill_only = True
         for name, spec in config.field_specs.items():
             self._field_factories[name] = self._make_field_factory(spec)
+            if isinstance(spec, torch.Tensor) or (isinstance(spec, BufferFieldSpec) and spec.fill != 0):
+                self._zero_fill_only = False
 
         self._storage = self._allocate(self.batch_size, self.device)
 
@@ -228,12 +305,23 @@ class TrajectoryBuffer:
     def reset(self, mask: Optional[torch.Tensor] = None) -> None:
         """Reset the whole buffer or a subset identified by a boolean mask."""
         if mask is None:
-            self._storage = self._allocate(self.batch_size, self.device)
+            if self._zero_fill_only:
+                for key in self._storage.keys():
+                    self._storage[key].zero_()
+            else:
+                self._storage = self._allocate(self.batch_size, self.device)
             return
 
         mask = mask.to(device = self.device, dtype = torch.bool)
         if mask.numel() != self.batch_size:
             raise ValueError("Mask size must match buffer batch size.")
+        if self._zero_fill_only:
+            idx = mask.nonzero(as_tuple = False).squeeze(-1)
+            if idx.numel() == 0:
+                return
+            for key in self._storage.keys():
+                self._storage[key].index_fill_(0, idx, 0)
+            return
         num_resets = int(mask.sum().item())
         if num_resets == 0:
             return
@@ -266,8 +354,19 @@ class TrajectoryBuffer:
             if key not in batch.keys():
                 raise KeyError(f"Missing required field '{key}' when adding to TrajectoryBuffer.")
             dst = self._storage[key]
-            src = batch[key].to(device = self.device, dtype = dst.dtype)
-            dst[indices] = src
+            src = batch[key]
+            if (
+                key == "obs_channels"
+                and dst.dtype == torch.uint8
+                and src.shape[-1] == dst.shape[-1] * 8
+            ):
+                src = pack_obs_channels_bits(src)
+            src = src.to(device = self.device, dtype = dst.dtype)
+            if src.dim() >= 2 and dst.dim() >= 2 and src.shape[1] < dst.shape[1]:
+                dst.index_fill_(0, indices, 0)
+                dst[indices, : src.shape[1]] = src
+            else:
+                dst[indices] = src
 
         self._ptr = (self._ptr + count) % self.batch_size
         self._size = min(self.batch_size, self._size + count)

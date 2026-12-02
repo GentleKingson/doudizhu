@@ -158,12 +158,16 @@ class TrainConfig:
     compile_backend: str = "auto"
     amp_dtype: str = "none"
     tpu_matmul_precision: str = "medium"
+    tpu_eager_mode: str = "defer_and_fuse"
+    tpu_seq_buckets: tuple[int, ...] = (128,)
+    tpu_rollout_streams: int = 2
     use_sparse_encoding: bool | None = None
     action_encoder_mode: str = "auto"
     sampler_buffer_device: str = "auto"
     vectorized_gae: bool = True
     chunked_critic_eval: bool = True
     compile_train_step: bool = True
+    grad_accum_steps: int = 1
 
     resume_from: str | None = None
     resume_optimizer: bool = True

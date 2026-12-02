@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -50,6 +52,19 @@ class EnvBatch {
 private:
     int n;
     std::vector<Game> states;
+    std::vector<StepResult<Game>> last_steps;
+    bool has_vocab_lut = false;
+    std::vector<std::vector<int32_t>> vocab_slot_luts;
+    std::vector<int32_t> vocab_strides;
+    std::vector<int16_t> vocab_flat_table;
+    int vocab_num_tokens = 0;
+
+    py::dict pack_last_steps(
+        bool pack_channels_bits,
+        bool obs_tokens_u8,
+        bool include_avail_tokens,
+        bool build_tpu_packet
+    ) const;
 
 public:
     explicit EnvBatch(int n);
@@ -57,6 +72,27 @@ public:
     StepBatch<Game> reset(int seed);
     StepBatch<Game> reset_to_states(std::vector<Game> new_states, std::vector<StepResult<Game>> current_steps);
     StepBatch<Game> step(const std::vector<Action<Game>>& action_batch);
+
+    void set_action_vocab_lut(
+        std::vector<std::vector<int32_t>> slot_luts,
+        std::vector<int32_t> strides,
+        py::array_t<int16_t, py::array::c_style | py::array::forcecast> flat_table,
+        int num_tokens
+    );
+    py::dict reset_packed(
+        int seed,
+        bool pack_channels_bits = false,
+        bool obs_tokens_u8 = true,
+        bool include_avail_tokens = false,
+        bool build_tpu_packet = false
+    );
+    py::dict step_packed(
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> action_indices,
+        bool pack_channels_bits = false,
+        bool obs_tokens_u8 = true,
+        bool include_avail_tokens = false,
+        bool build_tpu_packet = false
+    );
 
     inline Game& operator[](int index) {
         if (index < 0 || index >= n) {
@@ -269,6 +305,329 @@ StepBatch<Game> EnvBatch<Game>::reset_to_states(std::vector<Game> new_states, st
     }
     states = std::move(new_states);
     return StepBatch<Game>(std::move(current_steps));
+}
+
+template<typename Game>
+void EnvBatch<Game>::set_action_vocab_lut(
+    std::vector<std::vector<int32_t>> slot_luts,
+    std::vector<int32_t> strides,
+    py::array_t<int16_t, py::array::c_style | py::array::forcecast> flat_table,
+    int num_tokens
+) {
+    if (static_cast<int>(slot_luts.size()) != Game::MAX_ACTION_TOKENS ||
+        static_cast<int>(strides.size()) != Game::MAX_ACTION_TOKENS) {
+        throw std::invalid_argument("Action vocab LUT slot count must equal Game::MAX_ACTION_TOKENS.");
+    }
+    if (num_tokens <= 0) {
+        throw std::invalid_argument("Action vocab num_tokens must be positive.");
+    }
+    for (const auto& lut : slot_luts) {
+        if (static_cast<int>(lut.size()) < num_tokens) {
+            throw std::invalid_argument("Each action vocab slot LUT must have length >= num_tokens.");
+        }
+    }
+    auto buf = flat_table.request();
+    const auto* ptr = static_cast<const int16_t*>(buf.ptr);
+    vocab_slot_luts = std::move(slot_luts);
+    vocab_strides = std::move(strides);
+    vocab_flat_table.assign(ptr, ptr + buf.size);
+    vocab_num_tokens = num_tokens;
+    has_vocab_lut = true;
+}
+
+template<typename Game>
+py::dict EnvBatch<Game>::pack_last_steps(
+    bool pack_channels_bits,
+    bool obs_tokens_u8,
+    bool include_avail_tokens,
+    bool build_tpu_packet
+) const {
+    constexpr int P = Game::NUM_PLAYERS;
+    constexpr int L_obs = Game::MAX_OBSERVATION_TOKENS;
+    constexpr int L_act = Game::MAX_ACTION_TOKENS;
+    constexpr int A = Game::MAX_AVAILABLE_ACTIONS;
+    constexpr int C = Game::NUM_CHANNELS;
+
+    const bool do_bitpack = pack_channels_bits && (C > 0) && ((C % 8) == 0);
+    const int ch_dim = do_bitpack ? (C / 8) : C;
+    const bool do_vocab = has_vocab_lut;
+    const bool do_pkt = build_tpu_packet && do_vocab && obs_tokens_u8;
+
+    const int off_weights = 0;
+    const int off_aids = A * 4;
+    const int off_pid = off_aids + A * 2;
+    const int off_reset = off_pid + 1;
+    const int off_otok = off_reset + 1;
+    const int off_och = off_otok + P * L_obs;
+    const int pkt_bytes = ((off_och + P * ch_dim + 3) / 4) * 4;
+
+    py::array_t<float> rewards(std::vector<py::ssize_t>{n, P});
+    py::array_t<bool> is_terminal(std::vector<py::ssize_t>{n});
+    py::array_t<int16_t> player_ids(std::vector<py::ssize_t>{n});
+    py::array_t<uint8_t> obs_tokens_8;
+    py::array_t<int32_t> obs_tokens_32;
+    if (obs_tokens_u8) {
+        obs_tokens_8 = py::array_t<uint8_t>(std::vector<py::ssize_t>{n, P, L_obs});
+    } else {
+        obs_tokens_32 = py::array_t<int32_t>(std::vector<py::ssize_t>{n, P, L_obs});
+    }
+    py::array_t<uint8_t> obs_channels(std::vector<py::ssize_t>{n, P, ch_dim});
+    py::array_t<float> avail_weights(std::vector<py::ssize_t>{n, A});
+    py::array_t<bool> avail_is_commit(std::vector<py::ssize_t>{n, A});
+    py::array_t<int16_t> avail_action_ids;
+    if (do_vocab) {
+        avail_action_ids = py::array_t<int16_t>(std::vector<py::ssize_t>{n, A});
+    }
+    py::array_t<uint8_t> avail_tokens_8;
+    py::array_t<int32_t> avail_tokens_32;
+    if (include_avail_tokens) {
+        if (obs_tokens_u8) {
+            avail_tokens_8 = py::array_t<uint8_t>(std::vector<py::ssize_t>{n, A, L_act});
+        } else {
+            avail_tokens_32 = py::array_t<int32_t>(std::vector<py::ssize_t>{n, A, L_act});
+        }
+    }
+    py::array_t<uint8_t> tpu_packet;
+    if (do_pkt) {
+        tpu_packet = py::array_t<uint8_t>(std::vector<py::ssize_t>{n, pkt_bytes});
+    }
+
+    auto* rew_ptr = static_cast<float*>(rewards.request().ptr);
+    auto* term_ptr = static_cast<bool*>(is_terminal.request().ptr);
+    auto* pid_ptr = static_cast<int16_t*>(player_ids.request().ptr);
+    auto* otok8_ptr = obs_tokens_u8 ? static_cast<uint8_t*>(obs_tokens_8.request().ptr) : nullptr;
+    auto* otok32_ptr = obs_tokens_u8 ? nullptr : static_cast<int32_t*>(obs_tokens_32.request().ptr);
+    auto* ch_ptr = static_cast<uint8_t*>(obs_channels.request().ptr);
+    auto* w_ptr = static_cast<float*>(avail_weights.request().ptr);
+    auto* commit_ptr = static_cast<bool*>(avail_is_commit.request().ptr);
+    auto* aid_ptr = do_vocab ? static_cast<int16_t*>(avail_action_ids.request().ptr) : nullptr;
+    auto* atok8_ptr = (include_avail_tokens && obs_tokens_u8) ? static_cast<uint8_t*>(avail_tokens_8.request().ptr) : nullptr;
+    auto* atok32_ptr = (include_avail_tokens && !obs_tokens_u8) ? static_cast<int32_t*>(avail_tokens_32.request().ptr) : nullptr;
+    auto* pkt_ptr = do_pkt ? static_cast<uint8_t*>(tpu_packet.request().ptr) : nullptr;
+
+    const int flat_table_size = static_cast<int>(vocab_flat_table.size());
+    bool size_err = false;
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 64)
+#endif
+        for (int i = 0; i < n; ++i) {
+            const auto& step = last_steps[i];
+            for (int p = 0; p < P; ++p) {
+                rew_ptr[i * P + p] = step.rewards[p];
+            }
+            term_ptr[i] = static_cast<bool>(step.is_terminal);
+            pid_ptr[i] = static_cast<int16_t>(step.player_id);
+
+            for (int p = 0; p < P; ++p) {
+                const auto& toks = step.observations.tokens[p];
+                const int lim = static_cast<int>(toks.size());
+                if (lim > L_obs) {
+                    size_err = true;
+                } else if (obs_tokens_u8) {
+                    uint8_t* dst = otok8_ptr + (i * P + p) * L_obs;
+                    for (int k = 0; k < lim; ++k) dst[k] = static_cast<uint8_t>(toks[k]);
+                    for (int k = lim; k < L_obs; ++k) dst[k] = static_cast<uint8_t>(PAD_TOKEN);
+                } else {
+                    int32_t* dst = otok32_ptr + (i * P + p) * L_obs;
+                    for (int k = 0; k < lim; ++k) dst[k] = toks[k];
+                    for (int k = lim; k < L_obs; ++k) dst[k] = PAD_TOKEN;
+                }
+
+                if constexpr (C > 0) {
+                    const auto& channels = step.observations.channels[p];
+                    const int clim = static_cast<int>(channels.size());
+                    if (clim > C) {
+                        size_err = true;
+                    } else if (do_bitpack) {
+                        uint8_t* dst = ch_ptr + (i * P + p) * ch_dim;
+                        for (int b = 0; b < ch_dim; ++b) {
+                            uint8_t byte_val = 0;
+                            const int base = b * 8;
+                            for (int bit = 0; bit < 8; ++bit) {
+                                const int idx_c = base + bit;
+                                if (idx_c < clim && channels[idx_c] != 0) {
+                                    byte_val |= static_cast<uint8_t>(1u << bit);
+                                }
+                            }
+                            dst[b] = byte_val;
+                        }
+                    } else {
+                        uint8_t* dst = ch_ptr + (i * P + p) * C;
+                        for (int k = 0; k < clim; ++k) dst[k] = static_cast<uint8_t>(channels[k]);
+                        for (int k = clim; k < C; ++k) dst[k] = 0;
+                    }
+                }
+            }
+
+            const auto& actions = step.available_actions;
+            const int num_actions = static_cast<int>(actions.size());
+            for (int j = 0; j < A; ++j) {
+                const int slot = i * A + j;
+                if (j < num_actions) {
+                    const auto& atoks = actions[j].tokens;
+                    const int alim = static_cast<int>(atoks.size());
+                    if (alim > L_act) {
+                        size_err = true;
+                    }
+                    w_ptr[slot] = actions[j].weight;
+                    commit_ptr[slot] = (step.player_id >= 0) ? static_cast<bool>(actions[j].is_commit) : false;
+
+                    if (do_vocab) {
+                        int key = 0;
+                        for (int s = 0; s < L_act; ++s) {
+                            int tok = (s < alim) ? atoks[s] : PAD_TOKEN;
+                            if (tok < 0) tok = 0;
+                            else if (tok >= vocab_num_tokens) tok = vocab_num_tokens - 1;
+                            key += vocab_slot_luts[s][tok] * vocab_strides[s];
+                        }
+                        int16_t vid = (key >= 0 && key < flat_table_size) ? vocab_flat_table[key] : int16_t{0};
+                        aid_ptr[slot] = (vid > 0) ? vid : int16_t{0};
+                    }
+                    if (include_avail_tokens) {
+                        if (obs_tokens_u8) {
+                            uint8_t* t_dst = atok8_ptr + slot * L_act;
+                            const int copy_lim = (alim < L_act) ? alim : L_act;
+                            for (int k = 0; k < copy_lim; ++k) t_dst[k] = static_cast<uint8_t>(atoks[k]);
+                            for (int k = copy_lim; k < L_act; ++k) t_dst[k] = static_cast<uint8_t>(PAD_TOKEN);
+                        } else {
+                            int32_t* t_dst = atok32_ptr + slot * L_act;
+                            const int copy_lim = (alim < L_act) ? alim : L_act;
+                            for (int k = 0; k < copy_lim; ++k) t_dst[k] = atoks[k];
+                            for (int k = copy_lim; k < L_act; ++k) t_dst[k] = PAD_TOKEN;
+                        }
+                    }
+                } else {
+                    w_ptr[slot] = 0.f;
+                    commit_ptr[slot] = false;
+                    if (do_vocab) aid_ptr[slot] = 0;
+                    if (include_avail_tokens) {
+                        if (obs_tokens_u8) {
+                            uint8_t* t_dst = atok8_ptr + slot * L_act;
+                            for (int k = 0; k < L_act; ++k) t_dst[k] = static_cast<uint8_t>(PAD_TOKEN);
+                        } else {
+                            int32_t* t_dst = atok32_ptr + slot * L_act;
+                            for (int k = 0; k < L_act; ++k) t_dst[k] = PAD_TOKEN;
+                        }
+                    }
+                }
+            }
+
+            if (do_pkt) {
+                uint8_t* row = pkt_ptr + i * pkt_bytes;
+                std::memcpy(row + off_weights, w_ptr + i * A, static_cast<size_t>(A) * sizeof(float));
+                for (int j = 0; j < A; ++j) {
+                    const uint16_t v = static_cast<uint16_t>(aid_ptr[i * A + j]);
+                    row[off_aids + 2 * j] = static_cast<uint8_t>(v & 0xFFu);
+                    row[off_aids + 2 * j + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                }
+                row[off_pid] = static_cast<uint8_t>(step.player_id + 128);
+                row[off_reset] = 0;
+                std::memcpy(row + off_otok, otok8_ptr + i * P * L_obs, static_cast<size_t>(P * L_obs));
+                if constexpr (C > 0) {
+                    std::memcpy(row + off_och, ch_ptr + i * P * ch_dim, static_cast<size_t>(P * ch_dim));
+                }
+                for (int b = off_och + P * ch_dim; b < pkt_bytes; ++b) row[b] = 0;
+            }
+        }
+    }
+    if (size_err) {
+        throw std::runtime_error("StepResult tokens/channels size exceeded game limits during pack_last_steps.");
+    }
+
+    py::dict out;
+    out["rewards"] = std::move(rewards);
+    out["is_terminal"] = std::move(is_terminal);
+    out["player_ids"] = std::move(player_ids);
+    if (obs_tokens_u8) {
+        out["obs_tokens"] = std::move(obs_tokens_8);
+    } else {
+        out["obs_tokens"] = std::move(obs_tokens_32);
+    }
+    out["obs_channels"] = std::move(obs_channels);
+    out["avail_weights"] = std::move(avail_weights);
+    out["avail_is_commit"] = std::move(avail_is_commit);
+    if (do_vocab) {
+        out["avail_action_ids"] = std::move(avail_action_ids);
+    }
+    if (include_avail_tokens) {
+        if (obs_tokens_u8) {
+            out["avail_tokens"] = std::move(avail_tokens_8);
+        } else {
+            out["avail_tokens"] = std::move(avail_tokens_32);
+        }
+    }
+    if (do_pkt) {
+        out["tpu_packet"] = std::move(tpu_packet);
+    }
+    return out;
+}
+
+template<typename Game>
+py::dict EnvBatch<Game>::reset_packed(
+    int seed,
+    bool pack_channels_bits,
+    bool obs_tokens_u8,
+    bool include_avail_tokens,
+    bool build_tpu_packet
+) {
+    last_steps.resize(n);
+    std::vector<int> env_seeds(n);
+    std::mt19937 seeder(static_cast<std::mt19937::result_type>(seed));
+    for (int i = 0; i < n; ++i) {
+        env_seeds[i] = static_cast<int>(seeder());
+    }
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n >= 64)
+#endif
+        for (int i = 0; i < n; ++i) {
+            last_steps[i] = states[i].reset(env_seeds[i]);
+        }
+    }
+    return pack_last_steps(pack_channels_bits, obs_tokens_u8, include_avail_tokens, build_tpu_packet);
+}
+
+template<typename Game>
+py::dict EnvBatch<Game>::step_packed(
+    py::array_t<int32_t, py::array::c_style | py::array::forcecast> action_indices,
+    bool pack_channels_bits,
+    bool obs_tokens_u8,
+    bool include_avail_tokens,
+    bool build_tpu_packet
+) {
+    if (static_cast<int>(last_steps.size()) != n) {
+        throw std::runtime_error("EnvBatch::step_packed requires reset_packed() to have been called first.");
+    }
+    auto idx_buf = action_indices.request();
+    if (idx_buf.ndim != 1 || idx_buf.shape[0] != n) {
+        throw std::invalid_argument("action_indices must be a 1D array of length num_envs.");
+    }
+    const auto* idx_ptr = static_cast<const int32_t*>(idx_buf.ptr);
+    bool idx_err = false;
+    {
+        py::gil_scoped_release release;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16) if (n >= 64)
+#endif
+        for (int i = 0; i < n; ++i) {
+            const int idx = idx_ptr[i];
+            const auto& avail = last_steps[i].available_actions;
+            if (idx < 0 || idx >= static_cast<int>(avail.size())) {
+                idx_err = true;
+            } else {
+                Action<Game> act;
+                act.tokens = avail[idx].tokens;
+                last_steps[i] = states[i].step(act);
+            }
+        }
+    }
+    if (idx_err) {
+        throw std::out_of_range("EnvBatch::step_packed received an action index out of available_actions bounds.");
+    }
+    return pack_last_steps(pack_channels_bits, obs_tokens_u8, include_avail_tokens, build_tpu_packet);
 }
 
 } // namespace nanopokerlib

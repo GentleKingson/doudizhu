@@ -260,8 +260,45 @@ def move_state_to_device(obj: Any, device: torch.device) -> Any:
     return obj
 
 
+def tpu_eager_mode_context(mode: str = "defer_and_fuse") -> ContextManager[Any]:
+    """Return a context manager enabling TorchTPU eager mode (no-op when TPU is unavailable).
+
+    ``DEFER_AND_FUSE`` lets TorchTPU fuse adjacent small eager ops between compiled graphs.
+    """
+    if not is_tpu_available():
+        return nullcontext()
+    tpu_mod = _tpu_module()
+    if tpu_mod is None:
+        return nullcontext()
+    enum_cls = getattr(tpu_mod, "EagerMode", None)
+    setter = getattr(tpu_mod, "set_eager_mode", None)
+    if enum_cls is None or not callable(setter):
+        return nullcontext()
+    normalized = str(mode or "").strip().upper()
+    if not normalized or normalized in {"DEFAULT", "UNCHANGED"}:
+        return nullcontext()
+    target = getattr(enum_cls, normalized, None)
+    if target is None:
+        return nullcontext()
+    try:
+        cm = setter(target)
+        return cm if hasattr(cm, "__enter__") else nullcontext()
+    except Exception:
+        return nullcontext()
+
+
+def configure_tpu_eager_mode(mode: str = "defer_and_fuse") -> str | None:
+    """Backward-compatible helper; prefer `tpu_eager_mode_context()` for scoped activation."""
+    cm = tpu_eager_mode_context(mode)
+    if isinstance(cm, nullcontext):
+        return None
+    cm.__enter__()
+    return str(mode).strip().upper()
+
+
 __all__ = [
     "autocast_context",
+    "configure_tpu_eager_mode",
     "default_compile_backend",
     "default_device",
     "default_replay_buffer_device",
@@ -275,4 +312,5 @@ __all__ = [
     "seed_device",
     "synchronize_device",
     "tpu_device_count",
+    "tpu_eager_mode_context",
 ]
