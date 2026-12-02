@@ -241,21 +241,36 @@ class IPPOTrainer(AlgorithmTrainer):
                     runtime.progress_bar_step()
                     need_ckpt = runtime.checkpoint_due()
                     need_eval = runtime.evaluation_due()
-                    if lazy_zero_beta_ema and (need_ckpt or need_eval or stop_guard.stop_requested):
+                    time_budget_hit = runtime.time_budget_exceeded()
+                    should_stop = bool(stop_guard.stop_requested or time_budget_hit)
+                    if lazy_zero_beta_ema and (need_ckpt or need_eval or should_stop):
                         agent_model_merge_updater.sync()
                     if need_ckpt:
                         runtime.save_checkpoint(state)
                         last_saved_iteration = int(iteration)
                     if need_eval:
                         runtime.evaluate(agent_policy = agent_model_merged)
-                    if stop_guard.stop_requested:
+                    if should_stop:
                         if runtime.is_primary and int(iteration) > last_saved_iteration:
-                            print(
-                                f"[GracefulStop] Signal {stop_guard.received_signal} received; "
-                                f"flushing checkpoint at iteration {iteration}."
-                            )
+                            if stop_guard.stop_requested:
+                                print(
+                                    f"[GracefulStop] Signal {stop_guard.received_signal} received; "
+                                    f"flushing checkpoint at iteration {iteration}."
+                                )
+                            else:
+                                print(
+                                    f"[TimeBudget] Reached time budget "
+                                    f"({runtime.elapsed_train_seconds():.1f}s / {runtime.max_train_seconds:.1f}s); "
+                                    f"flushing checkpoint at iteration {iteration}."
+                                )
                             runtime.save_checkpoint(state)
                             last_saved_iteration = int(iteration)
+                        elif runtime.is_primary and time_budget_hit:
+                            print(
+                                f"[TimeBudget] Reached time budget "
+                                f"({runtime.elapsed_train_seconds():.1f}s / {runtime.max_train_seconds:.1f}s) "
+                                f"at iteration {iteration} (checkpoint already saved)."
+                            )
                         break
 
 

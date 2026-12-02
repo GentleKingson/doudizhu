@@ -16,6 +16,8 @@ import subprocess
 import time
 from typing import Any, Mapping
 
+_CKPT_STEP_RE = re.compile(r"^ckpt_(\d+)\.pt$")
+
 
 def compute_file_hashes(path: Path, *, chunk_size: int = 4 * 1024 * 1024) -> dict[str, Any]:
     """Return byte size, SHA-256, and MD5 hex digests for *path*."""
@@ -392,6 +394,60 @@ class GDriveExperimentStore:
         res = self._run_gdrive(["readonly", "info", file_id])
         items = self._extract_items(res)
         return items[0] if items else dict(res) if isinstance(res, dict) else {}
+
+    def trash_file(
+        self,
+        file_id: str,
+        *,
+        parent_id: str | None = None,
+        name: str | None = None,
+    ) -> Any:
+        """Move a single Drive file into Trash (reversible; never empties trash)."""
+        res = self._run_gdrive(["mutate", "trash", str(file_id)])
+        if parent_id is not None and name is not None and parent_id in self._folder_cache:
+            self._folder_cache[parent_id].pop(name, None)
+        return res
+
+    def prune_experiment_checkpoints(
+        self,
+        manifest: dict[str, Any],
+        *,
+        max_to_keep: int,
+        checkpoints_folder_id: str,
+    ) -> list[str]:
+        """Keep only the newest *max_to_keep* ``ckpt_<N>.pt`` files in this experiment's Drive folder.
+
+        Only trashes checkpoints explicitly tracked in ``manifest["checkpoints"]`` for the current
+        experiment; never touches other folders, logs, evals, or historical experiments.
+        """
+        limit = int(max_to_keep)
+        if limit <= 0:
+            return []
+        uploaded: dict[str, Any] = manifest.setdefault("checkpoints", {})
+        numbered: list[tuple[int, str]] = []
+        for fname in list(uploaded.keys()):
+            m = _CKPT_STEP_RE.match(fname)
+            if m is not None:
+                numbered.append((int(m.group(1)), fname))
+        if len(numbered) <= limit:
+            return []
+
+        numbered.sort(key = lambda item: item[0], reverse = True)
+        to_prune = numbered[limit:]
+        pruned_records: dict[str, Any] = manifest.setdefault("pruned_checkpoints", {})
+        pruned_names: list[str] = []
+        for _, fname in to_prune:
+            rec = uploaded.get(fname)
+            file_id = str(rec.get("file_id", "")) if isinstance(rec, dict) else ""
+            if file_id:
+                self.trash_file(file_id, parent_id = checkpoints_folder_id, name = fname)
+            uploaded.pop(fname, None)
+            if isinstance(rec, dict):
+                pruned_records[fname] = {**rec, "action": "trashed_by_retention"}
+            else:
+                pruned_records[fname] = {"name": fname, "action": "trashed_by_retention"}
+            pruned_names.append(fname)
+        return pruned_names
 
     def download_file_verified(
         self,

@@ -257,8 +257,10 @@ class TrainingLogger:
 
         if self.is_primary:
             self._session = RuntimeLoggingSession(cfg, game)
+            raw_total = total_steps if total_steps is not None else getattr(cfg, "total_iterations", None)
+            bar_total = int(raw_total) if (raw_total is not None and int(raw_total) > 0) else None
             progress_bar: tqdm | NullProgressBar = tqdm(
-                total = total_steps if total_steps is not None else cfg.total_iterations,
+                total = bar_total,
                 desc = "Training",
                 unit = "step",
             )

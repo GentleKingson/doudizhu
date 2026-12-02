@@ -136,6 +136,37 @@ bash scripts/launch_tpu_vrpo.sh \
   --label v2_upstream2048 \
   --stop-when-done \
   -- --total-iterations 300 --checkpoint-interval 50 --seed 42
+
+# Time-budget controlled 23.5h run (fits 1 Colab 24h window) with custom checkpoint retention:
+# - Automatically switches to unbounded iterations (--total-iterations 0)
+# - Saves every 15 minutes (or 500 iters), syncs to Google Drive every 5 minutes
+# - Keeps only the newest 8 checkpoints on Colab VM, local stage, and Google Drive
+# - Flushes a final checkpoint when 23.5h elapses, syncs to Drive, and stops the VM
+bash scripts/launch_tpu_vrpo.sh \
+  --tpu v5e1 \
+  --preset high_throughput_preset \
+  --session doudizhu-v5e1-24h \
+  --label vrpo_24h \
+  --max-train-hours 23.5 \
+  --max-checkpoints-to-keep 8 \
+  --sync-interval-sec 300 \
+  --stop-when-done \
+  -- --checkpoint-interval 500 --checkpoint-minutes 15
+
+# Multi-session 48h time-budget run (auto-rebuilds across Colab 24h limit with remaining time budget),
+# keeping 2 checkpoints on Colab local disk and 10 checkpoints on Google Drive:
+bash scripts/launch_tpu_vrpo.sh \
+  --tpu v5e1 \
+  --preset high_throughput_preset \
+  --session doudizhu-v5e1-48h \
+  --label vrpo_48h \
+  --max-train-hours 48 \
+  --max-checkpoints-to-keep 2 \
+  --drive-max-checkpoints 10 \
+  --max-rebuilds 5 \
+  --sync-interval-sec 300 \
+  --stop-when-done \
+  -- --checkpoint-interval 500 --checkpoint-minutes 20
 ```
 
 ### Cross-Session Disaster Recovery / Resume on a New VM
@@ -169,7 +200,7 @@ python3 -m marvel.train \
 
 ### Local Verification, Profiling & Evaluation
 ```bash
-# Local CPU unit & parity test suite (116 passed, 2 skipped)
+# Local CPU unit & parity test suite (121 passed, 2 skipped)
 .venv/bin/pytest -q -m "not integration"
 
 # Paired duplicate-deal playing-strength evaluation (512 deals = 1,024 games, exact FP32)

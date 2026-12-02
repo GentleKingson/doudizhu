@@ -174,8 +174,11 @@ class TrainConfig:
     auto_resume: bool = False
 
     total_iterations: int = 2000
+    max_train_hours: float = 0.0
+    max_train_minutes: float = 0.0
     checkpoint_interval: int = 5000
     checkpoint_minutes: float = 0.0
+    max_checkpoints_to_keep: int = 0
     evaluation_interval: int = 0
     evaluation_routines: tuple[str, ...] | None = None
     param_stats_interval: int = 1
@@ -198,11 +201,24 @@ class TrainConfig:
     model: ModelConfig = field(default_factory = ModelConfig)
 
     def __post_init__(self) -> None:
+        if float(self.max_train_hours) < 0.0:
+            raise ValueError(f"max_train_hours must be non-negative; got {self.max_train_hours}.")
+        if float(self.max_train_minutes) < 0.0:
+            raise ValueError(f"max_train_minutes must be non-negative; got {self.max_train_minutes}.")
+        if float(self.checkpoint_minutes) < 0.0:
+            raise ValueError(f"checkpoint_minutes must be non-negative; got {self.checkpoint_minutes}.")
+        if int(self.max_checkpoints_to_keep) < 0:
+            raise ValueError(f"max_checkpoints_to_keep must be non-negative; got {self.max_checkpoints_to_keep}.")
         if not self.run_name:
             timestamp = time.strftime('%Y-%m-%d_%H-%M-%S')
             self.run_name = f"{self.game_identifier}_{timestamp}"
         if not self.logging_dir:
             self.logging_dir = str(_REPO_ROOT / "runs" / self.run_name)
+
+    @property
+    def max_train_seconds(self) -> float:
+        """Total wall-clock training budget in seconds (0.0 means unlimited)."""
+        return float(self.max_train_hours) * 3600.0 + float(self.max_train_minutes) * 60.0
 
     @property
     def game_identifier(self) -> str:

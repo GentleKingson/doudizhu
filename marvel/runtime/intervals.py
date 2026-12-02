@@ -34,10 +34,9 @@ class IntervalTimer:
         return self._triggered_from_progress(resolved_step, previous_step = int(previous_step))
 
     def _triggered_from_schedule(self, step: int) -> bool:
-        if self.total_steps is None:
-            raise ValueError("IntervalTimer.triggered() requires total_steps on the timer for schedule checks.")
-        if self.total_steps <= 0:
-            return False
+        if self.total_steps is None or self.total_steps <= 0:
+            # Unbounded (e.g. pure time-budget) run: still trigger on periodic boundaries.
+            return self._crossed_periodic_boundary(step, previous_step = step - 1)
         if step == self.total_steps:
             return True
         return self._crossed_periodic_boundary(step, previous_step = step - 1)

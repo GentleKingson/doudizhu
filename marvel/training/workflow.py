@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import itertools
 import os
-from typing import Any, Mapping
+import time
+from typing import Any, Iterator, Mapping
 
 import torch
+import torch.distributed as dist
 
 from marvel.config import TrainConfig
 from marvel.device import is_tpu_device, tpu_eager_mode_context
@@ -85,7 +88,8 @@ class ResumePolicy:
         progress_bar = getattr(runtime.logger, "progress_bar", None)
         update = getattr(progress_bar, "update", None)
         if callable(update):
-            advance = min(max(iteration, 0), int(runtime.cfg.total_iterations))
+            total_iters = int(getattr(runtime.cfg, "total_iterations", 0) or 0)
+            advance = min(max(iteration, 0), total_iters) if total_iters > 0 else max(iteration, 0)
             update(advance)
 
         runtime.start_iteration = iteration + 1
@@ -153,6 +157,7 @@ class TrainingWorkflow(RuntimeOrchestrator):
         self._state: CheckpointState | None = None
         self.last_rollout_cpu: Any = None
         self._tpu_eager_cm: Any | None = None
+        self._train_start_monotonic: float = time.monotonic()
         if is_tpu_device(self.device):
             prec = str(getattr(self.cfg, "tpu_matmul_precision", "medium") or "medium").strip().lower()
             if prec in {"medium", "high", "highest"}:
@@ -160,11 +165,45 @@ class TrainingWorkflow(RuntimeOrchestrator):
 
     def __enter__(self) -> "TrainingWorkflow":
         super().__enter__()
+        self._train_start_monotonic = time.monotonic()
         if is_tpu_device(self.device):
             eager_mode = str(getattr(self.cfg, "tpu_eager_mode", "defer_and_fuse") or "defer_and_fuse")
             self._tpu_eager_cm = tpu_eager_mode_context(eager_mode)
             self._tpu_eager_cm.__enter__()
         return self
+
+    @property
+    def max_train_seconds(self) -> float:
+        cfg_sec = getattr(self.cfg, "max_train_seconds", None)
+        if cfg_sec is not None:
+            return max(0.0, float(cfg_sec))
+        hours = float(getattr(self.cfg, "max_train_hours", 0.0) or 0.0)
+        minutes = float(getattr(self.cfg, "max_train_minutes", 0.0) or 0.0)
+        return max(0.0, hours * 3600.0 + minutes * 60.0)
+
+    def elapsed_train_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self._train_start_monotonic)
+
+    def remaining_train_seconds(self) -> float | None:
+        limit = self.max_train_seconds
+        if limit <= 0.0:
+            return None
+        return max(0.0, limit - self.elapsed_train_seconds())
+
+    def time_budget_exceeded(self) -> bool:
+        """Return True once the configured wall-clock training budget has elapsed (synchronized across ranks)."""
+        limit = self.max_train_seconds
+        if limit <= 0.0:
+            return False
+        reached = self.elapsed_train_seconds() >= limit if self.is_primary else False
+        if self._distributed_enabled():
+            payload = [bool(reached)]
+            broadcast_kwargs: dict[str, Any] = {}
+            if dist.get_backend() == "nccl" and isinstance(self.device, torch.device):
+                broadcast_kwargs["device"] = self.device
+            dist.broadcast_object_list(payload, src = 0, **broadcast_kwargs)
+            reached = bool(payload[0])
+        return bool(reached)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         try:
@@ -218,9 +257,13 @@ class TrainingWorkflow(RuntimeOrchestrator):
     # Iteration lifecycle
     # ------------------------------------------------------------------
 
-    def iterations(self):
+    def iterations(self) -> Iterator[int]:
         total_iterations = int(getattr(self.cfg, "total_iterations"))
-        for iteration in range(self.start_iteration, total_iterations + 1):
+        if total_iterations <= 0 and self.max_train_seconds > 0.0:
+            step_iter: Iterator[int] = itertools.count(self.start_iteration)
+        else:
+            step_iter = iter(range(self.start_iteration, total_iterations + 1))
+        for iteration in step_iter:
             self.current_iteration = int(iteration)
             if self._state is not None:
                 self._state[self._state.iteration_key] = int(iteration)

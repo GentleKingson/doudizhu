@@ -965,3 +965,182 @@ def test_slice_rollout_to_bucket_and_ring_commit_buffer() -> None:
         assert int(b["num_steps"].min().item()) > 0
         assert "avail_action_ids" in b.keys()
     sampler.close()
+
+
+def test_train_config_time_budget_and_retention_validation() -> None:
+    cfg = TrainConfig(
+        game_name = "doudizhu_tiny",
+        device = "cpu",
+        max_train_hours = 1.5,
+        max_train_minutes = 30.0,
+        max_checkpoints_to_keep = 5,
+    )
+    assert abs(cfg.max_train_seconds - (1.5 * 3600.0 + 30.0 * 60.0)) < 1e-6
+    assert cfg.max_checkpoints_to_keep == 5
+
+    for bad_kwargs in (
+        {"max_train_hours": -0.5},
+        {"max_train_minutes": -1.0},
+        {"checkpoint_minutes": -1.0},
+        {"max_checkpoints_to_keep": -1},
+    ):
+        with pytest.raises(ValueError):
+            TrainConfig(game_name = "doudizhu_tiny", device = "cpu", **bad_kwargs)
+
+
+def test_checkpoint_manager_retention_numeric_sort_and_protection(tmp_path: Path) -> None:
+    from marvel.runtime.checkpoints import CheckpointManager
+
+    ckpt_dir = tmp_path / "checkpoints"
+    ckpt_dir.mkdir(parents = True, exist_ok = True)
+    for step in (2, 9, 10, 100):
+        (ckpt_dir / f"ckpt_{step}.pt").write_bytes(f"step-{step}".encode())
+    pointer = ckpt_dir / "latest_checkpoint.json"
+    pointer.write_text('{"iteration": 100}\n', encoding = "utf-8")
+    unrelated = ckpt_dir / "notes.txt"
+    unrelated.write_text("keep me", encoding = "utf-8")
+
+    # max_to_keep=0 disables pruning
+    assert CheckpointManager.prune_old_checkpoints(ckpt_dir, max_to_keep = 0) == []
+    assert len(CheckpointManager.list_numbered_checkpoints(ckpt_dir)) == 4
+
+    # max_to_keep=2 keeps newest numerically (10 and 100, NOT lexicographic 2 and 9)
+    pruned = CheckpointManager.prune_old_checkpoints(ckpt_dir, max_to_keep = 2)
+    assert sorted(p.name for p in pruned) == ["ckpt_2.pt", "ckpt_9.pt"]
+    remaining = [p.name for _, p in CheckpointManager.list_numbered_checkpoints(ckpt_dir)]
+    assert remaining == ["ckpt_10.pt", "ckpt_100.pt"]
+    assert pointer.exists()
+    assert unrelated.exists()
+
+
+def test_vrpo_and_ippo_time_budget_stop_flush_and_retention(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from marvel.runtime.checkpoints import CheckpointManager
+    from marvel.training.ippo import IPPOTrainer
+    from marvel.training.vrpo import VRPOTrainer
+    from marvel.training.workflow import TrainingWorkflow
+
+    # Simulate a deterministic monotonic clock ticking 30s per iteration check:
+    # - VRPO: checkpoint_interval=1, max_checkpoints_to_keep=2 -> saves 1,2,3 -> prunes 1 -> keeps [2, 3].
+    # - IPPO: checkpoint_interval=2, max_checkpoints_to_keep=1 -> saves 2 periodically, time-budget flushes 3 -> prunes 2 -> keeps [3].
+    cases = (
+        ("vrpo", VRPOTrainer, 1, 2, [2, 3]),
+        ("ippo", IPPOTrainer, 2, 1, [3]),
+    )
+    orig_enter = TrainingWorkflow.__enter__
+    for algo_name, trainer_cls, ckpt_interval, max_keep, expected_kept in cases:
+        run_dir = tmp_path / f"{algo_name}_time_budget"
+        fake_now = {"t": 1000.0}
+
+        def _fake_elapsed(self) -> float:
+            fake_now["t"] += 30.0
+            return fake_now["t"] - self._train_start_monotonic
+
+        monkeypatch.setattr(TrainingWorkflow, "elapsed_train_seconds", _fake_elapsed)
+        monkeypatch.setattr(
+            TrainingWorkflow,
+            "__enter__",
+            lambda self: (orig_enter(self), setattr(self, "_train_start_monotonic", 1000.0))[0],
+        )
+
+        cfg = TrainConfig(
+            algo_name = algo_name,
+            game_name = "doudizhu_tiny",
+            device = "cpu",
+            logging_dir = str(run_dir),
+            use_compile = False,
+            use_sparse_encoding = False,
+            action_encoder_mode = "vocab",
+            total_iterations = 0,
+            max_train_minutes = 1.5,  # 90s -> stops after iter 3 (30, 60, 90)
+            checkpoint_interval = ckpt_interval,
+            max_checkpoints_to_keep = max_keep,
+            rollout_batch_size = 4,
+            collect_batch_size = 4,
+            mini_batches = 1,
+            replay_buffer_scale = 2,
+        )
+        cfg.ppo.agent_epoch = 1
+        cfg.vrpo.aux_epoch = 1
+        trainer_cls(cfg).run()
+
+        ckpt_dir = run_dir / "checkpoints"
+        kept = [step for step, _ in CheckpointManager.list_numbered_checkpoints(ckpt_dir)]
+        assert kept == expected_kept, f"{algo_name}: expected checkpoints {expected_kept}, got {kept}"
+        latest_meta = json.loads((ckpt_dir / "latest_checkpoint.json").read_text(encoding = "utf-8"))
+        assert int(latest_meta["iteration"]) == 3
+
+
+def test_gdrive_store_prune_experiment_checkpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from marvel.runtime.persistence import GDriveExperimentStore
+
+    store = GDriveExperimentStore(root_folder_id = "root123")
+    trashed_calls: list[list[str]] = []
+
+    def _fake_run(args: list[str], *, expect_json: bool = True, max_retries: int = 6):
+        del expect_json, max_retries
+        trashed_calls.append(list(args))
+        return {"ok": True}
+
+    monkeypatch.setattr(store, "_run_gdrive", _fake_run)
+    manifest = {
+        "checkpoints": {
+            "ckpt_5.pt": {"file_id": "id_5", "name": "ckpt_5.pt", "sha256": "aaa"},
+            "ckpt_10.pt": {"file_id": "id_10", "name": "ckpt_10.pt", "sha256": "bbb"},
+            "ckpt_50.pt": {"file_id": "id_50", "name": "ckpt_50.pt", "sha256": "ccc"},
+            "ckpt_100.pt": {"file_id": "id_100", "name": "ckpt_100.pt", "sha256": "ddd"},
+        }
+    }
+    store._folder_cache["ckpt_folder"] = {
+        k: {"id": v["file_id"], "name": k} for k, v in manifest["checkpoints"].items()
+    }
+
+    pruned = store.prune_experiment_checkpoints(
+        manifest,
+        max_to_keep = 2,
+        checkpoints_folder_id = "ckpt_folder",
+    )
+    assert set(pruned) == {"ckpt_5.pt", "ckpt_10.pt"}
+    assert set(manifest["checkpoints"].keys()) == {"ckpt_50.pt", "ckpt_100.pt"}
+    assert set(manifest["pruned_checkpoints"].keys()) == {"ckpt_5.pt", "ckpt_10.pt"}
+    assert sorted(call for call in trashed_calls) == [
+        ["mutate", "trash", "id_10"],
+        ["mutate", "trash", "id_5"],
+    ]
+    assert set(store._folder_cache["ckpt_folder"].keys()) == {"ckpt_50.pt", "ckpt_100.pt"}
+
+
+def test_orchestrator_budget_and_retention_resolution() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "tpu_orchestrator_mod",
+        Path(__file__).resolve().parents[2] / "scripts" / "tpu_orchestrator.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Explicit CLI flags override train_args and drive_keep inherits local_keep by default
+    budget, local_k, drive_k, cleaned = mod.resolve_effective_budget_and_retention(
+        ["--algo-name", "vrpo", "--max-train-hours", "1", "--max-checkpoints-to-keep", "10"],
+        max_train_hours = 23.5,
+        max_checkpoints_to_keep = 4,
+        drive_max_checkpoints = -1,
+    )
+    assert abs(budget - 23.5 * 3600.0) < 1e-6
+    assert local_k == 4
+    assert drive_k == 4
+    assert "--max-train-hours" not in cleaned
+    assert "--max-train-minutes" not in cleaned
+    assert cleaned[-2:] == ["--max-checkpoints-to-keep", "4"]
+
+    # 2. Fallback to train_args after `--` and independent Drive retention override (0 = keep all on Drive)
+    budget2, local_k2, drive_k2, cleaned2 = mod.resolve_effective_budget_and_retention(
+        ["--algo-name", "vrpo", "--max-train-minutes=90", "--max-checkpoints-to-keep=3"],
+        drive_max_checkpoints = 0,
+    )
+    assert abs(budget2 - 5400.0) < 1e-6
+    assert local_k2 == 3
+    assert drive_k2 == 0
+    assert cleaned2[-2:] == ["--max-checkpoints-to-keep", "3"]

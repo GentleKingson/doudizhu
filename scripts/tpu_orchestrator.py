@@ -20,6 +20,7 @@ import tempfile
 import time
 from typing import Any
 
+from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
 from marvel.runtime.persistence import (
     DriveExperimentLayout,
     GDriveExperimentStore,
@@ -373,6 +374,85 @@ print("PART_NAMES:" + json.dumps(names))
         remote_bash(session, f"rm -rf {shlex.quote(part_dir)}", check = False)
 
 
+def _parse_flag_float(args: list[str], flag: str) -> float | None:
+    """Return the last float value passed for ``--flag <val>`` or ``--flag=<val>``."""
+    val: float | None = None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag and i + 1 < len(args):
+            val = float(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith(f"{flag}="):
+            val = float(tok.split("=", 1)[1])
+        i += 1
+    return val
+
+
+def _parse_flag_int(args: list[str], flag: str) -> int | None:
+    raw = _parse_flag_float(args, flag)
+    return int(raw) if raw is not None else None
+
+
+def _strip_cli_flags(args: list[str], flags: set[str]) -> list[str]:
+    """Remove all occurrences of ``--flag <val>`` and ``--flag=<val>`` from *args*."""
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in flags:
+            i += 2
+            continue
+        if any(tok.startswith(f"{f}=") for f in flags):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def resolve_effective_budget_and_retention(
+    train_args: list[str],
+    *,
+    max_train_hours: float = 0.0,
+    max_train_minutes: float = 0.0,
+    max_checkpoints_to_keep: int = 0,
+    drive_max_checkpoints: int = -1,
+) -> tuple[float, int, int, list[str]]:
+    """Resolve unified time budget (seconds) and local/Drive checkpoint retention from CLI + train_args.
+
+    Returns ``(total_budget_sec, local_keep, drive_keep, cleaned_train_args)``.
+    """
+    if float(max_train_hours) < 0.0 or float(max_train_minutes) < 0.0:
+        raise ValueError("max_train_hours and max_train_minutes must be non-negative.")
+    if int(max_checkpoints_to_keep) < 0:
+        raise ValueError("max_checkpoints_to_keep must be non-negative.")
+
+    arg_hours = _parse_flag_float(train_args, "--max-train-hours")
+    arg_minutes = _parse_flag_float(train_args, "--max-train-minutes")
+    arg_keep = _parse_flag_int(train_args, "--max-checkpoints-to-keep")
+
+    eff_hours = float(max_train_hours) if float(max_train_hours) > 0.0 else float(arg_hours or 0.0)
+    eff_minutes = float(max_train_minutes) if float(max_train_minutes) > 0.0 else float(arg_minutes or 0.0)
+    if eff_hours < 0.0 or eff_minutes < 0.0:
+        raise ValueError("Resolved time budget must be non-negative.")
+    total_budget_sec = eff_hours * 3600.0 + eff_minutes * 60.0
+
+    local_keep = int(max_checkpoints_to_keep) if int(max_checkpoints_to_keep) > 0 else int(arg_keep or 0)
+    if local_keep < 0:
+        raise ValueError("Resolved max_checkpoints_to_keep must be non-negative.")
+    drive_keep = local_keep if int(drive_max_checkpoints) < 0 else int(drive_max_checkpoints)
+
+    cleaned = _strip_cli_flags(
+        train_args,
+        {"--max-train-hours", "--max-train-minutes", "--max-checkpoints-to-keep"},
+    )
+    if local_keep > 0:
+        cleaned = cleaned + ["--max-checkpoints-to-keep", str(local_keep)]
+    return total_budget_sec, local_keep, drive_keep, cleaned
+
+
 def pull_and_sync_experiment_to_drive(
     *,
     session: str,
@@ -381,8 +461,10 @@ def pull_and_sync_experiment_to_drive(
     drive_store: GDriveExperimentStore,
     layout: DriveExperimentLayout,
     manifest: dict[str, Any],
+    local_max_checkpoints: int = 0,
+    drive_max_checkpoints: int = 0,
 ) -> dict[str, Any]:
-    """Pull new checkpoints/logs/configs from Colab hot path and upload verified copies to Drive."""
+    """Pull new checkpoints/logs/configs from Colab hot path, upload verified copies, and apply retention."""
     local_stage_dir.mkdir(parents = True, exist_ok = True)
     (local_stage_dir / "checkpoints").mkdir(exist_ok = True)
     (local_stage_dir / "logs").mkdir(exist_ok = True)
@@ -412,6 +494,7 @@ print("MANIFEST_PROBE:" + json.dumps(res))
             break
 
     uploaded_ckpts: dict[str, Any] = manifest.setdefault("checkpoints", {})
+    pruned_ckpts: dict[str, Any] = manifest.setdefault("pruned_checkpoints", {})
     uploaded_logs: dict[str, Any] = manifest.setdefault("logs", {})
     uploaded_evals: dict[str, Any] = manifest.setdefault("evals", {})
     changed = False
@@ -427,26 +510,78 @@ print("MANIFEST_PROBE:" + json.dumps(res))
         )
         return rec, True
 
-    # 1. Immutable checkpoints (*.pt)
+    # 1. Immutable checkpoints (*.pt) — sort by iteration ascending; if Drive retention is active,
+    # skip older checkpoints that would immediately be pruned anyway.
+    pending_pt: list[tuple[int, str]] = []
+    other_ckpt_files: list[str] = []
     for fname in remote_files["checkpoints"]:
-        if fname.endswith(".pt") and fname not in uploaded_ckpts:
-            local_dst = local_stage_dir / "checkpoints" / fname
-            colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
-            rec = drive_store.upload_file_verified(
-                local_dst,
-                parent_id = layout.checkpoints_folder_id,
-                allow_update_existing = False,
-            )
-            uploaded_ckpts[fname] = rec
+        if fname.endswith(".pt"):
+            if fname in uploaded_ckpts or fname in pruned_ckpts:
+                continue
+            step = CheckpointStore._parse_checkpoint_iteration_from_name(fname)
+            pending_pt.append((step if step is not None else -1, fname))
+        else:
+            other_ckpt_files.append(fname)
+
+    pending_pt.sort(key = lambda item: item[0])
+    if int(drive_max_checkpoints) > 0 and len(pending_pt) > int(drive_max_checkpoints):
+        skipped = pending_pt[: -int(drive_max_checkpoints)]
+        for _, skipped_name in skipped:
+            pruned_ckpts[skipped_name] = {"name": skipped_name, "action": "skipped_by_retention"}
             changed = True
-            print(f"[Drive] Verified checkpoint upload: {fname} (id={rec['file_id']}, sha256={rec['sha256'][:12]}...)")
-        elif fname == "latest_checkpoint.json":
+        pending_pt = pending_pt[-int(drive_max_checkpoints) :]
+
+    for idx, (_, fname) in enumerate(pending_pt):
+        local_dst = local_stage_dir / "checkpoints" / fname
+        try:
+            colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
+        except (RuntimeError, FileNotFoundError) as exc:
+            # If a newer checkpoint already exists, this older file may have been pruned on VM concurrently.
+            if idx + 1 < len(pending_pt):
+                print(f"[Drive] Skipping vanished older checkpoint {fname} during sync ({exc}).")
+                pruned_ckpts[fname] = {"name": fname, "action": "vanished_on_remote_pruned"}
+                changed = True
+                continue
+            raise
+        rec = drive_store.upload_file_verified(
+            local_dst,
+            parent_id = layout.checkpoints_folder_id,
+            allow_update_existing = False,
+        )
+        uploaded_ckpts[fname] = rec
+        changed = True
+        print(f"[Drive] Verified checkpoint upload: {fname} (id={rec['file_id']}, sha256={rec['sha256'][:12]}...)")
+
+    for fname in other_ckpt_files:
+        if fname == "latest_checkpoint.json":
             local_dst = local_stage_dir / "checkpoints" / fname
             colab_download_file(session, f"{remote_run_dir}/checkpoints/{fname}", local_dst)
             key = f"checkpoints/{fname}"
             rec, did_up = _upload_if_changed(local_dst, uploaded_logs.get(key), parent_id = layout.checkpoints_folder_id)
             uploaded_logs[key] = rec
             changed = changed or did_up
+
+    # Enforce retention on local staging directory and Google Drive folder
+    if int(local_max_checkpoints) > 0:
+        local_pruned = CheckpointManager.prune_old_checkpoints(
+            local_stage_dir / "checkpoints",
+            max_to_keep = int(local_max_checkpoints),
+        )
+        if local_pruned:
+            print(f"[Stage] Pruned {len(local_pruned)} old staged checkpoint(s): {', '.join(p.name for p in local_pruned)}")
+
+    if int(drive_max_checkpoints) > 0:
+        drive_pruned = drive_store.prune_experiment_checkpoints(
+            manifest,
+            max_to_keep = int(drive_max_checkpoints),
+            checkpoints_folder_id = layout.checkpoints_folder_id,
+        )
+        if drive_pruned:
+            changed = True
+            print(
+                f"[Drive] Pruned {len(drive_pruned)} old Drive checkpoint(s) "
+                f"(keep={drive_max_checkpoints}): {', '.join(drive_pruned)}"
+            )
 
     # 2. Root logs/configs (metrics.csv, config.json, train.log, etc.)
     for fname in remote_files["root"]:
@@ -607,8 +742,25 @@ def run_resilient_training(
     stop_when_done: bool = False,
     root_folder_id: str | None = None,
     force_setup: bool = False,
+    max_train_hours: float = 0.0,
+    max_train_minutes: float = 0.0,
+    max_checkpoints_to_keep: int = 0,
+    drive_max_checkpoints: int = -1,
 ) -> dict[str, Any]:
-    """Run training on Colab TPU with periodic Drive sync and automatic session rebuild on interruption."""
+    """Run training on Colab TPU with periodic Drive sync, time-budget control, retention, and rebuild recovery."""
+    total_budget_sec, local_keep, drive_keep, base_train_args = resolve_effective_budget_and_retention(
+        train_args,
+        max_train_hours = max_train_hours,
+        max_train_minutes = max_train_minutes,
+        max_checkpoints_to_keep = max_checkpoints_to_keep,
+        drive_max_checkpoints = drive_max_checkpoints,
+    )
+    overall_deadline = (time.monotonic() + total_budget_sec) if total_budget_sec > 0.0 else None
+    if total_budget_sec > 0.0:
+        print(f"[Budget] Total wall-clock training budget: {total_budget_sec / 60.0:.2f} min ({total_budget_sec / 3600.0:.2f} h)")
+    if local_keep > 0 or drive_keep > 0:
+        print(f"[Retention] Checkpoint retention: local/VM keep={local_keep or 'all'}, Drive keep={drive_keep or 'all'}")
+
     drive_store = GDriveExperimentStore(root_folder_name = "doudizhu", root_folder_id = root_folder_id)
     if experiment_id:
         try:
@@ -636,6 +788,17 @@ def run_resilient_training(
         )
 
     for rebuild_idx in range(max_rebuilds + 1):
+        if overall_deadline is not None:
+            remaining_sec = overall_deadline - time.monotonic()
+            if remaining_sec <= 5.0:
+                print(
+                    f"[Budget] Overall training time budget exhausted before rebuild {rebuild_idx}; "
+                    f"finishing '{layout.experiment_id}' cleanly."
+                )
+                if stop_when_done:
+                    run_colab(["stop", "-s", session], check = False)
+                return manifest
+
         ensure_tpu_session(session, tpu_type = tpu_type)
         sync_code_to_colab(session)
         setup_remote_tpu_env(session, force = force_setup)
@@ -647,22 +810,17 @@ def run_resilient_training(
             drive_store = drive_store,
             layout = layout,
         )
-        effective_args = list(train_args)
+        effective_args = list(base_train_args)
+        if overall_deadline is not None:
+            remaining_sec = max(1.0, overall_deadline - time.monotonic())
+            effective_args = effective_args + [
+                "--max-train-hours", "0",
+                "--max-train-minutes", f"{remaining_sec / 60.0:.4f}",
+            ]
         if restored is not None:
             remote_ckpt_path, restored_iter = restored
             print(f"[Train] Resuming '{layout.experiment_id}' from Drive checkpoint iter={restored_iter}")
-            cleaned_args: list[str] = []
-            skip_next = False
-            for arg in effective_args:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if arg == "--resume-from":
-                    skip_next = True
-                    continue
-                if arg.startswith("--resume-from="):
-                    continue
-                cleaned_args.append(arg)
+            cleaned_args = _strip_cli_flags(effective_args, {"--resume-from"})
             effective_args = cleaned_args + ["--resume-from", remote_ckpt_path]
 
         args_str = " ".join(shlex.quote(a) for a in effective_args)
@@ -673,6 +831,9 @@ def run_resilient_training(
             "tpu_type": tpu_type,
             "rebuild_index": rebuild_idx,
             "train_args": effective_args,
+            "max_train_seconds": total_budget_sec,
+            "local_max_checkpoints": local_keep,
+            "drive_max_checkpoints": drive_keep,
             "started_at_unix": time.time(),
         }
         (local_stage_dir / "launch_config.json").write_text(json.dumps(launch_meta, indent = 2) + "\n")
@@ -760,7 +921,8 @@ if log_p.exists():
                 elif line.startswith("REMOTE_CKPTS:"):
                     remote_ckpts = json.loads(line[len("REMOTE_CKPTS:") :])
 
-            has_new_ckpt = any(c not in manifest.get("checkpoints", {}) for c in remote_ckpts)
+            known_ckpts = set(manifest.get("checkpoints", {}).keys()) | set(manifest.get("pruned_checkpoints", {}).keys())
+            has_new_ckpt = any(c not in known_ckpts for c in remote_ckpts)
             due_for_sync = (time.time() - last_drive_sync) >= sync_interval_sec
             if has_new_ckpt or due_for_sync or exit_code is not None or not alive:
                 manifest = pull_and_sync_experiment_to_drive(
@@ -770,6 +932,8 @@ if log_p.exists():
                     drive_store = drive_store,
                     layout = layout,
                     manifest = manifest,
+                    local_max_checkpoints = local_keep,
+                    drive_max_checkpoints = drive_keep,
                 )
                 last_drive_sync = time.time()
 
@@ -811,6 +975,10 @@ def main() -> None:
     p_train.add_argument("--stop-when-done", action = "store_true")
     p_train.add_argument("--root-folder-id", default = None)
     p_train.add_argument("--force-setup", action = "store_true")
+    p_train.add_argument("--max-train-hours", type = float, default = 0.0)
+    p_train.add_argument("--max-train-minutes", type = float, default = 0.0)
+    p_train.add_argument("--max-checkpoints-to-keep", type = int, default = 0)
+    p_train.add_argument("--drive-max-checkpoints", type = int, default = -1)
     p_train.add_argument("train_args", nargs = argparse.REMAINDER)
 
     p_stop = sub.add_parser("stop")
@@ -837,6 +1005,10 @@ def main() -> None:
             stop_when_done = args.stop_when_done,
             root_folder_id = args.root_folder_id,
             force_setup = args.force_setup,
+            max_train_hours = args.max_train_hours,
+            max_train_minutes = args.max_train_minutes,
+            max_checkpoints_to_keep = args.max_checkpoints_to_keep,
+            drive_max_checkpoints = args.drive_max_checkpoints,
         )
     elif args.cmd == "stop":
         run_colab(["stop", "-s", args.session], check = False)

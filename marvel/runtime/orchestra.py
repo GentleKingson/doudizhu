@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import os
 from pathlib import Path
 from types import TracebackType
@@ -47,7 +48,10 @@ class TrainingRuntime:
         resolved_total_steps = total_steps
         if resolved_total_steps is None:
             cfg_total_steps = getattr(cfg, "total_iterations", None)
-            resolved_total_steps = int(cfg_total_steps) if cfg_total_steps is not None else None
+            if cfg_total_steps is not None and int(cfg_total_steps) > 0:
+                resolved_total_steps = int(cfg_total_steps)
+            else:
+                resolved_total_steps = None
 
         self.logger = TrainingLogger(
             cfg,
@@ -68,6 +72,7 @@ class TrainingRuntime:
             checkpoint_dir = self.checkpoint_dir,
             config_payload = resolved_config_payload,
             wandb_disabled = self.logger.wandb_disabled,
+            max_checkpoints_to_keep = int(getattr(cfg, "max_checkpoints_to_keep", 0) or 0),
         )
 
     def compile(self, module: torch.nn.Module) -> torch.nn.Module:
@@ -130,7 +135,12 @@ class TrainingRuntime:
 
     def iterations(self) -> Iterator[int]:
         total_iterations = int(getattr(self.cfg, "total_iterations"))
-        for iteration in range(self.start_iteration, total_iterations + 1):
+        max_train_sec = float(getattr(self.cfg, "max_train_seconds", 0.0) or 0.0)
+        if total_iterations <= 0 and max_train_sec > 0.0:
+            step_iter: Iterator[int] = itertools.count(self.start_iteration)
+        else:
+            step_iter = iter(range(self.start_iteration, total_iterations + 1))
+        for iteration in step_iter:
             self.current_iteration = int(iteration)
             yield int(iteration)
 

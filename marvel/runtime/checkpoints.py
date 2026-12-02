@@ -5,7 +5,7 @@ import re
 import shutil
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import torch
 
@@ -350,12 +350,66 @@ class CheckpointManager:
         config_payload_key: str = "train_config",
         wandb_disabled: bool = True,
         store: CheckpointStore | None = None,
+        max_checkpoints_to_keep: int = 0,
     ) -> None:
+        if int(max_checkpoints_to_keep) < 0:
+            raise ValueError(f"max_checkpoints_to_keep must be non-negative; got {max_checkpoints_to_keep}.")
         self.checkpoint_dir = Path(checkpoint_dir)
         self.config_payload = config_payload
         self.config_payload_key = str(config_payload_key)
         self.wandb_disabled = bool(wandb_disabled)
         self.store = CheckpointStore() if store is None else store
+        self.max_checkpoints_to_keep = int(max_checkpoints_to_keep)
+
+    @staticmethod
+    def list_numbered_checkpoints(checkpoint_dir: str | os.PathLike[str]) -> list[tuple[int, Path]]:
+        """Return ``(iteration, path)`` pairs for numbered ``ckpt_<N>.pt`` files sorted ascending."""
+        ckpt_dir = Path(checkpoint_dir)
+        if not ckpt_dir.exists():
+            return []
+        entries: list[tuple[int, Path]] = []
+        for path in ckpt_dir.iterdir():
+            if not path.is_file():
+                continue
+            step = CheckpointStore._parse_checkpoint_iteration_from_name(path.name)
+            if step is not None:
+                entries.append((int(step), path))
+        entries.sort(key = lambda item: item[0])
+        return entries
+
+    @classmethod
+    def prune_old_checkpoints(
+        cls,
+        checkpoint_dir: str | os.PathLike[str],
+        *,
+        max_to_keep: int,
+        protected_paths: Iterable[str | os.PathLike[str]] = (),
+    ) -> list[Path]:
+        """Keep only the newest *max_to_keep* numbered ``ckpt_<N>.pt`` files in *checkpoint_dir*.
+
+        A non-positive *max_to_keep* disables pruning. Non-checkpoint files (such as
+        ``latest_checkpoint.json``) and any paths in *protected_paths* are never deleted.
+        """
+        limit = int(max_to_keep)
+        if limit <= 0:
+            return []
+        entries = cls.list_numbered_checkpoints(checkpoint_dir)
+        if len(entries) <= limit:
+            return []
+        protected = {Path(p).resolve() for p in protected_paths}
+        entries_desc = list(reversed(entries))
+        keep_set = {path.resolve() for _, path in entries_desc[:limit]}
+        keep_set.update(protected)
+        pruned: list[Path] = []
+        for _, path in entries_desc[limit:]:
+            if path.resolve() in keep_set:
+                continue
+            try:
+                path.unlink(missing_ok = True)
+                pruned.append(path)
+            except OSError:
+                continue
+        return pruned
 
     @staticmethod
     def _default_checkpoint_state_key(
@@ -479,6 +533,16 @@ class CheckpointManager:
         should_upload = (not self.wandb_disabled) if upload_to_wandb is None else bool(upload_to_wandb)
         if should_upload:
             self.store.upload_checkpoint_to_wandb(resolved_path)
+
+        if self.max_checkpoints_to_keep > 0:
+            pruned = self.prune_old_checkpoints(
+                resolved_path.parent,
+                max_to_keep = self.max_checkpoints_to_keep,
+                protected_paths = (resolved_path,),
+            )
+            if pruned:
+                names = ", ".join(p.name for p in pruned)
+                print(f"[Checkpoint] pruned {len(pruned)} old checkpoint(s) (keep={self.max_checkpoints_to_keep}): {names}")
         return resolved_path
 
     def _serialized_config_payload(self) -> Any:
