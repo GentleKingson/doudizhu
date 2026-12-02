@@ -1,0 +1,51 @@
+# Nginx static snapshot monitor configuration for DouDiZhu TorchTPU training.
+# Rendered by deploy/nginx/install_monitor_nginx.sh (do not commit credentials).
+
+server {
+    listen 0.0.0.0:__PORT__;
+    server_name _;
+
+    root __WEB_ROOT__;
+    index index.html;
+
+    # HTTP Basic Auth protection (credentials stored outside Git in __HTPASSWD_FILE__)
+    auth_basic "DouDiZhu TPU Training Monitor";
+    auth_basic_user_file __HTPASSWD_FILE__;
+
+    # Security & hygiene headers
+    server_tokens off;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "no-referrer" always;
+
+    # Gzip compression for fast JSON + HTML delivery
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 256;
+    gzip_types text/plain text/html text/css application/javascript application/json;
+
+    # Block dotfiles and temporary atomic-write staging files (e.g. .index.json.tmp.*)
+    location ~ /\. {
+        deny all;
+        access_log off;
+        log_not_found off;
+    }
+
+    # Static JSON snapshots: always fresh, never cached by browser or intermediate proxies
+    location ^~ /data/ {
+        default_type application/json;
+        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
+        add_header Pragma "no-cache" always;
+        expires -1;
+        try_files $uri =404;
+    }
+
+    # Single-page frontend shell
+    location = /index.html {
+        add_header Cache-Control "no-cache, must-revalidate" always;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

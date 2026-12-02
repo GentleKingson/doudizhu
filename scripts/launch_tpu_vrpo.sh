@@ -8,7 +8,7 @@
 #       [--session doudizhu-tpu] [--experiment-id <id>] [--label vrpo] \
 #       [--max-train-hours <H>] [--max-train-minutes <M>] \
 #       [--max-checkpoints-to-keep <N>] [--drive-max-checkpoints <N>] \
-#       [--sync-interval-sec 180] [--max-rebuilds 3] [--stop-when-done] \
+#       [--monitor-dir <dir>] [--sync-interval-sec 180] [--max-rebuilds 3] [--stop-when-done] \
 #       [-- <extra marvel.train overrides>]
 set -euo pipefail
 
@@ -30,6 +30,7 @@ MAX_TRAIN_HOURS=""
 MAX_TRAIN_MINUTES=""
 MAX_CKPTS_KEEP=""
 DRIVE_MAX_CKPTS=""
+MONITOR_DIR=""
 STOP_WHEN_DONE="0"
 EXTRA_ARGS=()
 
@@ -46,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --max-train-minutes) MAX_TRAIN_MINUTES="$2"; shift 2 ;;
         --max-checkpoints-to-keep) MAX_CKPTS_KEEP="$2"; shift 2 ;;
         --drive-max-checkpoints) DRIVE_MAX_CKPTS="$2"; shift 2 ;;
+        --monitor-dir) MONITOR_DIR="$2"; shift 2 ;;
         --stop-when-done) STOP_WHEN_DONE="1"; shift ;;
         --) shift; EXTRA_ARGS+=("$@"); break ;;
         *) EXTRA_ARGS+=("$1"); shift ;;
@@ -106,6 +108,9 @@ if [[ -n "${MAX_CKPTS_KEEP}" ]]; then
 fi
 if [[ -n "${DRIVE_MAX_CKPTS}" ]]; then
     ORCH_ARGS+=(--drive-max-checkpoints "${DRIVE_MAX_CKPTS}")
+fi
+if [[ -n "${MONITOR_DIR}" ]]; then
+    ORCH_ARGS+=(--monitor-dir "${MONITOR_DIR}")
 fi
 if [[ "${STOP_WHEN_DONE}" == "1" ]]; then
     ORCH_ARGS+=(--stop-when-done)

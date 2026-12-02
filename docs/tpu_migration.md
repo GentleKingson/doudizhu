@@ -200,8 +200,20 @@ python3 -m marvel.train \
 
 ### Local Verification, Profiling & Evaluation
 ```bash
-# Local CPU unit & parity test suite (121 passed, 2 skipped)
+# Local CPU unit & parity test suite (122 passed, 2 skipped)
 .venv/bin/pytest -q -m "not integration"
+
+# Build or refresh static Nginx monitoring snapshots from runs/drive_stage/
+PYTHONPATH=. .venv/bin/python scripts/build_monitor_site.py \
+  --runs-dir runs/drive_stage \
+  --output-dir runs/monitor_site
+
+# Preview Nginx config (port 8080 + Basic Auth) without installing on host
+bash deploy/nginx/install_monitor_nginx.sh --dry-run
+
+# Full Nginx deployment on Ubuntu/Debian host (serves /var/www/doudizhu-monitor on 0.0.0.0:8080 with Basic Auth)
+# Pass --monitor-dir /var/www/doudizhu-monitor to launch_tpu_vrpo.sh for 15-30s live updates during training:
+bash deploy/nginx/install_monitor_nginx.sh --port 8080 --web-root /var/www/doudizhu-monitor --user monitor
 
 # Paired duplicate-deal playing-strength evaluation (512 deals = 1,024 games, exact FP32)
 python3 scripts/eval_doudizhu_strength.py \

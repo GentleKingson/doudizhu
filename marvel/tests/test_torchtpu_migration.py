@@ -1144,3 +1144,102 @@ def test_orchestrator_budget_and_retention_resolution() -> None:
     assert local_k2 == 3
     assert drive_k2 == 0
     assert cleaned2[-2:] == ["--max-checkpoints-to-keep", "3"]
+
+
+def test_monitor_downsampling_and_static_snapshot_generation(tmp_path: Path) -> None:
+    import importlib.util
+    import json
+    from marvel.runtime.monitor import (
+        PRIMARY_METRIC_KEYS,
+        build_monitor_site,
+        downsample_series,
+        update_experiment_snapshot,
+    )
+
+    # 1. Extrema-preserving downsampling on 40,000-step (24h+) series with an injected spike
+    n = 40000
+    steps = list(range(1, n + 1))
+    vals = [0.1 + 0.00001 * i for i in range(n)]
+    vals[12345] = 9.876  # sharp loss spike that MUST survive downsampling
+    vals[25000] = -4.321  # sharp dip that MUST survive downsampling
+    ds_steps, ds_vals = downsample_series(steps, vals, max_points = 1500, keep_tail = 16)
+    assert len(ds_steps) <= 1500
+    assert ds_steps == sorted(ds_steps)
+    assert ds_steps[0] == 1
+    assert ds_steps[-16:] == steps[-16:]
+    assert 9.876 in ds_vals
+    assert -4.321 in ds_vals
+
+    # 2. Build full static site + fast incremental live update
+    runs_dir = tmp_path / "drive_stage"
+    out_dir = tmp_path / "monitor_site"
+    exp_a = runs_dir / "tpu_v5e1_exp001_hist"
+    (exp_a / "logs").mkdir(parents = True)
+    (exp_a / "checkpoints").mkdir(parents = True)
+    (exp_a / "launch_config.json").write_text(
+        json.dumps({"tpu_type": "v5e1", "session": "s1", "train_args": ["--collect-batch-size", "1024", "--total-iterations", "100"]}),
+        encoding = "utf-8",
+    )
+    (exp_a / "logs" / "train.log").write_text(
+        "Training: 1/100 [00:40<1:00:00, 40.00s/step]\n"
+        "Training: 10/100 [01:02<03:30,  2.25s/step]\n"
+        "Training: 20/100 [01:25<03:00,  2.24s/step]\n",
+        encoding = "utf-8",
+    )
+    csv_lines = ["step,key,value"]
+    for s in range(1, 6):
+        csv_lines.append(f"{s},agent/kl_unif,{0.05 + 0.01 * s}")
+        csv_lines.append(f"{s},agent/kl_ref,0.0005")
+        csv_lines.append(f"{s},agent/clip_frac,0.22")
+        csv_lines.append(f"{s},critic/qv_lbd_loss,{0.5 - 0.02 * s}")
+        csv_lines.append(f"{s},statistics/game_steps_mean,{60.0 - s}")
+        csv_lines.append(f"{s},statistics/return0_mean,0.15")
+        csv_lines.append(f"{s},statistics/env_steps_total,{s * 80000}")
+    (exp_a / "logs" / "metrics.csv").write_text("\n".join(csv_lines) + "\n", encoding = "utf-8")
+
+    idx = build_monitor_site(runs_dir = runs_dir, output_dir = out_dir)
+    assert idx["experiment_count"] == 1
+    assert (out_dir / "index.html").is_file()
+    assert (out_dir / "data" / "index.json").is_file()
+    snap_a = json.loads((out_dir / "data" / "experiments" / "tpu_v5e1_exp001_hist.json").read_text(encoding = "utf-8"))
+    assert snap_a["summary"]["current_step"] == 5
+    assert snap_a["summary"]["games_per_sec"] is not None and snap_a["summary"]["games_per_sec"] > 450.0
+    assert set(snap_a["charts"].keys()) == set(PRIMARY_METRIC_KEYS)
+
+    # 3. Incremental live experiment snapshot sorts RUNNING ahead of COMPLETED and records remaining budget
+    exp_b = runs_dir / "tpu_v5e1_exp002_live"
+    (exp_b / "logs").mkdir(parents = True)
+    spec = importlib.util.spec_from_file_location(
+        "tpu_orchestrator_mon",
+        Path(__file__).resolve().parents[2] / "scripts" / "tpu_orchestrator.py",
+    )
+    assert spec is not None and spec.loader is not None
+    orch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(orch)
+
+    live_csv = exp_b / "logs" / "metrics.csv"
+    orch.apply_incremental_metrics_chunk(live_csv, chunk = b"step,key,value\n1,agent/kl_unif,0.061\n", reset = True)
+    orch.apply_incremental_metrics_chunk(live_csv, chunk = b"2,agent/kl_unif,0.072\n", reset = False)
+    snap_b = update_experiment_snapshot(
+        exp_dir = exp_b,
+        output_dir = out_dir,
+        live_state = {
+            "status": "RUNNING",
+            "session": "doudizhu-live",
+            "tpu_type": "v5e1",
+            "max_train_seconds": 84600.0,
+            "remaining_budget_sec": 72000.0,
+            "iter_sec": 2.25,
+            "drive_max_checkpoints": 8,
+            "heartbeat_at_unix": 1796200000.0,
+        },
+    )
+    assert snap_b["summary"]["status"] == "RUNNING"
+    assert snap_b["summary"]["current_step"] == 2
+    assert snap_b["summary"]["remaining_budget_sec"] == 72000.0
+    assert snap_b["summary"]["checkpoints"]["drive_max_keep"] == 8
+
+    merged_idx = json.loads((out_dir / "data" / "index.json").read_text(encoding = "utf-8"))
+    assert merged_idx["experiment_count"] == 2
+    assert merged_idx["active_experiment_id"] == "tpu_v5e1_exp002_live"
+    assert merged_idx["experiments"][0]["experiment_id"] == "tpu_v5e1_exp002_live"

@@ -10,9 +10,11 @@ with cryptographic size + MD5/SHA-256 verification.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import tarfile
@@ -21,6 +23,11 @@ import time
 from typing import Any
 
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
+from marvel.runtime.monitor import (
+    DEFAULT_MONITOR_DIR,
+    build_monitor_site,
+    update_experiment_snapshot,
+)
 from marvel.runtime.persistence import (
     DriveExperimentLayout,
     GDriveExperimentStore,
@@ -730,6 +737,36 @@ print("REMOTE_SHA256:" + h.hexdigest())
     return remote_ckpt_path, best_iter
 
 
+_TQDM_STEP_SEC_RE = re.compile(r",\s*([0-9]+(?:\.[0-9]+)?)\s*s/(?:step|it)\]")
+
+
+def apply_incremental_metrics_chunk(local_csv: Path, *, chunk: bytes, reset: bool) -> int:
+    """Apply an incremental remote ``metrics.csv`` byte chunk onto *local_csv* cleanly."""
+    local_csv.parent.mkdir(parents = True, exist_ok = True)
+    if reset:
+        local_csv.write_bytes(chunk)
+    elif chunk:
+        mode = "ab" if local_csv.exists() else "wb"
+        with local_csv.open(mode) as fh:
+            fh.write(chunk)
+    return local_csv.stat().st_size if local_csv.exists() else 0
+
+
+def _extract_iter_sec_from_tail(log_lines: list[str]) -> float | None:
+    vals: list[float] = []
+    for line in log_lines:
+        for match in _TQDM_STEP_SEC_RE.findall(line):
+            try:
+                vals.append(float(match))
+            except ValueError:
+                continue
+    if not vals:
+        return None
+    steady = vals[1:] if len(vals) > 2 else vals
+    steady.sort()
+    return steady[len(steady) // 2]
+
+
 def run_resilient_training(
     *,
     session: str,
@@ -746,8 +783,9 @@ def run_resilient_training(
     max_train_minutes: float = 0.0,
     max_checkpoints_to_keep: int = 0,
     drive_max_checkpoints: int = -1,
+    monitor_dir: Path | str | None = DEFAULT_MONITOR_DIR,
 ) -> dict[str, Any]:
-    """Run training on Colab TPU with periodic Drive sync, time-budget control, retention, and rebuild recovery."""
+    """Run training on Colab TPU with periodic Drive sync, time-budget control, retention, live monitor snapshots, and rebuild recovery."""
     total_budget_sec, local_keep, drive_keep, base_train_args = resolve_effective_budget_and_retention(
         train_args,
         max_train_hours = max_train_hours,
@@ -756,10 +794,18 @@ def run_resilient_training(
         drive_max_checkpoints = drive_max_checkpoints,
     )
     overall_deadline = (time.monotonic() + total_budget_sec) if total_budget_sec > 0.0 else None
+    overall_started_unix = time.time()
+    monitor_path: Path | None = Path(monitor_dir) if (monitor_dir is not None and str(monitor_dir).strip()) else None
     if total_budget_sec > 0.0:
         print(f"[Budget] Total wall-clock training budget: {total_budget_sec / 60.0:.2f} min ({total_budget_sec / 3600.0:.2f} h)")
     if local_keep > 0 or drive_keep > 0:
         print(f"[Retention] Checkpoint retention: local/VM keep={local_keep or 'all'}, Drive keep={drive_keep or 'all'}")
+    if monitor_path is not None:
+        try:
+            build_monitor_site(runs_dir = REPO_ROOT / "runs" / "drive_stage", output_dir = monitor_path)
+            print(f"[Monitor] Live static dashboard snapshots enabled -> {monitor_path}")
+        except Exception as exc:
+            print(f"[Monitor] Warning: initial site build failed ({exc}); continuing training.")
 
     drive_store = GDriveExperimentStore(root_folder_name = "doudizhu", root_folder_id = root_folder_id)
     if experiment_id:
@@ -787,6 +833,31 @@ def run_resilient_training(
             f"for '{layout.experiment_id}'."
         )
 
+    def _publish_monitor(status: str, *, rebuild_index: int = 0, iter_sec: float | None = None) -> None:
+        if monitor_path is None:
+            return
+        try:
+            rem = max(0.0, overall_deadline - time.monotonic()) if overall_deadline is not None else None
+            update_experiment_snapshot(
+                exp_dir = local_stage_dir,
+                output_dir = monitor_path,
+                live_state = {
+                    "status": status,
+                    "session": session,
+                    "tpu_type": tpu_type,
+                    "rebuild_index": rebuild_index,
+                    "max_train_seconds": total_budget_sec,
+                    "remaining_budget_sec": rem,
+                    "local_max_checkpoints": local_keep,
+                    "drive_max_checkpoints": drive_keep,
+                    "iter_sec": iter_sec,
+                    "started_at_unix": overall_started_unix,
+                    "heartbeat_at_unix": time.time(),
+                },
+            )
+        except Exception as exc:
+            print(f"[Monitor] Warning: failed to refresh snapshot ({exc}).")
+
     for rebuild_idx in range(max_rebuilds + 1):
         if overall_deadline is not None:
             remaining_sec = overall_deadline - time.monotonic()
@@ -795,9 +866,12 @@ def run_resilient_training(
                     f"[Budget] Overall training time budget exhausted before rebuild {rebuild_idx}; "
                     f"finishing '{layout.experiment_id}' cleanly."
                 )
+                _publish_monitor("COMPLETED", rebuild_index = rebuild_idx)
                 if stop_when_done:
                     run_colab(["stop", "-s", session], check = False)
                 return manifest
+        if rebuild_idx > 0:
+            _publish_monitor("REBUILDING", rebuild_index = rebuild_idx)
 
         ensure_tpu_session(session, tpu_type = tpu_type)
         sync_code_to_colab(session)
@@ -868,19 +942,25 @@ def run_resilient_training(
                 pid = int(line.split(":", 1)[1].strip())
         print(f"[Train] Launched remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
 
-        # Poll remote training health and sync new checkpoints to Google Drive
+        # Poll remote training health, piggyback incremental metrics.csv for live monitor, and sync to Google Drive
         last_drive_sync = time.time()
         poll_sleep = max(10, min(sync_interval_sec, 30))
+        local_metrics_csv = local_stage_dir / "logs" / "metrics.csv"
+        remote_metrics_offset = 0
+        latest_iter_sec: float | None = None
+        _publish_monitor("RUNNING", rebuild_index = rebuild_idx)
+
         while True:
             time.sleep(poll_sleep)
             if not session_is_alive(session):
                 print(f"[Recovery] Session '{session}' disconnected! Triggering rebuild {rebuild_idx + 1}/{max_rebuilds}...")
+                _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                 break
 
             status_proc = remote_exec_py(
                 session,
                 f"""
-import json, os
+import base64, json, os
 from pathlib import Path
 ec = Path({remote_run_dir!r}) / "exit_code.txt"
 alive = False
@@ -895,6 +975,23 @@ if ec.exists():
 ckpt_dir = Path({remote_run_dir!r}) / "checkpoints"
 ckpts = sorted(p.name for p in ckpt_dir.iterdir() if p.is_file() and p.name.endswith('.pt')) if ckpt_dir.exists() else []
 print("REMOTE_CKPTS:" + json.dumps(ckpts))
+metrics_p = Path({remote_run_dir!r}) / "metrics.csv"
+offset = {remote_metrics_offset}
+if metrics_p.exists():
+    fsize = metrics_p.stat().st_size
+    reset = 0
+    if fsize < offset:
+        offset = 0
+        reset = 1
+    elif offset == 0 and fsize > 0:
+        reset = 1
+    if fsize > offset:
+        with metrics_p.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read(512 * 1024)
+        new_offset = offset + len(chunk)
+        print(f"METRICS_META:{{json.dumps({{'offset': new_offset, 'reset': reset}})}}")
+        print("METRICS_B64:" + base64.b64encode(chunk).decode("ascii"))
 log_p = Path({remote_run_dir!r}) / "train.log"
 if log_p.exists():
     lines = log_p.read_text(errors='replace').splitlines()[-12:]
@@ -906,20 +1003,50 @@ if log_p.exists():
             )
             if status_proc.returncode != 0:
                 print(f"[Recovery] Remote status check failed (rc={status_proc.returncode}); rebuilding session...")
+                _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                 break
 
             out = status_proc.stdout
-            print(out.strip(), flush = True)
             exit_code = None
             alive = False
             remote_ckpts: list[str] = []
+            metrics_meta: dict[str, Any] | None = None
+            metrics_b64: str | None = None
+            log_tail_lines: list[str] = []
+            in_log_tail = False
+            visible_lines: list[str] = []
             for line in out.splitlines():
-                if line.startswith("ALIVE="):
+                if line.startswith("METRICS_B64:"):
+                    metrics_b64 = line[len("METRICS_B64:") :].strip()
+                    continue
+                if line.startswith("METRICS_META:"):
+                    metrics_meta = json.loads(line[len("METRICS_META:") :])
+                    continue
+                visible_lines.append(line)
+                if line == "--- LOG TAIL ---":
+                    in_log_tail = True
+                    continue
+                if in_log_tail:
+                    log_tail_lines.append(line)
+                elif line.startswith("ALIVE="):
                     alive = line.split("=", 1)[1].strip() == "True"
                 elif line.startswith("EXIT_CODE="):
                     exit_code = int(line.split("=", 1)[1].strip())
                 elif line.startswith("REMOTE_CKPTS:"):
                     remote_ckpts = json.loads(line[len("REMOTE_CKPTS:") :])
+
+            print("\n".join(visible_lines).strip(), flush = True)
+            parsed_iter_sec = _extract_iter_sec_from_tail(log_tail_lines)
+            if parsed_iter_sec is not None:
+                latest_iter_sec = parsed_iter_sec
+            if metrics_meta is not None and metrics_b64 is not None:
+                chunk = base64.b64decode(metrics_b64)
+                apply_incremental_metrics_chunk(
+                    local_metrics_csv,
+                    chunk = chunk,
+                    reset = bool(metrics_meta.get("reset")),
+                )
+                remote_metrics_offset = int(metrics_meta.get("offset", remote_metrics_offset))
 
             known_ckpts = set(manifest.get("checkpoints", {}).keys()) | set(manifest.get("pruned_checkpoints", {}).keys())
             has_new_ckpt = any(c not in known_ckpts for c in remote_ckpts)
@@ -935,20 +1062,27 @@ if log_p.exists():
                     local_max_checkpoints = local_keep,
                     drive_max_checkpoints = drive_keep,
                 )
+                if local_metrics_csv.exists():
+                    remote_metrics_offset = local_metrics_csv.stat().st_size
                 last_drive_sync = time.time()
 
             if exit_code is not None:
                 if exit_code == 0:
+                    _publish_monitor("COMPLETED", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                     print(f"[Train] Training completed successfully for '{layout.experiment_id}'!")
                     if stop_when_done:
                         run_colab(["stop", "-s", session], check = False)
                     return manifest
+                _publish_monitor("FAILED", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                 raise RuntimeError(
                     f"Remote training exited with non-zero code {exit_code}. See {remote_run_dir}/train.log"
                 )
             if not alive:
                 print("[Recovery] Training process vanished without exit_code.txt; attempting recovery...")
+                _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                 break
+
+            _publish_monitor("RUNNING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
 
     raise RuntimeError(f"Exceeded max_rebuilds={max_rebuilds} without finishing experiment '{layout.experiment_id}'.")
 
@@ -979,6 +1113,11 @@ def main() -> None:
     p_train.add_argument("--max-train-minutes", type = float, default = 0.0)
     p_train.add_argument("--max-checkpoints-to-keep", type = int, default = 0)
     p_train.add_argument("--drive-max-checkpoints", type = int, default = -1)
+    p_train.add_argument(
+        "--monitor-dir",
+        default = str(DEFAULT_MONITOR_DIR),
+        help = "Static web root directory for live Nginx monitor snapshots (pass '' to disable).",
+    )
     p_train.add_argument("train_args", nargs = argparse.REMAINDER)
 
     p_stop = sub.add_parser("stop")
@@ -1009,6 +1148,7 @@ def main() -> None:
             max_train_minutes = args.max_train_minutes,
             max_checkpoints_to_keep = args.max_checkpoints_to_keep,
             drive_max_checkpoints = args.drive_max_checkpoints,
+            monitor_dir = args.monitor_dir,
         )
     elif args.cmd == "stop":
         run_colab(["stop", "-s", args.session], check = False)

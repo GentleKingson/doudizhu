@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>DouDiZhu TPU v5e-1 实时训练监控</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-2: #162033;
+    --border: #243047;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --accent: #38bdf8;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #f43f5e;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .container {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 18px 20px 36px;
+  }
+  /* Top Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    margin-bottom: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand-sub {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-family: var(--mono);
+    border: 1px solid transparent;
+  }
+  .status-badge .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .status-RUNNING { color: #34d399; background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.35); }
+  .status-RUNNING .dot { animation: pulse 1.6s infinite; }
+  .status-REBUILDING { color: #fbbf24; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.35); }
+  .status-FAILED { color: #fb7185; background: rgba(244, 63, 94, 0.14); border-color: rgba(244, 63, 94, 0.35); }
+  .status-COMPLETED { color: #94a3b8; background: rgba(148, 163, 184, 0.12); border-color: rgba(148, 163, 184, 0.25); }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  select, button {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    font-family: var(--sans);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  select {
+    font-family: var(--mono);
+    min-width: 240px;
+    max-width: 340px;
+  }
+  select:hover, button:hover {
+    border-color: var(--accent);
+  }
+  button.active {
+    border-color: var(--green);
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.12);
+  }
+  .slider-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .slider-group input[type="range"] {
+    width: 88px;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .slider-val {
+    font-family: var(--mono);
+    color: var(--text);
+    min-width: 30px;
+    text-align: right;
+  }
+  .freshness {
+    font-size: 11.5px;
+    color: var(--dim);
+    font-family: var(--mono);
+  }
+
+  /* Banner */
+  .banner {
+    display: none;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    border: 1px solid rgba(244, 63, 94, 0.4);
+    background: rgba(244, 63, 94, 0.12);
+    color: #fecdd3;
+  }
+  .banner.show { display: block; }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-value {
+    font-size: 20px;
+    font-weight: 700;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi-sub {
+    font-size: 11.5px;
+    color: var(--dim);
+    font-family: var(--mono);
+    margin-top: 3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi-sub.good { color: #34d399; }
+  .kpi-sub.warn { color: #fbbf24; }
+
+  /* Chart Grid */
+  .chart-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    padding: 0 2px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 960px) { .chart-grid { grid-template-columns: 1fr; } }
+  .chart-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px 10px;
+    position: relative;
+  }
+  .chart-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+  .chart-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .chart-latest {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-desc {
+    font-size: 11.5px;
+    color: var(--dim);
+    margin-bottom: 8px;
+  }
+  .canvas-box {
+    position: relative;
+    width: 100%;
+    height: 230px;
+    user-select: none;
+  }
+  .canvas-box canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+  }
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 50;
+    display: none;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    min-width: 155px;
+  }
+  .tooltip .tt-step { color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+  .tooltip .tt-row { display: flex; justify-content: space-between; gap: 12px; }
+  .footer-note {
+    margin-top: 16px;
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--dim);
+    font-family: var(--mono);
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <header class="topbar">
+    <div class="brand">
+      <div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span class="brand-title">DouDiZhu TorchTPU 实时训练监控</span>
+          <span id="statusBadge" class="status-badge status-COMPLETED"><span class="dot"></span><span id="statusText">LOADING</span></span>
+        </div>
+        <div id="metaLine" class="brand-sub">等待加载快照...</div>
+      </div>
+    </div>
+    <div class="controls">
+      <select id="expSelect" title="选择实验"></select>
+      <div class="slider-group" title="EMA 平滑系数 (0 = 原始数据)">
+        <span>平滑</span>
+        <input id="smoothSlider" type="range" min="0" max="0.95" step="0.05" value="0.60" />
+        <span id="smoothVal" class="slider-val">0.60</span>
+      </div>
+      <button id="resetZoomBtn" title="双击任意图表也可重置缩放">重置缩放</button>
+      <button id="autoBtn" class="active" title="每 15 秒自动拉取最新快照">自动刷新 15s</button>
+      <button id="refreshBtn">立即刷新</button>
+      <span id="freshness" class="freshness">--</span>
+    </div>
+  </header>
+
+  <div id="alertBanner" class="banner"></div>
+
+  <section class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">当前轮次 / 进度</div>
+      <div id="kpiStep" class="kpi-value">--</div>
+      <div id="kpiStepSub" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">实测吞吐速度</div>
+      <div id="kpiTput" class="kpi-value">--</div>
+      <div id="kpiTputSub" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">累计对局 / 环境步</div>
+      <div id="kpiSamples" class="kpi-value">--</div>
+      <div id="kpiSamplesSub" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">时间预算 / 剩余</div>
+      <div id="kpiBudget" class="kpi-value">--</div>
+      <div id="kpiBudgetSub" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Colab TPU 实例</div>
+      <div id="kpiSession" class="kpi-value">--</div>
+      <div id="kpiSessionSub" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Checkpoint &amp; Drive 保留</div>
+      <div id="kpiCkpt" class="kpi-value">--</div>
+      <div id="kpiCkptSub" class="kpi-sub">--</div>
+    </div>
+  </section>
+
+  <div class="chart-toolbar">
+    <span>核心收敛曲线（横向拖拽框选缩放 · 双击重置 · 悬停查看精确数值）</span>
+    <span id="zoomHint" style="font-family:var(--mono);color:#38bdf8;"></span>
+  </div>
+
+  <section id="chartGrid" class="chart-grid"></section>
+
+  <div class="footer-note">
+    静态快照直出模式 (Nginx + Atomic JSON) · 零外部 CDN 依赖 · 零训练性能开销
+  </div>
+</div>
+
+<div id="tooltip" class="tooltip"></div>
+
+<script>
+(() => {
+  const REFRESH_MS = 15000;
+  const state = {
+    index: null,
+    selectedExpId: null,
+    snapshot: null,
+    smoothing: 0.60,
+    autoRefresh: true,
+    zoomDomain: null, // [minStep, maxStep] shared across all 6 charts
+    lastFetchAt: null,
+    countdownBaseMs: null,
+    countdownRemainingSec: null,
+    chartViews: [],
+  };
+
+  const els = {
+    expSelect: document.getElementById("expSelect"),
+    statusBadge: document.getElementById("statusBadge"),
+    statusText: document.getElementById("statusText"),
+    metaLine: document.getElementById("metaLine"),
+    smoothSlider: document.getElementById("smoothSlider"),
+    smoothVal: document.getElementById("smoothVal"),
+    resetZoomBtn: document.getElementById("resetZoomBtn"),
+    autoBtn: document.getElementById("autoBtn"),
+    refreshBtn: document.getElementById("refreshBtn"),
+    freshness: document.getElementById("freshness"),
+    alertBanner: document.getElementById("alertBanner"),
+    kpiStep: document.getElementById("kpiStep"),
+    kpiStepSub: document.getElementById("kpiStepSub"),
+    kpiTput: document.getElementById("kpiTput"),
+    kpiTputSub: document.getElementById("kpiTputSub"),
+    kpiSamples: document.getElementById("kpiSamples"),
+    kpiSamplesSub: document.getElementById("kpiSamplesSub"),
+    kpiBudget: document.getElementById("kpiBudget"),
+    kpiBudgetSub: document.getElementById("kpiBudgetSub"),
+    kpiSession: document.getElementById("kpiSession"),
+    kpiSessionSub: document.getElementById("kpiSessionSub"),
+    kpiCkpt: document.getElementById("kpiCkpt"),
+    kpiCkptSub: document.getElementById("kpiCkptSub"),
+    chartGrid: document.getElementById("chartGrid"),
+    zoomHint: document.getElementById("zoomHint"),
+    tooltip: document.getElementById("tooltip"),
+  };
+
+  function fmtNum(n, digits = 2) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "--";
+    return n.toLocaleString("en-US", { maximumFractionDigits: digits, minimumFractionDigits: digits });
+  }
+  function fmtInt(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "--";
+    return Math.round(n).toLocaleString("en-US");
+  }
+  function fmtCompact(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "--";
+    if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+  function fmtDuration(sec) {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) return "--";
+    const s = Math.max(0, Math.floor(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m ${String(r).padStart(2, "0")}s`;
+    return `${m}m ${String(r).padStart(2, "0")}s`;
+  }
+  function fmtMetricVal(v) {
+    if (v === null || v === undefined || !Number.isFinite(v)) return "--";
+    const abs = Math.abs(v);
+    if (abs === 0) return "0";
+    if (abs < 0.001) return v.toExponential(2);
+    if (abs < 10) return v.toFixed(4);
+    if (abs < 1000) return v.toFixed(2);
+    return v.toFixed(1);
+  }
+  function fmtAgo(unixSec) {
+    if (!unixSec) return "--";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000 - unixSec));
+    if (diff < 60) return `${diff}s 前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m 前`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h 前`;
+    return `${Math.floor(diff / 86400)}d 前`;
+  }
+
+  function computeEMA(values, alpha) {
+    if (!values.length || alpha <= 0) return values.slice();
+    const out = new Array(values.length);
+    let acc = values[0];
+    out[0] = acc;
+    for (let i = 1; i < values.length; i++) {
+      acc = alpha * acc + (1 - alpha) * values[i];
+      out[i] = acc;
+    }
+    return out;
+  }
+
+  async function fetchJson(url) {
+    const sep = url.includes("?") ? "&" : "?";
+    const res = await fetch(`${url}${sep}_t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status} (${url})`);
+    return res.json();
+  }
+
+  function showAlert(msg) {
+    if (msg) {
+      els.alertBanner.textContent = msg;
+      els.alertBanner.classList.add("show");
+    } else {
+      els.alertBanner.classList.remove("show");
+      els.alertBanner.textContent = "";
+    }
+  }
+
+  function renderExpOptions() {
+    const exps = (state.index && state.index.experiments) || [];
+    const prev = state.selectedExpId;
+    els.expSelect.innerHTML = "";
+    if (!exps.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "暂无实验数据";
+      els.expSelect.appendChild(opt);
+      state.selectedExpId = null;
+      return;
+    }
+    for (const e of exps) {
+      const opt = document.createElement("option");
+      opt.value = e.experiment_id;
+      const tag = e.status === "RUNNING" ? "● RUN" : e.status === "REBUILDING" ? "● REBUILD" : "○ DONE";
+      opt.textContent = `[${tag}] ${e.experiment_id} (iter ${e.current_step})`;
+      els.expSelect.appendChild(opt);
+    }
+    if (prev && exps.some((e) => e.experiment_id === prev)) {
+      state.selectedExpId = prev;
+    } else {
+      const urlExp = new URLSearchParams(location.search).get("exp");
+      if (urlExp && exps.some((e) => e.experiment_id === urlExp)) {
+        state.selectedExpId = urlExp;
+      } else {
+        state.selectedExpId = state.index.active_experiment_id || exps[0].experiment_id;
+      }
+    }
+    els.expSelect.value = state.selectedExpId;
+  }
+
+  function renderKPIs(summary) {
+    const st = (summary.status || "COMPLETED").toUpperCase();
+    els.statusBadge.className = `status-badge status-${st}`;
+    els.statusText.textContent = st;
+
+    const lrA = summary.latest_metrics && summary.latest_metrics["agent/learning_rate"];
+    const lrStr = lrA !== undefined ? ` · lr=${lrA.toExponential(1)}` : "";
+    els.metaLine.textContent =
+      `${summary.experiment_id} · ${(summary.algo_name || "vrpo").toUpperCase()} · ${summary.amp_dtype || "bf16"} · C=${summary.collect_batch_size}${lrStr}`;
+
+    // 1. Step / progress
+    const cur = summary.current_step || 0;
+    const tot = summary.total_iterations || 0;
+    els.kpiStep.textContent = tot > 0 ? `${fmtInt(cur)} / ${fmtInt(tot)}` : `${fmtInt(cur)}`;
+    if (tot > 0) {
+      const pct = Math.min(100, (cur / tot) * 100).toFixed(1);
+      els.kpiStepSub.textContent = `进度 ${pct}%`;
+    } else if (summary.max_train_seconds > 0) {
+      els.kpiStepSub.textContent = "纯时间预算模式 (不限轮次)";
+    } else {
+      els.kpiStepSub.textContent = "已完成迭代";
+    }
+
+    // 2. Throughput
+    els.kpiTput.textContent = summary.games_per_sec ? `${fmtNum(summary.games_per_sec, 1)} g/s` : "--";
+    els.kpiTputSub.textContent = summary.iter_sec ? `${fmtNum(summary.iter_sec, 2)} s/iter` : "等待稳态速率";
+    els.kpiTputSub.className = "kpi-sub" + (summary.games_per_sec >= 350 ? " good" : "");
+
+    // 3. Samples
+    els.kpiSamples.textContent = `${fmtCompact(summary.total_games)} 局`;
+    els.kpiSamplesSub.textContent = `环境步 ${fmtCompact(summary.env_steps_total)}`;
+
+    // 4. Time budget
+    if (summary.max_train_seconds > 0) {
+      const rem = summary.remaining_budget_sec;
+      state.countdownBaseMs = Date.now();
+      state.countdownRemainingSec = rem;
+      if (st === "RUNNING" && rem !== null && rem !== undefined) {
+        els.kpiBudget.textContent = fmtDuration(rem);
+        els.kpiBudgetSub.textContent = `总预算 ${fmtDuration(summary.max_train_seconds)}`;
+      } else {
+        els.kpiBudget.textContent = fmtDuration(summary.max_train_seconds);
+        els.kpiBudgetSub.textContent = st === "COMPLETED" ? "预算模式已结束" : `剩余 ${fmtDuration(rem)}`;
+      }
+    } else {
+      state.countdownRemainingSec = null;
+      const elapsed =
+        summary.started_at_unix && summary.updated_at_unix
+          ? Math.max(0, summary.updated_at_unix - summary.started_at_unix)
+          : null;
+      els.kpiBudget.textContent = elapsed !== null ? fmtDuration(elapsed) : "不限时长";
+      els.kpiBudgetSub.textContent = elapsed !== null ? "累计运行耗时" : "按轮次控制";
+    }
+
+    // 5. Session
+    els.kpiSession.textContent = summary.session || summary.tpu_type || "--";
+    const hb = summary.heartbeat_at_unix ? `心跳 ${fmtAgo(summary.heartbeat_at_unix)}` : `更新 ${fmtAgo(summary.updated_at_unix)}`;
+    els.kpiSessionSub.textContent = `${summary.tpu_type || "v5e1"} · 重建 ${summary.rebuild_index || 0} 次 · ${hb}`;
+
+    // 6. Checkpoints
+    const ck = summary.checkpoints || {};
+    els.kpiCkpt.textContent = ck.latest_name ? ck.latest_name.replace(".pt", "") : "暂无";
+    const dMax = ck.drive_max_keep > 0 ? String(ck.drive_max_keep) : "不限";
+    els.kpiCkptSub.textContent = `Drive ${ck.drive_synced_count || 0} / ${dMax} · 已清理 ${ck.drive_pruned_count || 0}`;
+
+    // Non-finite warning banner
+    if (summary.nonfinite_count > 0) {
+      showAlert(`警告：检测到 ${summary.nonfinite_count} 条非有限指标 (NaN/Inf)，请检查训练日志与梯度范数！`);
+    } else {
+      showAlert("");
+    }
+  }
+
+  function drawChart(view) {
+    const { canvas, chart } = view;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(260, Math.floor(rect.width));
+    const h = Math.max(180, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { l: 54, r: 16, t: 12, b: 28 };
+    const pw = w - pad.l - pad.r;
+    const ph = h - pad.t - pad.b;
+
+    const allSteps = chart.steps || [];
+    const allRaw = chart.values || [];
+    if (!allSteps.length) {
+      ctx.fillStyle = "#64748b";
+      ctx.font = "12px var(--mono)";
+      ctx.textAlign = "center";
+      ctx.fillText("暂无该指标数据", w / 2, h / 2);
+      ctx.restore();
+      view.renderMeta = null;
+      return;
+    }
+
+    const allSmoothed = computeEMA(allRaw, state.smoothing);
+
+    // Slice to zoom domain if active
+    let loIdx = 0;
+    let hiIdx = allSteps.length - 1;
+    if (state.zoomDomain) {
+      const [zMin, zMax] = state.zoomDomain;
+      while (loIdx < hiIdx && allSteps[loIdx] < zMin) loIdx++;
+      while (hiIdx > loIdx && allSteps[hiIdx] > zMax) hiIdx--;
+    }
+    const steps = allSteps.slice(loIdx, hiIdx + 1);
+    const raw = allRaw.slice(loIdx, hiIdx + 1);
+    const sm = allSmoothed.slice(loIdx, hiIdx + 1);
+
+    const xMin = steps[0];
+    const xMax = steps.length > 1 ? steps[steps.length - 1] : xMin + 1;
+
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] < yMin) yMin = raw[i];
+      if (raw[i] > yMax) yMax = raw[i];
+      if (sm[i] < yMin) yMin = sm[i];
+      if (sm[i] > yMax) yMax = sm[i];
+    }
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) { yMin = 0; yMax = 1; }
+    if (yMax - yMin < 1e-9) {
+      const delta = Math.abs(yMax) * 0.1 || 0.1;
+      yMin -= delta;
+      yMax += delta;
+    } else {
+      const margin = (yMax - yMin) * 0.08;
+      yMin -= margin;
+      yMax += margin;
+    }
+
+    const xToPx = (xv) => pad.l + ((xv - xMin) / Math.max(xMax - xMin, 1e-9)) * pw;
+    const yToPx = (yv) => pad.t + ph - ((yv - yMin) / Math.max(yMax - yMin, 1e-9)) * ph;
+
+    // Grid & Y labels
+    ctx.strokeStyle = "#1e293b";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "10.5px ui-monospace, Menlo, Consolas, monospace";
+    ctx.textAlign = "right";
+    const yTicks = 4;
+    for (let i = 0; i <= yTicks; i++) {
+      const frac = i / yTicks;
+      const yv = yMin + frac * (yMax - yMin);
+      const yy = Math.round(yToPx(yv)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, yy);
+      ctx.lineTo(pad.l + pw, yy);
+      ctx.stroke();
+      ctx.fillText(fmtMetricVal(yv), pad.l - 6, yy + 3.5);
+    }
+
+    // X ticks
+    ctx.textAlign = "center";
+    const xTicks = 5;
+    for (let i = 0; i <= xTicks; i++) {
+      const xv = Math.round(xMin + (i / xTicks) * (xMax - xMin));
+      const xx = xToPx(xv);
+      ctx.beginPath();
+      ctx.moveTo(xx, pad.t + ph);
+      ctx.lineTo(xx, pad.t + ph + 4);
+      ctx.strokeStyle = "#334155";
+      ctx.stroke();
+      ctx.fillStyle = "#64748b";
+      ctx.fillText(String(xv), xx, pad.t + ph + 16);
+    }
+
+    // Axes
+    ctx.strokeStyle = "#334155";
+    ctx.beginPath();
+    ctx.moveTo(pad.l, pad.t);
+    ctx.lineTo(pad.l, pad.t + ph);
+    ctx.lineTo(pad.l + pw, pad.t + ph);
+    ctx.stroke();
+
+    // Raw line (faint when smoothing > 0)
+    if (state.smoothing > 0) {
+      ctx.strokeStyle = chart.color + "40";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < steps.length; i++) {
+        const px = xToPx(steps[i]);
+        const py = yToPx(raw[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+
+    // Primary line (smoothed if smoothing > 0, else raw)
+    const activeVals = state.smoothing > 0 ? sm : raw;
+    ctx.strokeStyle = chart.color;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    for (let i = 0; i < steps.length; i++) {
+      const px = xToPx(steps[i]);
+      const py = yToPx(activeVals[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Latest point dot
+    const lastX = xToPx(steps[steps.length - 1]);
+    const lastY = yToPx(activeVals[activeVals.length - 1]);
+    ctx.fillStyle = chart.color;
+    ctx.beginPath();
+    ctx.arc(lastX, lastY, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Drag selection overlay
+    if (view.drag && Math.abs(view.drag.curX - view.drag.startX) > 4) {
+      const sx = Math.max(pad.l, Math.min(pad.l + pw, Math.min(view.drag.startX, view.drag.curX)));
+      const ex = Math.max(pad.l, Math.min(pad.l + pw, Math.max(view.drag.startX, view.drag.curX)));
+      ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+      ctx.fillRect(sx, pad.t, ex - sx, ph);
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sx, pad.t, ex - sx, ph);
+    }
+
+    // Hover crosshair
+    if (view.hoverIdx !== null && view.hoverIdx >= 0 && view.hoverIdx < steps.length) {
+      const hx = xToPx(steps[view.hoverIdx]);
+      const hy = yToPx(activeVals[view.hoverIdx]);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.t);
+      ctx.lineTo(hx, pad.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = chart.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    view.renderMeta = { pad, pw, ph, xMin, xMax, steps, raw, sm };
+  }
+
+  function redrawAllCharts() {
+    els.zoomHint.textContent = state.zoomDomain
+      ? `已缩放: step ${Math.round(state.zoomDomain[0])} – ${Math.round(state.zoomDomain[1])}`
+      : "";
+    for (const v of state.chartViews) drawChart(v);
+  }
+
+  function attachChartInteractions(view) {
+    const { canvas, chart } = view;
+
+    function nearestIndex(meta, mouseX) {
+      const { pad, pw, xMin, xMax, steps } = meta;
+      const frac = Math.max(0, Math.min(1, (mouseX - pad.l) / Math.max(pw, 1)));
+      const targetStep = xMin + frac * (xMax - xMin);
+      let lo = 0, hi = steps.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (steps[mid] < targetStep) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0 && Math.abs(steps[lo - 1] - targetStep) < Math.abs(steps[lo] - targetStep)) {
+        return lo - 1;
+      }
+      return lo;
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (!view.renderMeta) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      view.drag = { startX: x, curX: x };
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      if (!view.renderMeta) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (view.drag) {
+        view.drag.curX = x;
+        drawChart(view);
+        return;
+      }
+      const meta = view.renderMeta;
+      if (x < meta.pad.l || x > meta.pad.l + meta.pw || y < meta.pad.t || y > meta.pad.t + meta.ph) {
+        view.hoverIdx = null;
+        els.tooltip.style.display = "none";
+        drawChart(view);
+        return;
+      }
+      const idx = nearestIndex(meta, x);
+      view.hoverIdx = idx;
+      drawChart(view);
+      const step = meta.steps[idx];
+      const rv = meta.raw[idx];
+      const sv = meta.sm[idx];
+      els.tooltip.innerHTML =
+        `<div class="tt-step">step ${fmtInt(step)} · ${chart.key}</div>` +
+        `<div class="tt-row"><span style="color:#94a3b8;">原始值</span><span>${fmtMetricVal(rv)}</span></div>` +
+        (state.smoothing > 0
+          ? `<div class="tt-row"><span style="color:${chart.color};">EMA(${state.smoothing.toFixed(2)})</span><span style="color:${chart.color};font-weight:700;">${fmtMetricVal(sv)}</span></div>`
+          : "");
+      els.tooltip.style.display = "block";
+      const tx = Math.min(window.innerWidth - 190, e.clientX + 14);
+      const ty = Math.max(10, e.clientY - 40);
+      els.tooltip.style.left = tx + "px";
+      els.tooltip.style.top = ty + "px";
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!view.drag || !view.renderMeta) return;
+      const { startX, curX } = view.drag;
+      view.drag = null;
+      if (Math.abs(curX - startX) > 10) {
+        const meta = view.renderMeta;
+        const f1 = Math.max(0, Math.min(1, (Math.min(startX, curX) - meta.pad.l) / Math.max(meta.pw, 1)));
+        const f2 = Math.max(0, Math.min(1, (Math.max(startX, curX) - meta.pad.l) / Math.max(meta.pw, 1)));
+        const s1 = meta.xMin + f1 * (meta.xMax - meta.xMin);
+        const s2 = meta.xMin + f2 * (meta.xMax - meta.xMin);
+        if (s2 - s1 >= 1) {
+          state.zoomDomain = [s1, s2];
+        }
+      }
+      redrawAllCharts();
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      view.hoverIdx = null;
+      els.tooltip.style.display = "none";
+      drawChart(view);
+    });
+
+    canvas.addEventListener("dblclick", () => {
+      state.zoomDomain = null;
+      redrawAllCharts();
+    });
+  }
+
+  function renderCharts(snapshot) {
+    const order = snapshot.metric_order || Object.keys(snapshot.charts || {});
+    const charts = snapshot.charts || {};
+    els.chartGrid.innerHTML = "";
+    state.chartViews = [];
+
+    for (const key of order) {
+      const chart = charts[key];
+      if (!chart) continue;
+      const card = document.createElement("div");
+      card.className = "chart-card";
+
+      const head = document.createElement("div");
+      head.className = "chart-head";
+      const title = document.createElement("div");
+      title.className = "chart-title";
+      title.textContent = chart.title || key;
+      const latest = document.createElement("div");
+      latest.className = "chart-latest";
+      latest.style.color = chart.color || "#38bdf8";
+      latest.textContent = chart.latest !== null && chart.latest !== undefined
+        ? `${fmtMetricVal(chart.latest)}${chart.unit ? " " + chart.unit : ""}`
+        : "--";
+      head.appendChild(title);
+      head.appendChild(latest);
+
+      const desc = document.createElement("div");
+      desc.className = "chart-desc";
+      desc.textContent = `${chart.desc || ""} · ${fmtInt(chart.raw_count || 0)} pts`;
+
+      const box = document.createElement("div");
+      box.className = "canvas-box";
+      const canvas = document.createElement("canvas");
+      box.appendChild(canvas);
+
+      card.appendChild(head);
+      card.appendChild(desc);
+      card.appendChild(box);
+      els.chartGrid.appendChild(card);
+
+      const view = { canvas, chart, hoverIdx: null, drag: null, renderMeta: null };
+      attachChartInteractions(view);
+      state.chartViews.push(view);
+    }
+    redrawAllCharts();
+  }
+
+  async function loadSelectedExperiment(resetZoom = false) {
+    if (!state.selectedExpId) return;
+    if (resetZoom) state.zoomDomain = null;
+    try {
+      const snap = await fetchJson(`data/experiments/${encodeURIComponent(state.selectedExpId)}.json`);
+      state.snapshot = snap;
+      state.lastFetchAt = Date.now();
+      renderKPIs(snap.summary || {});
+      renderCharts(snap);
+    } catch (err) {
+      showAlert(`加载实验快照失败：${err.message}`);
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      state.index = await fetchJson("data/index.json");
+      renderExpOptions();
+      if (state.selectedExpId) {
+        await loadSelectedExperiment(false);
+      } else {
+        showAlert("当前未发现实验数据，请运行 scripts/build_monitor_site.py 或启动训练。");
+      }
+    } catch (err) {
+      showAlert(`拉取监控索引失败：${err.message}`);
+    }
+  }
+
+  // Event wiring
+  els.expSelect.addEventListener("change", () => {
+    state.selectedExpId = els.expSelect.value;
+    const url = new URL(location.href);
+    if (state.selectedExpId) url.searchParams.set("exp", state.selectedExpId);
+    history.replaceState(null, "", url.toString());
+    loadSelectedExperiment(true);
+  });
+
+  els.smoothSlider.addEventListener("input", () => {
+    state.smoothing = parseFloat(els.smoothSlider.value) || 0;
+    els.smoothVal.textContent = state.smoothing.toFixed(2);
+    redrawAllCharts();
+  });
+
+  els.resetZoomBtn.addEventListener("click", () => {
+    state.zoomDomain = null;
+    redrawAllCharts();
+  });
+
+  els.autoBtn.addEventListener("click", () => {
+    state.autoRefresh = !state.autoRefresh;
+    els.autoBtn.classList.toggle("active", state.autoRefresh);
+    els.autoBtn.textContent = state.autoRefresh ? "自动刷新 15s" : "自动刷新: 关";
+  });
+
+  els.refreshBtn.addEventListener("click", () => refreshAll());
+  window.addEventListener("resize", () => redrawAllCharts());
+
+  // 1-second UI ticker for freshness & live remaining time budget countdown
+  setInterval(() => {
+    if (state.lastFetchAt) {
+      const sec = Math.floor((Date.now() - state.lastFetchAt) / 1000);
+      els.freshness.textContent = `已刷新 ${sec}s 前`;
+    }
+    if (
+      state.snapshot &&
+      state.snapshot.summary &&
+      state.snapshot.summary.status === "RUNNING" &&
+      state.countdownRemainingSec !== null &&
+      state.countdownBaseMs !== null
+    ) {
+      const elapsedSinceFetch = (Date.now() - state.countdownBaseMs) / 1000;
+      const liveRem = Math.max(0, state.countdownRemainingSec - elapsedSinceFetch);
+      els.kpiBudget.textContent = fmtDuration(liveRem);
+    }
+  }, 1000);
+
+  // 15-second background polling
+  setInterval(() => {
+    if (state.autoRefresh && !document.hidden) refreshAll();
+  }, REFRESH_MS);
+
+  refreshAll();
+})();
+</script>
+</body>
+</html>
