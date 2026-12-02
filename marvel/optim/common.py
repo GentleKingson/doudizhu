@@ -37,6 +37,8 @@ def normalize_optimizer_for_device(optimizer: Optimizer | "MultiOptimizer") -> N
                 group["lr"] = lr_float
                 if "capturable" in group:
                     group["capturable"] = False
+                if target_dev.type == "cpu" and group.get("cast_dtype") == torch.bfloat16:
+                    group["cast_dtype"] = torch.float32
             for p in params:
                 st = sub.state.get(p)
                 if not isinstance(st, dict):

@@ -528,17 +528,24 @@ def test_cross_device_optimizer_resume_and_tensor_clip_coef() -> None:
         p.grad = torch.randn_like(p) * 1e-3
     opt.step()
 
-    # Mutate saved state_dict to mimic a TPU checkpoint (capturable=True + 0D tensor lr)
+    # Mutate saved state_dict to mimic a TPU BF16 checkpoint (capturable=True, 0D tensor lr, muon bf16 cast_dtype)
     sd = opt.state_dict()
     for sub in sd["optimizers"].values():
         for g in sub["param_groups"]:
             g["lr"] = torch.tensor(4e-4, dtype = torch.float32)
             if "capturable" in g:
                 g["capturable"] = True
+            if "cast_dtype" in g:
+                g["cast_dtype"] = torch.bfloat16
 
     agent2 = Agent(cfg, enable_value_head = False)
     opt2 = agent2.configure_optimizer(lr = 4e-4, optimizer = cfg.optimizer)
     opt2.load_state_dict(sd)
+    # Must normalize Muon cast_dtype back to float32 on CPU to avoid slow bf16 fallback
+    for sub in opt2.optimizers.values():
+        for g in sub.param_groups:
+            if "cast_dtype" in g:
+                assert g["cast_dtype"] == torch.float32
     # Must execute cleanly on CPU without capturable AssertionError
     for p in agent2.parameters():
         p.grad = torch.randn_like(p) * 1e-3
