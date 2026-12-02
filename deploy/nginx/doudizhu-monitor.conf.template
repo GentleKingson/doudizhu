@@ -1,5 +1,5 @@
 # Nginx static snapshot monitor configuration for DouDiZhu TorchTPU training.
-# Rendered by deploy/nginx/install_monitor_nginx.sh (do not commit credentials).
+# Rendered by deploy/nginx/install_monitor_nginx.sh.
 
 server {
     listen 0.0.0.0:__PORT__;
@@ -7,10 +7,6 @@ server {
 
     root __WEB_ROOT__;
     index index.html;
-
-    # HTTP Basic Auth protection (credentials stored outside Git in __HTPASSWD_FILE__)
-    auth_basic "DouDiZhu TPU Training Monitor";
-    auth_basic_user_file __HTPASSWD_FILE__;
 
     # Security & hygiene headers
     server_tokens off;
