@@ -113,13 +113,27 @@ def ensure_tpu_session(
     raise RuntimeError(f"Failed to provision Colab TPU {tpu_type} session '{session}': {last_err[-800:]}")
 
 
-def remote_exec_py(session: str, code: str, *, check: bool = True, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
-    proc = run_colab(
-        ["exec", "-s", session, "--timeout", str(max(60, timeout))],
-        stdin_text = code,
-        check = False,
-        timeout = timeout + 60,
-    )
+def remote_exec_py(session: str, code: str, *, check: bool = True, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    last_timeout: subprocess.TimeoutExpired | None = None
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        try:
+            proc = run_colab(
+                ["exec", "-s", session, "--timeout", str(max(60, timeout))],
+                stdin_text = code,
+                check = False,
+                timeout = timeout + 30,
+            )
+            last_timeout = None
+            break
+        except subprocess.TimeoutExpired as exc:
+            last_timeout = exc
+            if attempt < 2:
+                print(f"[Colab] Transient exec timeout on '{session}' (attempt {attempt + 1}/3); retrying...", flush = True)
+                time.sleep(5)
+    if last_timeout is not None or proc is None:
+        assert last_timeout is not None
+        raise last_timeout
     if check and proc.returncode != 0:
         raise RuntimeError(
             f"Remote python exec failed on '{session}' (rc={proc.returncode}):\n"
@@ -128,7 +142,47 @@ def remote_exec_py(session: str, code: str, *, check: bool = True, timeout: int 
     return proc
 
 
-def remote_bash(session: str, script: str, *, check: bool = True, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
+def find_running_train_pid(session: str, remote_run_dir: str) -> int | None:
+    """Return the PID of an already-running training process for *remote_run_dir*, if any."""
+    try:
+        proc = remote_exec_py(
+            session,
+            f"""
+import subprocess
+from pathlib import Path
+run_dir = {remote_run_dir!r}
+ec = Path(run_dir) / "exit_code.txt"
+if ec.exists():
+    print("EXISTING_PID:NONE")
+else:
+    out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, check=False).stdout
+    found = None
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        pid_s, cmd = parts
+        if f"--logging-dir {{run_dir}}" in cmd and "python" in cmd and "bash -c" not in cmd:
+            found = int(pid_s)
+            break
+    print(f"EXISTING_PID:{{found if found is not None else 'NONE'}}")
+""",
+            check = False,
+            timeout = 60,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.startswith("EXISTING_PID:"):
+            raw = line.split(":", 1)[1].strip()
+            if raw.isdigit():
+                return int(raw)
+    return None
+
+
+def remote_bash(session: str, script: str, *, check: bool = True, timeout: int = 180) -> subprocess.CompletedProcess[str]:
     py_wrapper = (
         "import subprocess, sys\n"
         f"_script = {script!r}\n"
@@ -208,6 +262,13 @@ import torch, torch_tpu, nanopokerlib, marvel, tyro, tqdm
 from marvel.device import is_tpu_available, tpu_device_count
 assert is_tpu_available(), "TPU unavailable"
 assert hasattr(nanopokerlib.doudizhu.EnvBatch, "step_packed"), "nanopokerlib needs rebuild for step_packed"
+assert hasattr(nanopokerlib.doudizhu, "parse_history_strs"), "nanopokerlib needs rebuild for parse_history_strs"
+assert hasattr(nanopokerlib.doudizhu, "solve_endgame_histories"), "nanopokerlib needs rebuild for solve_endgame_histories"
+# Verify canonical trio+kicker determinize_history_str fix is compiled into nanopokerlib
+_g = nanopokerlib.doudizhu_tiny
+_b = "|".join([f"P1+{{c}}" for c in "QQQAR"] + [f"P2+{{c}}" for c in "QKA2B"])
+_h = _g.determinize_history_str("L+KAA22|L+KK2|L-222K", _b)
+assert "L-222K" in _h and "L-K222" not in _h, f"nanopokerlib needs rebuild for canonical determinize_history_str fix: {{_h!r}}"
 print(f"ENV_READY torch={{torch.__version__}} torch_tpu={{getattr(torch_tpu, '__version__', 'installed')}} count={{tpu_device_count()}}")
 PY
             """,
@@ -374,11 +435,14 @@ print("PART_NAMES:" + json.dumps(names))
         with tempfile.TemporaryDirectory() as tmpdir, tmp_dst.open("wb") as out:
             for name in part_names:
                 pfile = Path(tmpdir) / name
-                run_colab(["download", "-s", session, f"{part_dir}/{name}", str(pfile)], check = True)
+                run_colab(["download", "-s", session, f"{part_dir}/{name}", str(pfile)], check = True, timeout = 180)
                 out.write(pfile.read_bytes())
         tmp_dst.replace(dst)
     finally:
-        remote_bash(session, f"rm -rf {shlex.quote(part_dir)}", check = False)
+        try:
+            remote_bash(session, f"rm -rf {shlex.quote(part_dir)}", check = False, timeout = 60)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _parse_flag_float(args: list[str], flag: str) -> float | None:
@@ -402,14 +466,29 @@ def _parse_flag_int(args: list[str], flag: str) -> int | None:
     return int(raw) if raw is not None else None
 
 
-def _strip_cli_flags(args: list[str], flags: set[str]) -> list[str]:
-    """Remove all occurrences of ``--flag <val>`` and ``--flag=<val>`` from *args*."""
+def _strip_cli_flags(
+    args: list[str],
+    flags: set[str],
+    *,
+    multi_value_flags: set[str] | None = None,
+) -> list[str]:
+    """Remove all occurrences of ``--flag <val>`` and ``--flag=<val>`` from *args*.
+
+    For flags listed in *multi_value_flags*, removes all subsequent non-flag values
+    until the next ``--`` flag token.
+    """
+    multi = multi_value_flags or set()
     out: list[str] = []
     i = 0
     while i < len(args):
         tok = args[i]
         if tok in flags:
-            i += 2
+            i += 1
+            if tok in multi:
+                while i < len(args) and not args[i].startswith("--"):
+                    i += 1
+            elif i < len(args):
+                i += 1
             continue
         if any(tok.startswith(f"{f}=") for f in flags):
             i += 1
@@ -417,6 +496,37 @@ def _strip_cli_flags(args: list[str], flags: set[str]) -> list[str]:
         out.append(tok)
         i += 1
     return out
+
+
+def parse_opponent_checkpoint_specs(raw: str | None) -> list[str]:
+    """Parse a single or comma-separated `--opponent-checkpoint` spec into ordered anchor specs."""
+    if not raw:
+        return []
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def stage_opponent_checkpoints(
+    *,
+    session: str,
+    opponent_checkpoint: str | None,
+    remote_run_dir: str,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+) -> list[str]:
+    """Upload and SHA-256 verify one or more comma-separated opponent anchor checkpoints."""
+    specs = parse_opponent_checkpoint_specs(opponent_checkpoint)
+    remote_paths: list[str] = []
+    for idx, spec in enumerate(specs):
+        remote_path = f"{remote_run_dir}/inputs/opponent_anchor_{idx}.pt"
+        uploaded = _ensure_remote_input_file(
+            session = session,
+            local_or_gdrive = spec,
+            remote_path = remote_path,
+            local_stage_dir = local_stage_dir,
+            drive_store = drive_store,
+        )
+        remote_paths.append(uploaded)
+    return remote_paths
 
 
 def resolve_effective_budget_and_retention(
@@ -493,6 +603,7 @@ if root.exists():
     res["root"] = sorted(p.name for p in root.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
 print("MANIFEST_PROBE:" + json.dumps(res))
 """,
+        timeout = 120,
     )
     remote_files: dict[str, list[str]] = {"checkpoints": [], "logs": [], "evals": [], "root": []}
     for line in probe.stdout.splitlines():
@@ -767,6 +878,156 @@ def _extract_iter_sec_from_tail(log_lines: list[str]) -> float | None:
     return steady[len(steady) // 2]
 
 
+def _seed_init_checkpoint_into_drive(
+    *,
+    init_checkpoint: str,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+    layout: DriveExperimentLayout,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Seed an initial local `.pt` (or `gdrive:<file_id>`) checkpoint into an empty experiment manifest."""
+    if manifest.get("checkpoints"):
+        print(
+            f"[InitCkpt] Experiment '{layout.experiment_id}' already has "
+            f"{len(manifest['checkpoints'])} checkpoint(s); skipping --init-checkpoint seed."
+        )
+        return manifest
+
+    seed_dir = local_stage_dir / "init_seed"
+    seed_dir.mkdir(parents = True, exist_ok = True)
+    spec = str(init_checkpoint).strip()
+    if spec.startswith("gdrive:"):
+        rest = spec[len("gdrive:") :]
+        if ":" in rest:
+            file_id, explicit_name = rest.split(":", 1)
+        else:
+            file_id, explicit_name = rest, ""
+        info = drive_store.info(file_id.strip())
+        fname = explicit_name.strip() or str(info.get("name") or "ckpt_1.pt")
+        local_src = seed_dir / fname
+        drive_store.download_file_verified(file_id.strip(), out_path = local_src)
+    else:
+        local_src = Path(spec).expanduser().resolve()
+        if not local_src.is_file():
+            raise FileNotFoundError(f"--init-checkpoint file not found: {local_src}")
+        fname = local_src.name
+
+    step = CheckpointStore._parse_checkpoint_iteration_from_name(fname)
+    if step is None:
+        import torch
+        meta_ckpt = torch.load(str(local_src), map_location = torch.device("cpu"))
+        inferred_iter = int(meta_ckpt.get("iteration", 0) or 0) if isinstance(meta_ckpt, dict) else 0
+        if inferred_iter <= 0:
+            raise ValueError(
+                f"--init-checkpoint '{fname}' must follow 'ckpt_<N>.pt' or contain positive 'iteration' metadata."
+            )
+        fname = f"ckpt_{inferred_iter}.pt"
+
+    staged_src = seed_dir / fname
+    if staged_src.resolve() != local_src.resolve():
+        import shutil
+        shutil.copy2(local_src, staged_src)
+
+    rec = drive_store.upload_file_verified(
+        staged_src,
+        parent_id = layout.checkpoints_folder_id,
+        allow_update_existing = False,
+    )
+    manifest.setdefault("checkpoints", {})[fname] = rec
+    manifest["experiment_id"] = layout.experiment_id
+    manifest["experiment_folder_id"] = layout.experiment_folder_id
+    manifest["checkpoints_folder_id"] = layout.checkpoints_folder_id
+    manifest["seeded_from"] = spec
+    manifest["updated_at_unix"] = time.time()
+    manifest_path = local_stage_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent = 2) + "\n", encoding = "utf-8")
+    drive_store.upload_file_verified(
+        manifest_path,
+        parent_id = layout.experiment_folder_id,
+        allow_update_existing = True,
+    )
+    print(
+        f"[InitCkpt] Seeded '{fname}' into Drive experiment '{layout.experiment_id}' "
+        f"(id={rec['file_id']}, sha256={rec['sha256'][:12]}...)."
+    )
+    return manifest
+
+
+def _ensure_remote_input_file(
+    *,
+    session: str,
+    local_or_gdrive: str,
+    remote_path: str,
+    local_stage_dir: Path,
+    drive_store: GDriveExperimentStore,
+) -> str:
+    """Ensure an auxiliary read-only input file (e.g. policy/teacher ckpt) is present & verified on the Colab VM."""
+    spec = str(local_or_gdrive).strip()
+    cache_dir = local_stage_dir / "inputs"
+    cache_dir.mkdir(parents = True, exist_ok = True)
+    if spec.startswith("gdrive:"):
+        file_id = spec[len("gdrive:") :].split(":", 1)[0].strip()
+        local_file = cache_dir / Path(remote_path).name
+        if not local_file.is_file():
+            drive_store.download_file_verified(file_id, out_path = local_file)
+    else:
+        local_file = Path(spec).expanduser().resolve()
+        if not local_file.is_file():
+            raise FileNotFoundError(f"Input file not found: {local_file}")
+
+    expected_sha = compute_file_hashes(local_file)["sha256"]
+    probe = remote_exec_py(
+        session,
+        f"""
+import hashlib
+from pathlib import Path
+p = Path({remote_path!r})
+if p.is_file():
+    h = hashlib.sha256()
+    with p.open('rb') as fh:
+        for chunk in iter(lambda: fh.read(4*1024*1024), b''):
+            h.update(chunk)
+    print("REMOTE_SHA256:" + h.hexdigest())
+else:
+    print("REMOTE_SHA256:MISSING")
+""",
+        timeout = 120,
+    )
+    remote_sha = ""
+    for line in probe.stdout.splitlines():
+        if line.startswith("REMOTE_SHA256:"):
+            remote_sha = line.split(":", 1)[1].strip()
+    if remote_sha.lower() == expected_sha.lower():
+        print(f"[Input] Verified existing remote file {remote_path} (sha256={expected_sha[:12]}...).")
+        return remote_path
+
+    remote_bash(session, f"mkdir -p {shlex.quote(str(Path(remote_path).parent))}")
+    colab_upload_file(session, local_file, remote_path)
+    verify = remote_exec_py(
+        session,
+        f"""
+import hashlib
+h = hashlib.sha256()
+with open({remote_path!r}, 'rb') as fh:
+    for chunk in iter(lambda: fh.read(4*1024*1024), b''):
+        h.update(chunk)
+print("REMOTE_SHA256:" + h.hexdigest())
+""",
+        timeout = 120,
+    )
+    got_sha = ""
+    for line in verify.stdout.splitlines():
+        if line.startswith("REMOTE_SHA256:"):
+            got_sha = line.split(":", 1)[1].strip()
+    if got_sha.lower() != expected_sha.lower():
+        raise RuntimeError(
+            f"Remote upload SHA-256 mismatch for {remote_path}: expected {expected_sha}, got {got_sha}."
+        )
+    print(f"[Input] Uploaded & verified {remote_path} (sha256={expected_sha[:12]}...).")
+    return remote_path
+
+
 def run_resilient_training(
     *,
     session: str,
@@ -774,6 +1035,11 @@ def run_resilient_training(
     experiment_id: str | None,
     label: str,
     train_args: list[str],
+    train_module: str = "marvel.train",
+    init_checkpoint: str | None = None,
+    policy_checkpoint: str | None = None,
+    teacher_checkpoint: str | None = None,
+    opponent_checkpoint: str | None = None,
     sync_interval_sec: int = 120,
     max_rebuilds: int = 3,
     stop_when_done: bool = False,
@@ -832,6 +1098,14 @@ def run_resilient_training(
             f"[Drive] Loaded existing manifest with {len(manifest.get('checkpoints', {}))} checkpoint(s) "
             f"for '{layout.experiment_id}'."
         )
+    if init_checkpoint:
+        manifest = _seed_init_checkpoint_into_drive(
+            init_checkpoint = init_checkpoint,
+            local_stage_dir = local_stage_dir,
+            drive_store = drive_store,
+            layout = layout,
+            manifest = manifest,
+        )
 
     def _publish_monitor(status: str, *, rebuild_index: int = 0, iter_sec: float | None = None) -> None:
         if monitor_path is None:
@@ -874,80 +1148,125 @@ def run_resilient_training(
             _publish_monitor("REBUILDING", rebuild_index = rebuild_idx)
 
         ensure_tpu_session(session, tpu_type = tpu_type)
-        sync_code_to_colab(session)
-        setup_remote_tpu_env(session, force = force_setup)
+        existing_pid = find_running_train_pid(session, remote_run_dir)
+        if existing_pid is not None:
+            pid = existing_pid
+            print(f"[Train] Re-attaching to already-running remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
+        else:
+            sync_code_to_colab(session)
+            setup_remote_tpu_env(session, force = force_setup)
 
-        restored = restore_latest_checkpoint_from_drive(
-            session = session,
-            remote_run_dir = remote_run_dir,
-            local_stage_dir = local_stage_dir,
-            drive_store = drive_store,
-            layout = layout,
-        )
-        effective_args = list(base_train_args)
-        if overall_deadline is not None:
-            remaining_sec = max(1.0, overall_deadline - time.monotonic())
-            effective_args = effective_args + [
-                "--max-train-hours", "0",
-                "--max-train-minutes", f"{remaining_sec / 60.0:.4f}",
-            ]
-        if restored is not None:
-            remote_ckpt_path, restored_iter = restored
-            print(f"[Train] Resuming '{layout.experiment_id}' from Drive checkpoint iter={restored_iter}")
-            cleaned_args = _strip_cli_flags(effective_args, {"--resume-from"})
-            effective_args = cleaned_args + ["--resume-from", remote_ckpt_path]
+            restored = restore_latest_checkpoint_from_drive(
+                session = session,
+                remote_run_dir = remote_run_dir,
+                local_stage_dir = local_stage_dir,
+                drive_store = drive_store,
+                layout = layout,
+            )
+            effective_args = list(base_train_args)
+            if policy_checkpoint:
+                remote_pol = _ensure_remote_input_file(
+                    session = session,
+                    local_or_gdrive = policy_checkpoint,
+                    remote_path = f"{remote_run_dir}/inputs/policy_checkpoint.pt",
+                    local_stage_dir = local_stage_dir,
+                    drive_store = drive_store,
+                )
+                effective_args = _strip_cli_flags(effective_args, {"--policy-checkpoint-path"}) + [
+                    "--policy-checkpoint-path",
+                    remote_pol,
+                ]
+            if teacher_checkpoint:
+                remote_teacher = _ensure_remote_input_file(
+                    session = session,
+                    local_or_gdrive = teacher_checkpoint,
+                    remote_path = f"{remote_run_dir}/inputs/teacher_checkpoint.pt",
+                    local_stage_dir = local_stage_dir,
+                    drive_store = drive_store,
+                )
+                effective_args = _strip_cli_flags(effective_args, {"--teacher-checkpoint"}) + [
+                    "--teacher-checkpoint",
+                    remote_teacher,
+                ]
+            if opponent_checkpoint:
+                remote_opps = stage_opponent_checkpoints(
+                    session = session,
+                    opponent_checkpoint = opponent_checkpoint,
+                    remote_run_dir = remote_run_dir,
+                    local_stage_dir = local_stage_dir,
+                    drive_store = drive_store,
+                )
+                if remote_opps:
+                    effective_args = _strip_cli_flags(
+                        effective_args,
+                        {"--opponent-pool-checkpoints"},
+                        multi_value_flags = {"--opponent-pool-checkpoints"},
+                    ) + ["--opponent-pool-checkpoints", *remote_opps]
+            if overall_deadline is not None:
+                remaining_sec = max(1.0, overall_deadline - time.monotonic())
+                effective_args = effective_args + [
+                    "--max-train-hours", "0",
+                    "--max-train-minutes", f"{remaining_sec / 60.0:.4f}",
+                ]
+            if restored is not None:
+                remote_ckpt_path, restored_iter = restored
+                print(f"[Train] Resuming '{layout.experiment_id}' from Drive checkpoint iter={restored_iter}")
+                cleaned_args = _strip_cli_flags(effective_args, {"--resume-from"})
+                effective_args = cleaned_args + ["--resume-from", remote_ckpt_path]
 
-        args_str = " ".join(shlex.quote(a) for a in effective_args)
-        # Save exact command/config metadata locally and on remote VM
-        launch_meta = {
-            "experiment_id": layout.experiment_id,
-            "session": session,
-            "tpu_type": tpu_type,
-            "rebuild_index": rebuild_idx,
-            "train_args": effective_args,
-            "max_train_seconds": total_budget_sec,
-            "local_max_checkpoints": local_keep,
-            "drive_max_checkpoints": drive_keep,
-            "started_at_unix": time.time(),
-        }
-        (local_stage_dir / "launch_config.json").write_text(json.dumps(launch_meta, indent = 2) + "\n")
-        drive_store.upload_file_verified(
-            local_stage_dir / "launch_config.json",
-            parent_id = layout.logs_folder_id,
-            allow_update_existing = True,
-        )
+            args_str = " ".join(shlex.quote(a) for a in effective_args)
+            # Save exact command/config metadata locally and on remote VM
+            launch_meta = {
+                "experiment_id": layout.experiment_id,
+                "session": session,
+                "tpu_type": tpu_type,
+                "train_module": train_module,
+                "rebuild_index": rebuild_idx,
+                "train_args": effective_args,
+                "max_train_seconds": total_budget_sec,
+                "local_max_checkpoints": local_keep,
+                "drive_max_checkpoints": drive_keep,
+                "started_at_unix": time.time(),
+            }
+            (local_stage_dir / "launch_config.json").write_text(json.dumps(launch_meta, indent = 2) + "\n")
+            drive_store.upload_file_verified(
+                local_stage_dir / "launch_config.json",
+                parent_id = layout.logs_folder_id,
+                allow_update_existing = True,
+            )
 
-        # Launch remote training as detached process so orchestrator can periodically sync to Drive!
-        start_cmd = f"""
-        set -euo pipefail
-        mkdir -p {shlex.quote(remote_run_dir)} /content/tpu_compile_cache
-        cd {REMOTE_REPO_DIR}
-        rm -f {shlex.quote(remote_run_dir)}/exit_code.txt
-        nohup bash -c '
-            export WANDB_DISABLED=true
-            export PYTHONUNBUFFERED=1
-            export OMP_NUM_THREADS="${{OMP_NUM_THREADS:-12}}"
-            export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=/content/tpu_compile_cache
-            python3 -m marvel.train --logging-dir {shlex.quote(remote_run_dir)} --run-name {shlex.quote(layout.experiment_id)} --auto-resume {args_str}
-            rc=$?
-            echo "$rc" > {shlex.quote(remote_run_dir)}/exit_code.txt
-            exit $rc
-        ' > {shlex.quote(remote_run_dir)}/train.log 2>&1 < /dev/null &
-        echo "TRAIN_PID:$!"
-        """
-        proc = remote_bash(session, start_cmd)
-        pid = -1
-        for line in proc.stdout.splitlines():
-            if line.startswith("TRAIN_PID:"):
-                pid = int(line.split(":", 1)[1].strip())
-        print(f"[Train] Launched remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
+            # Launch remote training as detached process so orchestrator can periodically sync to Drive!
+            start_cmd = f"""
+            set -euo pipefail
+            mkdir -p {shlex.quote(remote_run_dir)} /content/tpu_compile_cache
+            cd {REMOTE_REPO_DIR}
+            rm -f {shlex.quote(remote_run_dir)}/exit_code.txt
+            nohup bash -c '
+                export WANDB_DISABLED=true
+                export PYTHONUNBUFFERED=1
+                export OMP_NUM_THREADS="${{OMP_NUM_THREADS:-12}}"
+                export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=/content/tpu_compile_cache
+                python3 -m {shlex.quote(train_module)} --logging-dir {shlex.quote(remote_run_dir)} --run-name {shlex.quote(layout.experiment_id)} --auto-resume {args_str}
+                rc=$?
+                echo "$rc" > {shlex.quote(remote_run_dir)}/exit_code.txt
+                exit $rc
+            ' > {shlex.quote(remote_run_dir)}/train.log 2>&1 < /dev/null &
+            echo "TRAIN_PID:$!"
+            """
+            proc = remote_bash(session, start_cmd)
+            pid = -1
+            for line in proc.stdout.splitlines():
+                if line.startswith("TRAIN_PID:"):
+                    pid = int(line.split(":", 1)[1].strip())
+            print(f"[Train] Launched remote PID={pid} on '{session}' -> {remote_run_dir}/train.log")
 
         # Poll remote training health, piggyback incremental metrics.csv for live monitor, and sync to Google Drive
-        last_drive_sync = time.time()
+        last_drive_sync = 0.0 if existing_pid is not None else time.time()
         poll_sleep = max(10, min(sync_interval_sec, 30))
         local_metrics_csv = local_stage_dir / "logs" / "metrics.csv"
         remote_metrics_offset = 0
         latest_iter_sec: float | None = None
+        consecutive_poll_failures = 0
         _publish_monitor("RUNNING", rebuild_index = rebuild_idx)
 
         while True:
@@ -957,9 +1276,10 @@ def run_resilient_training(
                 _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
                 break
 
-            status_proc = remote_exec_py(
-                session,
-                f"""
+            try:
+                status_proc = remote_exec_py(
+                    session,
+                    f"""
 import base64, json, os
 from pathlib import Path
 ec = Path({remote_run_dir!r}) / "exit_code.txt"
@@ -999,12 +1319,34 @@ if log_p.exists():
     for l in lines:
         print(l)
 """,
-                check = False,
-            )
+                    check = False,
+                    timeout = 90,
+                )
+            except subprocess.TimeoutExpired:
+                consecutive_poll_failures += 1
+                print(
+                    f"[Poll] Remote status check timed out after 90s "
+                    f"(attempt {consecutive_poll_failures}/3); retrying...",
+                    flush = True,
+                )
+                if consecutive_poll_failures >= 3:
+                    print("[Recovery] 3 consecutive remote status timeouts; rebuilding session...")
+                    _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
+                    break
+                continue
             if status_proc.returncode != 0:
-                print(f"[Recovery] Remote status check failed (rc={status_proc.returncode}); rebuilding session...")
-                _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
-                break
+                consecutive_poll_failures += 1
+                print(
+                    f"[Poll] Remote status check failed (rc={status_proc.returncode}, "
+                    f"attempt {consecutive_poll_failures}/3); retrying...",
+                    flush = True,
+                )
+                if consecutive_poll_failures >= 3:
+                    print(f"[Recovery] Remote status check failed 3 times (rc={status_proc.returncode}); rebuilding session...")
+                    _publish_monitor("REBUILDING", rebuild_index = rebuild_idx, iter_sec = latest_iter_sec)
+                    break
+                continue
+            consecutive_poll_failures = 0
 
             out = status_proc.stdout
             exit_code = None
@@ -1052,19 +1394,24 @@ if log_p.exists():
             has_new_ckpt = any(c not in known_ckpts for c in remote_ckpts)
             due_for_sync = (time.time() - last_drive_sync) >= sync_interval_sec
             if has_new_ckpt or due_for_sync or exit_code is not None or not alive:
-                manifest = pull_and_sync_experiment_to_drive(
-                    session = session,
-                    remote_run_dir = remote_run_dir,
-                    local_stage_dir = local_stage_dir,
-                    drive_store = drive_store,
-                    layout = layout,
-                    manifest = manifest,
-                    local_max_checkpoints = local_keep,
-                    drive_max_checkpoints = drive_keep,
-                )
-                if local_metrics_csv.exists():
-                    remote_metrics_offset = local_metrics_csv.stat().st_size
-                last_drive_sync = time.time()
+                try:
+                    manifest = pull_and_sync_experiment_to_drive(
+                        session = session,
+                        remote_run_dir = remote_run_dir,
+                        local_stage_dir = local_stage_dir,
+                        drive_store = drive_store,
+                        layout = layout,
+                        manifest = manifest,
+                        local_max_checkpoints = local_keep,
+                        drive_max_checkpoints = drive_keep,
+                    )
+                    if local_metrics_csv.exists():
+                        remote_metrics_offset = local_metrics_csv.stat().st_size
+                    last_drive_sync = time.time()
+                except (subprocess.TimeoutExpired, RuntimeError) as exc:
+                    print(f"[Drive] Transient sync error ({exc}); will retry on next poll.", flush = True)
+                    if exit_code is not None or not alive:
+                        raise
 
             if exit_code is not None:
                 if exit_code == 0:
@@ -1104,6 +1451,11 @@ def main() -> None:
     p_train.add_argument("--tpu", default = "v5e1")
     p_train.add_argument("--experiment-id", default = None)
     p_train.add_argument("--label", default = "vrpo")
+    p_train.add_argument("--train-module", default = "marvel.train")
+    p_train.add_argument("--init-checkpoint", default = None)
+    p_train.add_argument("--policy-checkpoint", default = None)
+    p_train.add_argument("--teacher-checkpoint", default = None)
+    p_train.add_argument("--opponent-checkpoint", default = None)
     p_train.add_argument("--sync-interval-sec", type = int, default = 120)
     p_train.add_argument("--max-rebuilds", type = int, default = 3)
     p_train.add_argument("--stop-when-done", action = "store_true")
@@ -1139,6 +1491,11 @@ def main() -> None:
             experiment_id = args.experiment_id,
             label = args.label,
             train_args = extra,
+            train_module = args.train_module,
+            init_checkpoint = args.init_checkpoint,
+            policy_checkpoint = args.policy_checkpoint,
+            teacher_checkpoint = args.teacher_checkpoint,
+            opponent_checkpoint = args.opponent_checkpoint,
             sync_interval_sec = args.sync_interval_sec,
             max_rebuilds = args.max_rebuilds,
             stop_when_done = args.stop_when_done,

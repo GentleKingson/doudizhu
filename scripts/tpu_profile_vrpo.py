@@ -21,7 +21,7 @@ from marvel.buffer import (
     supports_bitpacked_channels,
     trajectory_field_specs,
 )
-from marvel.config import TrainConfig
+from marvel.config import ModelConfig, TrainConfig
 from marvel.device import (
     autocast_context,
     import_tpu_if_available,
@@ -39,10 +39,45 @@ from marvel.training.losses import compute_clipped_pg_loss, compute_qvalue_loss_
 from marvel.utils import get_game_attr, set_global_seed
 
 
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "base": {
+        "architecture": "v1.3",
+        "history_dim": 128,
+        "feature_dim": 256,
+        "decoder_layers": 4,
+        "decoder_heads": 4,
+        "state_layers": 3,
+        "action_layers": 2,
+        "fuse_layers": 2,
+    },
+    "mxu-med": {
+        "architecture": "v1.3",
+        "history_dim": 256,
+        "feature_dim": 384,
+        "decoder_layers": 6,
+        "decoder_heads": 8,
+        "state_layers": 4,
+        "action_layers": 2,
+        "fuse_layers": 2,
+    },
+    "mxu-large": {
+        "architecture": "v1.3",
+        "history_dim": 256,
+        "feature_dim": 512,
+        "decoder_layers": 6,
+        "decoder_heads": 8,
+        "state_layers": 4,
+        "action_layers": 3,
+        "fuse_layers": 2,
+    },
+}
+
+
 def profile_vrpo(
     *,
     device: str = "tpu",
     game_name: str = "doudizhu",
+    model_preset: str = "base",
     collect_batch_size: int = 512,
     rollout_batch_size: int = 512,
     mini_batches: int = 4,
@@ -73,10 +108,14 @@ def profile_vrpo(
     on_tpu = is_tpu_device(dev)
     amp_dtype = parse_amp_dtype(amp_dtype_str)
 
+    if model_preset not in MODEL_PRESETS:
+        raise ValueError(f"Unknown model_preset={model_preset!r}; expected one of {sorted(MODEL_PRESETS)}.")
+    model_cfg = ModelConfig(**MODEL_PRESETS[model_preset])
     cfg = TrainConfig(
         algo_name = "vrpo",
         game_name = game_name,
         device = str(dev),
+        model = model_cfg,
         use_compile = use_compile,
         compile_backend = compile_backend,
         amp_dtype = amp_dtype_str,
@@ -387,6 +426,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--device", default = "tpu")
     p.add_argument("--game-name", default = "doudizhu")
+    p.add_argument("--model-preset", default = "base", choices = sorted(MODEL_PRESETS.keys()))
     p.add_argument("--collect-batch-size", type = int, default = 512)
     p.add_argument("--rollout-batch-size", type = int, default = 512)
     p.add_argument("--mini-batches", type = int, default = 4)
@@ -410,6 +450,7 @@ def main() -> None:
     res = profile_vrpo(
         device = args.device,
         game_name = args.game_name,
+        model_preset = args.model_preset,
         collect_batch_size = args.collect_batch_size,
         rollout_batch_size = args.rollout_batch_size,
         mini_batches = args.mini_batches,

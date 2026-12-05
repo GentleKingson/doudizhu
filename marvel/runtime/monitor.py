@@ -72,6 +72,54 @@ PRIMARY_METRIC_SPECS: tuple[dict[str, str], ...] = (
 
 PRIMARY_METRIC_KEYS: tuple[str, ...] = tuple(spec["key"] for spec in PRIMARY_METRIC_SPECS)
 
+# Core 6 convergence charts for Yomi belief-model training runs (`yomi.train`).
+YOMI_METRIC_SPECS: tuple[dict[str, str], ...] = (
+    {
+        "key": "belief_val/nll_loss",
+        "title": "验证集 NLL 损失 (Val NLL)",
+        "unit": "",
+        "color": "#38bdf8",
+        "desc": "暗牌自回归信念预测验证集 NLL，目标 < 0.28（越低越准）",
+    },
+    {
+        "key": "belief_val/token_acc",
+        "title": "验证集 Token 准确率 (Val Acc)",
+        "unit": "",
+        "color": "#34d399",
+        "desc": "暗牌信念验证集 Token 级准确率，目标 > 0.865（越高越好）",
+    },
+    {
+        "key": "belief_train/nll_loss",
+        "title": "训练集 NLL 损失 (Train NLL)",
+        "unit": "",
+        "color": "#818cf8",
+        "desc": "在线自博弈采样批次的信念 NLL 损失",
+    },
+    {
+        "key": "belief_train/token_acc",
+        "title": "训练集 Token 准确率 (Train Acc)",
+        "unit": "",
+        "color": "#2dd4bf",
+        "desc": "在线自博弈采样批次的信念 Token 准确率",
+    },
+    {
+        "key": "belief_val/rtg_mae",
+        "title": "验证集 RTG MAE",
+        "unit": "",
+        "color": "#f59e0b",
+        "desc": "验证集终局回报预测平均绝对误差（辅助头监控）",
+    },
+    {
+        "key": "belief_train/root_count",
+        "title": "每步决策根数 (Root Count)",
+        "unit": "roots",
+        "color": "#fb7185",
+        "desc": "每迭代采集用于信念训练的决策节点数（反映 TPU 微批填充率）",
+    },
+)
+
+YOMI_METRIC_KEYS: tuple[str, ...] = tuple(spec["key"] for spec in YOMI_METRIC_SPECS)
+
 _AUX_SUMMARY_KEYS: tuple[str, ...] = (
     "statistics/env_steps_total",
     "statistics/game_steps_total",
@@ -83,8 +131,18 @@ _AUX_SUMMARY_KEYS: tuple[str, ...] = (
     "buffer/replay_buffer_size",
 )
 
+_YOMI_AUX_SUMMARY_KEYS: tuple[str, ...] = (
+    "belief_train/learning_rate",
+    "belief_train/loss",
+    "belief_val/loss",
+    "belief_train/completed_episodes",
+    "belief_train/env_steps",
+    "belief_train/rtg_mae",
+    "belief_val/rtg_loss",
+)
+
 _CKPT_NUM_RE = re.compile(r"^ckpt_(\d+)\.pt$")
-_TQDM_RATE_RE = re.compile(r",\s*([0-9]+(?:\.[0-9]+)?)\s*s/(?:step|it)\]")
+_TQDM_RATE_RE = re.compile(r",\s*([0-9]+(?:\.[0-9]+)?)\s*(s/(?:step|it)|(?:step|it)/s)\]")
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -286,7 +344,14 @@ def _extract_recent_iter_sec_from_log(log_path: Path) -> float | None:
     if not matches:
         return None
     # Skip the very first sample if multiple exist because iter 1 includes cold XLA compilation.
-    vals = [float(x) for x in matches]
+    vals: list[float] = []
+    for num_s, unit in matches:
+        v = float(num_s)
+        if v <= 0.0:
+            continue
+        vals.append(v if unit.startswith("s/") else (1.0 / v))
+    if not vals:
+        return None
     steady = vals[1:] if len(vals) > 2 else vals
     recent = steady[-8:]
     recent.sort()
@@ -370,12 +435,24 @@ def build_experiment_snapshot(
     metrics_csv = _find_metrics_csv(exp_dir)
     train_log = _find_train_log(exp_dir)
 
-    parsed = parse_metrics_csv(metrics_csv)
+    is_yomi = (
+        str(launch_cfg.get("train_module") or "").strip().lower() == "yomi.train"
+        or exp_id.lower().startswith("yomi_")
+    )
+    metric_specs = YOMI_METRIC_SPECS if is_yomi else PRIMARY_METRIC_SPECS
+    metric_keys = YOMI_METRIC_KEYS if is_yomi else PRIMARY_METRIC_KEYS
+    aux_keys = _YOMI_AUX_SUMMARY_KEYS if is_yomi else _AUX_SUMMARY_KEYS
+
+    parsed = parse_metrics_csv(metrics_csv, tracked_keys = metric_keys, summary_keys = aux_keys)
     raw_train_args = [str(a) for a in launch_cfg.get("train_args", [])] if isinstance(launch_cfg.get("train_args"), list) else []
 
-    collect_batch_size = int(_parse_arg_value(raw_train_args, "--collect-batch-size") or 1024)
+    if is_yomi:
+        collect_batch_size = int(_parse_arg_value(raw_train_args, "--rollout-batch-size") or 128)
+        algo_name = "yomi"
+    else:
+        collect_batch_size = int(_parse_arg_value(raw_train_args, "--collect-batch-size") or 1024)
+        algo_name = str(_parse_arg_value(raw_train_args, "--algo-name") or "vrpo")
     total_iterations = int(_parse_arg_value(raw_train_args, "--total-iterations") or 0)
-    algo_name = str(_parse_arg_value(raw_train_args, "--algo-name") or "vrpo")
     amp_dtype = str(_parse_arg_value(raw_train_args, "--amp-dtype") or "bf16")
     tpu_type = str(launch_cfg.get("tpu_type") or "v5e1")
     session_name = str(launch_cfg.get("session") or "")
@@ -443,7 +520,7 @@ def build_experiment_snapshot(
     env_steps_total = int(parsed["latest"].get("statistics/env_steps_total", 0.0))
 
     charts: dict[str, dict[str, Any]] = {}
-    for spec in PRIMARY_METRIC_SPECS:
+    for spec in metric_specs:
         key = spec["key"]
         raw_steps, raw_vals = parsed["series"][key]
         ds_steps, ds_vals = downsample_series(raw_steps, raw_vals, max_points = max_points)
@@ -495,7 +572,7 @@ def build_experiment_snapshot(
         "schema_version": 1,
         "generated_at_unix": now_unix,
         "summary": summary,
-        "metric_order": list(PRIMARY_METRIC_KEYS),
+        "metric_order": list(metric_keys),
         "charts": charts,
     }
 

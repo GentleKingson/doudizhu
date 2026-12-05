@@ -517,7 +517,7 @@
     els.statusBadge.className = `status-badge status-${st}`;
     els.statusText.textContent = st;
 
-    const lrA = summary.latest_metrics && summary.latest_metrics["agent/learning_rate"];
+    const lrA = summary.latest_metrics && (summary.latest_metrics["agent/learning_rate"] ?? summary.latest_metrics["belief_train/learning_rate"]);
     const lrStr = lrA !== undefined ? ` · lr=${lrA.toExponential(1)}` : "";
     els.metaLine.textContent =
       `${summary.experiment_id} · ${(summary.algo_name || "vrpo").toUpperCase()} · ${summary.amp_dtype || "bf16"} · C=${summary.collect_batch_size}${lrStr}`;

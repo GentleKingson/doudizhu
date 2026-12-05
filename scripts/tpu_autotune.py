@@ -37,12 +37,24 @@ class AutotuneCandidate:
     matmul_precision: str = "medium"
 
 
-def default_candidates(*, target_effective_batch: int | None = None, host_cpus: int | None = None) -> list[AutotuneCandidate]:
+def default_candidates(
+    *,
+    target_effective_batch: int | None = None,
+    host_cpus: int | None = None,
+    model_preset: str = "base",
+) -> list[AutotuneCandidate]:
     """Build hardware-appropriate candidate grid preserving valid minibatch divisibility."""
     cpus = int(host_cpus or os.cpu_count() or 8)
-    t_hi = max(1, cpus)
     t_mid = max(1, cpus // 2)
-    t_low = max(1, cpus // 3)
+
+    if model_preset in ("mxu-med", "mxu-large"):
+        return [
+            AutotuneCandidate("MED_C1024_R1024_MB4_GA8_u32", 1024, 1024, 4, t_mid, rollout_streams = 2, grad_accum_steps = 8),
+            AutotuneCandidate("MED_C1024_R1024_MB4_GA4_u64", 1024, 1024, 4, t_mid, rollout_streams = 2, grad_accum_steps = 4),
+            AutotuneCandidate("MED_C1024_R512_MB4_GA8_u32", 1024, 512, 4, t_mid, rollout_streams = 2, grad_accum_steps = 8),
+            AutotuneCandidate("MED_C1024_R512_MB4_GA16_u16", 1024, 512, 4, t_mid, rollout_streams = 2, grad_accum_steps = 16),
+            AutotuneCandidate("MED_C2048_R1024_MB4_GA16_u32", 2048, 1024, 4, t_mid, rollout_streams = 2, grad_accum_steps = 16),
+        ]
 
     if target_effective_batch is not None:
         eb = int(target_effective_batch)
@@ -83,6 +95,7 @@ def evaluate_candidate(
     *,
     device: str,
     game_name: str,
+    model_preset: str,
     warmup_iters: int,
     measure_iters: int,
     timeout_sec: int,
@@ -97,6 +110,7 @@ def evaluate_candidate(
             str(profiler_script),
             "--device", device,
             "--game-name", game_name,
+            "--model-preset", model_preset,
             "--collect-batch-size", str(cand.collect_batch_size),
             "--rollout-batch-size", str(cand.rollout_batch_size),
             "--mini-batches", str(cand.mini_batches),
@@ -178,6 +192,7 @@ def run_autotune(
     *,
     device: str,
     game_name: str,
+    model_preset: str,
     candidates: list[AutotuneCandidate],
     warmup_iters: int,
     measure_iters: int,
@@ -189,13 +204,14 @@ def run_autotune(
         print(
             f"[Autotune {idx}/{len(candidates)}] {cand.name}: "
             f"C={cand.collect_batch_size} R={cand.rollout_batch_size} MB={cand.mini_batches} "
-            f"OMP={cand.omp_threads}...",
+            f"GA={cand.grad_accum_steps} OMP={cand.omp_threads}...",
             flush = True,
         )
         rec = evaluate_candidate(
             cand,
             device = device,
             game_name = game_name,
+            model_preset = model_preset,
             warmup_iters = warmup_iters,
             measure_iters = measure_iters,
             timeout_sec = timeout_sec,
@@ -269,6 +285,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description = "Automated TPU/CPU VRPO batch-size & parallelism autotuner.")
     parser.add_argument("--device", default = "tpu")
     parser.add_argument("--game-name", default = "doudizhu")
+    parser.add_argument("--model-preset", default = "base", choices = ["base", "mxu-med", "mxu-large"])
     parser.add_argument("--target-effective-batch", type = int, default = None)
     parser.add_argument("--warmup-iters", type = int, default = 1)
     parser.add_argument("--measure-iters", type = int, default = 2)
@@ -277,10 +294,14 @@ def main() -> None:
     parser.add_argument("--out-json", type = Path, required = True)
     args = parser.parse_args()
 
-    candidates = default_candidates(target_effective_batch = args.target_effective_batch)
+    candidates = default_candidates(
+        target_effective_batch = args.target_effective_batch,
+        model_preset = args.model_preset,
+    )
     report = run_autotune(
         device = args.device,
         game_name = args.game_name,
+        model_preset = args.model_preset,
         candidates = candidates,
         warmup_iters = args.warmup_iters,
         measure_iters = args.measure_iters,

@@ -190,6 +190,10 @@ class GDriveExperimentStore:
                     "502",
                     "503",
                     "backenderror",
+                    "i/o timeout",
+                    "timeout",
+                    "connection reset",
+                    "temporary failure",
                 )
             )
             if transient and attempt < max_retries:

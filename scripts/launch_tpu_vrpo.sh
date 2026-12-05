@@ -31,6 +31,8 @@ MAX_TRAIN_MINUTES=""
 MAX_CKPTS_KEEP=""
 DRIVE_MAX_CKPTS=""
 MONITOR_DIR=""
+INIT_CKPT=""
+TRAIN_MODULE=""
 STOP_WHEN_DONE="0"
 EXTRA_ARGS=()
 
@@ -41,6 +43,8 @@ while [[ $# -gt 0 ]]; do
         --session|-s) SESSION="$2"; shift 2 ;;
         --experiment-id) EXPERIMENT_ID="$2"; shift 2 ;;
         --label) LABEL="$2"; shift 2 ;;
+        --init-checkpoint) INIT_CKPT="$2"; shift 2 ;;
+        --train-module) TRAIN_MODULE="$2"; shift 2 ;;
         --sync-interval-sec) SYNC_INTERVAL="$2"; shift 2 ;;
         --max-rebuilds) MAX_REBUILDS="$2"; shift 2 ;;
         --max-train-hours) MAX_TRAIN_HOURS="$2"; shift 2 ;;
@@ -96,6 +100,12 @@ ORCH_ARGS=(
 )
 if [[ -n "${EXPERIMENT_ID}" ]]; then
     ORCH_ARGS+=(--experiment-id "${EXPERIMENT_ID}")
+fi
+if [[ -n "${INIT_CKPT}" ]]; then
+    ORCH_ARGS+=(--init-checkpoint "${INIT_CKPT}")
+fi
+if [[ -n "${TRAIN_MODULE}" ]]; then
+    ORCH_ARGS+=(--train-module "${TRAIN_MODULE}")
 fi
 if [[ -n "${MAX_TRAIN_HOURS}" ]]; then
     ORCH_ARGS+=(--max-train-hours "${MAX_TRAIN_HOURS}")
