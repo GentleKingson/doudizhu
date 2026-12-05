@@ -1,0 +1,1151 @@
+{
+  "hardware": "4xRTX 4090 + 56 vCPU",
+  "nccl_env": {
+    "NCCL_CUMEM_ENABLE": "0",
+    "NCCL_P2P_DISABLE": "1",
+    "NCCL_IB_DISABLE": "1",
+    "NCCL_SOCKET_IFNAME": "lo",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "OMP_NUM_THREADS": "8",
+    "MKL_NUM_THREADS": "8",
+    "OPENBLAS_NUM_THREADS": "8",
+    "WANDB_DISABLED": "true"
+  },
+  "online_distill_results": [
+    {
+      "mode": "distill_online",
+      "world_size": 1,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 64,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 8046.8,
+      "steady_avg": {
+        "collect_total": 3.5392,
+        "teacher_eval": 0.3421,
+        "student_update": 2.6103,
+        "iter_total": 6.4916,
+        "games_per_sec": 157.74
+      },
+      "last_metrics": {
+        "policy_kl": 0.58748,
+        "top1_agree": 0.68552,
+        "critic_huber": 0.68587,
+        "critic_mae": 0.85897
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 5.182020969688892,
+          "teacher_eval": 0.30042239651083946,
+          "student_update": 2.77437986060977,
+          "iter_total": 8.256837084889412,
+          "games_per_sec": 124.01843338704012,
+          "policy_kl": 0.6640995740890503,
+          "top1_agree": 0.6552619934082031,
+          "critic_huber": 0.9080421328544617,
+          "critic_mae": 1.0724506378173828
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "collect_total": 3.5408565010875463,
+          "teacher_eval": 0.350000886246562,
+          "student_update": 2.6111243460327387,
+          "iter_total": 6.501992125064135,
+          "games_per_sec": 157.49019382115898,
+          "policy_kl": 0.6279565095901489,
+          "top1_agree": 0.6598073840141296,
+          "critic_huber": 1.2716131210327148,
+          "critic_mae": 1.2461265325546265
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 3.541629608720541,
+          "teacher_eval": 0.34419229812920094,
+          "student_update": 2.60628873296082,
+          "iter_total": 6.492139894515276,
+          "games_per_sec": 157.72919509407077,
+          "policy_kl": 0.570959746837616,
+          "top1_agree": 0.6950294971466064,
+          "critic_huber": 0.8978320956230164,
+          "critic_mae": 1.0432831048965454
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 3.535182075574994,
+          "teacher_eval": 0.3320336230099201,
+          "student_update": 2.6133401319384575,
+          "iter_total": 6.480574773624539,
+          "games_per_sec": 158.01067586899921,
+          "policy_kl": 0.5874801278114319,
+          "top1_agree": 0.6855166554450989,
+          "critic_huber": 0.68586665391922,
+          "critic_mae": 0.8589698076248169
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 33.41,
+      "name": "1gpu_fp32_C1024_u64_eager"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 4,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 64,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 8134.2,
+      "steady_avg": {
+        "collect_total": 3.7044,
+        "teacher_eval": 0.3457,
+        "student_update": 3.1967,
+        "iter_total": 7.249,
+        "games_per_sec": 565.04
+      },
+      "last_metrics": {
+        "policy_kl": 0.58322,
+        "top1_agree": 0.68796,
+        "critic_huber": 0.68422,
+        "critic_mae": 0.84129
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 5.4568312130868435,
+          "teacher_eval": 0.32055777311325073,
+          "student_update": 3.6671366654336452,
+          "iter_total": 9.446431806311011,
+          "games_per_sec": 433.60287608952274,
+          "policy_kl": 0.6635604500770569,
+          "top1_agree": 0.6466002464294434,
+          "critic_huber": 0.9083310961723328,
+          "critic_mae": 1.0613638162612915
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "collect_total": 3.723439436405897,
+          "teacher_eval": 0.354896018281579,
+          "student_update": 3.325590355321765,
+          "iter_total": 7.408593442291021,
+          "games_per_sec": 552.8714771441635,
+          "policy_kl": 0.6266065835952759,
+          "top1_agree": 0.6690017580986023,
+          "critic_huber": 1.2819600105285645,
+          "critic_mae": 1.2546119689941406
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 3.694264579564333,
+          "teacher_eval": 0.3472222201526165,
+          "student_update": 3.152172254398465,
+          "iter_total": 7.194548897445202,
+          "games_per_sec": 569.319919620603,
+          "policy_kl": 0.5688201785087585,
+          "top1_agree": 0.6946082711219788,
+          "critic_huber": 0.9075826406478882,
+          "critic_mae": 1.0170390605926514
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 3.695517912507057,
+          "teacher_eval": 0.33494994044303894,
+          "student_update": 3.1124478578567505,
+          "iter_total": 7.1439000349491835,
+          "games_per_sec": 573.3562871767055,
+          "policy_kl": 0.5832172632217407,
+          "top1_agree": 0.6879577040672302,
+          "critic_huber": 0.6842185258865356,
+          "critic_mae": 0.8412929177284241
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 41.63,
+      "name": "4gpu_fp32_C4096_u64_eager"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 4,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 128,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 12448.3,
+      "steady_avg": {
+        "collect_total": 3.7174,
+        "teacher_eval": 0.4029,
+        "student_update": 3.5876,
+        "iter_total": 7.7089,
+        "games_per_sec": 531.33
+      },
+      "last_metrics": {
+        "policy_kl": 0.57358,
+        "top1_agree": 0.69131,
+        "critic_huber": 0.69403,
+        "critic_mae": 0.86995
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 5.462838843464851,
+          "teacher_eval": 0.33623029850423336,
+          "student_update": 4.061635419726372,
+          "iter_total": 9.865362167358398,
+          "games_per_sec": 415.19002855794463,
+          "policy_kl": 0.6521971225738525,
+          "top1_agree": 0.6472379565238953,
+          "critic_huber": 0.9618719220161438,
+          "critic_mae": 1.0868432521820068
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "collect_total": 3.7744145188480616,
+          "teacher_eval": 0.413253478705883,
+          "student_update": 3.6857386715710163,
+          "iter_total": 7.874957457184792,
+          "games_per_sec": 520.1297940045347,
+          "policy_kl": 0.6121323704719543,
+          "top1_agree": 0.6750981211662292,
+          "critic_huber": 1.165043592453003,
+          "critic_mae": 1.2175551652908325
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 3.6624435037374496,
+          "teacher_eval": 0.4079376682639122,
+          "student_update": 3.5361024010926485,
+          "iter_total": 7.607449861243367,
+          "games_per_sec": 538.4195853681967,
+          "policy_kl": 0.5708231329917908,
+          "top1_agree": 0.6924516558647156,
+          "critic_huber": 1.0762486457824707,
+          "critic_mae": 1.0727043151855469
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 3.7152711544185877,
+          "teacher_eval": 0.3875484149903059,
+          "student_update": 3.5410174634307623,
+          "iter_total": 7.644434304907918,
+          "games_per_sec": 535.8146641891167,
+          "policy_kl": 0.5735793709754944,
+          "top1_agree": 0.6913105249404907,
+          "critic_huber": 0.6940281987190247,
+          "critic_mae": 0.8699499368667603
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 43.48,
+      "name": "4gpu_fp32_C4096_u128_eager"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 4,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 128,
+      "amp_dtype": "none",
+      "use_compile": true,
+      "peak_vram_mib": 12091.2,
+      "steady_avg": {
+        "collect_total": 2.9782,
+        "teacher_eval": 0.389,
+        "student_update": 3.6341,
+        "iter_total": 7.0028,
+        "games_per_sec": 584.91
+      },
+      "last_metrics": {
+        "policy_kl": 0.53366,
+        "top1_agree": 0.70975,
+        "critic_huber": 0.72308,
+        "critic_mae": 0.85922
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 9.856764152646065,
+          "teacher_eval": 12.784582192078233,
+          "student_update": 28.337724631652236,
+          "iter_total": 50.98018030449748,
+          "games_per_sec": 80.34494926332479,
+          "policy_kl": 0.6500793695449829,
+          "top1_agree": 0.6483253836631775,
+          "critic_huber": 0.9597727060317993,
+          "critic_mae": 1.1042542457580566
+        },
+        {
+          "iter": 1,
+          "warmup": true,
+          "collect_total": 5.5892986711114645,
+          "teacher_eval": 0.3887759670615196,
+          "student_update": 3.6610377337783575,
+          "iter_total": 9.640393855050206,
+          "games_per_sec": 424.87890656607084,
+          "policy_kl": 0.6370383501052856,
+          "top1_agree": 0.6556643843650818,
+          "critic_huber": 1.2334873676300049,
+          "critic_mae": 1.2178118228912354
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 3.034207696095109,
+          "teacher_eval": 0.38730503246188164,
+          "student_update": 3.567124081775546,
+          "iter_total": 6.98976475186646,
+          "games_per_sec": 585.9996931808406,
+          "policy_kl": 0.5692227482795715,
+          "top1_agree": 0.6797962188720703,
+          "critic_huber": 0.882508397102356,
+          "critic_mae": 1.021669864654541
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 2.9263506811112165,
+          "teacher_eval": 0.3910519629716873,
+          "student_update": 3.692070748656988,
+          "iter_total": 7.010797210037708,
+          "games_per_sec": 584.2416885394364,
+          "policy_kl": 0.564458966255188,
+          "top1_agree": 0.6992044448852539,
+          "critic_huber": 0.7796388268470764,
+          "critic_mae": 0.9321776628494263
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "collect_total": 2.9741601143032312,
+          "teacher_eval": 0.38867367804050446,
+          "student_update": 3.6432249788194895,
+          "iter_total": 7.007749244570732,
+          "games_per_sec": 584.4957998708907,
+          "policy_kl": 0.533659815788269,
+          "top1_agree": 0.7097520232200623,
+          "critic_huber": 0.7230792045593262,
+          "critic_mae": 0.8592246174812317
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 94.85,
+      "name": "4gpu_fp32_C4096_u128_comp"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 4,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 128,
+      "amp_dtype": "bf16",
+      "use_compile": false,
+      "peak_vram_mib": 8944.1,
+      "steady_avg": {
+        "collect_total": 2.9185,
+        "teacher_eval": 0.288,
+        "student_update": 3.0771,
+        "iter_total": 6.2848,
+        "games_per_sec": 651.73
+      },
+      "last_metrics": {
+        "policy_kl": 0.55301,
+        "top1_agree": 0.69167,
+        "critic_huber": 0.76926,
+        "critic_mae": 0.95014
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 4.619483523070812,
+          "teacher_eval": 0.3043729905039072,
+          "student_update": 3.677319375798106,
+          "iter_total": 8.606842750683427,
+          "games_per_sec": 475.90041071387725,
+          "policy_kl": 0.6492171883583069,
+          "top1_agree": 0.6530947685241699,
+          "critic_huber": 1.3245400190353394,
+          "critic_mae": 1.2758833169937134
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "collect_total": 2.9875940904021263,
+          "teacher_eval": 0.27785540744662285,
+          "student_update": 3.0397365652024746,
+          "iter_total": 6.30611658282578,
+          "games_per_sec": 649.528112302132,
+          "policy_kl": 0.5856133699417114,
+          "top1_agree": 0.6843925714492798,
+          "critic_huber": 1.1696850061416626,
+          "critic_mae": 1.2286351919174194
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 2.8800652995705605,
+          "teacher_eval": 0.2919381633400917,
+          "student_update": 3.0622114539146423,
+          "iter_total": 6.235026082023978,
+          "games_per_sec": 656.9338998932271,
+          "policy_kl": 0.5679000020027161,
+          "top1_agree": 0.683217465877533,
+          "critic_huber": 1.0094681978225708,
+          "critic_mae": 1.0630134344100952
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 2.887814672663808,
+          "teacher_eval": 0.2941442169249058,
+          "student_update": 3.1293241661041975,
+          "iter_total": 6.313169403001666,
+          "games_per_sec": 648.802485492075,
+          "policy_kl": 0.5530056953430176,
+          "top1_agree": 0.6916701793670654,
+          "critic_huber": 0.7692641615867615,
+          "critic_mae": 0.9501433968544006
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 37.92,
+      "name": "4gpu_bf16_C4096_u128_eager"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 98.65,
+      "error": "ror_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n[2]:\n  time      : 2026-12-05_07:42:04\n  host      : cpod-1yikykmmsvtw\n  rank      : 1 (local_rank: 1)\n  exitcode  : 1 (pid: 367626) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n[3]:\n  time      : 2026-12-05_07:42:04\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : 1 (pid: 367627) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:42:04\n  host      : cpod-1yikykmmsvtw\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 367625) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================",
+      "name": "4gpu_bf16_C4096_u128_comp"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 4,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 256,
+      "amp_dtype": "bf16",
+      "use_compile": true,
+      "peak_vram_mib": 11470.3,
+      "steady_avg": {
+        "collect_total": 1.8376,
+        "teacher_eval": 0.2112,
+        "student_update": 2.4714,
+        "iter_total": 4.5219,
+        "games_per_sec": 905.81
+      },
+      "last_metrics": {
+        "policy_kl": 0.55332,
+        "top1_agree": 0.69856,
+        "critic_huber": 0.85291,
+        "critic_mae": 0.93478
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 8.978267459198833,
+          "teacher_eval": 23.041098840534687,
+          "student_update": 61.258130537346005,
+          "iter_total": 93.27770891785622,
+          "games_per_sec": 43.91188470985161,
+          "policy_kl": 0.6426494717597961,
+          "top1_agree": 0.6389338374137878,
+          "critic_huber": 1.4609390497207642,
+          "critic_mae": 1.338069200515747
+        },
+        {
+          "iter": 1,
+          "warmup": true,
+          "collect_total": 4.836843548342586,
+          "teacher_eval": 0.21182177029550076,
+          "student_update": 3.4599080719053745,
+          "iter_total": 8.509315267205238,
+          "games_per_sec": 481.35482954614656,
+          "policy_kl": 0.6199249625205994,
+          "top1_agree": 0.6650500893592834,
+          "critic_huber": 1.1748082637786865,
+          "critic_mae": 1.2123972177505493
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 1.8317882623523474,
+          "teacher_eval": 0.21140986680984497,
+          "student_update": 2.28742447309196,
+          "iter_total": 4.334586156532168,
+          "games_per_sec": 944.9575696695699,
+          "policy_kl": 0.574342668056488,
+          "top1_agree": 0.6875521540641785,
+          "critic_huber": 1.0502140522003174,
+          "critic_mae": 1.0506726503372192
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 1.8088639918714762,
+          "teacher_eval": 0.21115267276763916,
+          "student_update": 2.4463911559432745,
+          "iter_total": 4.467073233798146,
+          "games_per_sec": 916.9314639861769,
+          "policy_kl": 0.573883593082428,
+          "top1_agree": 0.6888980269432068,
+          "critic_huber": 0.8868310451507568,
+          "critic_mae": 0.9804102778434753
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "collect_total": 1.8720428235828876,
+          "teacher_eval": 0.2111328076571226,
+          "student_update": 2.6803007256239653,
+          "iter_total": 4.764157747849822,
+          "games_per_sec": 859.75322749307,
+          "policy_kl": 0.553324282169342,
+          "top1_agree": 0.698555588722229,
+          "critic_huber": 0.852910041809082,
+          "critic_mae": 0.9347770810127258
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 129.03,
+      "name": "4gpu_bf16_C4096_u256_comp"
+    },
+    {
+      "mode": "distill_online",
+      "world_size": 1,
+      "arch": "med_22m",
+      "student_params": 22774658,
+      "micro_batch_per_rank": 128,
+      "amp_dtype": "bf16",
+      "use_compile": true,
+      "peak_vram_mib": 6680.1,
+      "steady_avg": {
+        "collect_total": 1.1771,
+        "teacher_eval": 0.1973,
+        "student_update": 1.7806,
+        "iter_total": 3.155,
+        "games_per_sec": 324.56
+      },
+      "last_metrics": {
+        "policy_kl": NaN,
+        "top1_agree": 0.51986,
+        "critic_huber": 0.78853,
+        "critic_mae": 0.94215
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "collect_total": 13.396315110847354,
+          "teacher_eval": 6.768303943797946,
+          "student_update": 33.13274274021387,
+          "iter_total": 53.297378949820995,
+          "games_per_sec": 19.212952309795323,
+          "policy_kl": 0.65306156873703,
+          "top1_agree": 0.6342572569847107,
+          "critic_huber": 1.6686480045318604,
+          "critic_mae": 1.4075218439102173
+        },
+        {
+          "iter": 1,
+          "warmup": true,
+          "collect_total": 4.075010219588876,
+          "teacher_eval": 0.1980378981679678,
+          "student_update": 1.7906164396554232,
+          "iter_total": 6.063701797276735,
+          "games_per_sec": 168.87373987617397,
+          "policy_kl": NaN,
+          "top1_agree": 0.5288679003715515,
+          "critic_huber": 1.1276403665542603,
+          "critic_mae": 1.1990270614624023
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "collect_total": 1.1731280218809843,
+          "teacher_eval": 0.1974253561347723,
+          "student_update": 1.7822266817092896,
+          "iter_total": 3.152792314067483,
+          "games_per_sec": 324.7914540488448,
+          "policy_kl": NaN,
+          "top1_agree": 0.5320591926574707,
+          "critic_huber": 1.0308891534805298,
+          "critic_mae": 1.0694775581359863
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "collect_total": 1.1846705600619316,
+          "teacher_eval": 0.19725609943270683,
+          "student_update": 1.783395441249013,
+          "iter_total": 3.165333352982998,
+          "games_per_sec": 323.50463152166463,
+          "policy_kl": NaN,
+          "top1_agree": 0.501354455947876,
+          "critic_huber": 0.8585063815116882,
+          "critic_mae": 0.9949389696121216
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "collect_total": 1.1734802443534136,
+          "teacher_eval": 0.1972382254898548,
+          "student_update": 1.7762699462473392,
+          "iter_total": 3.14700048789382,
+          "games_per_sec": 325.3892091657502,
+          "policy_kl": NaN,
+          "top1_agree": 0.5198578834533691,
+          "critic_huber": 0.7885329723358154,
+          "critic_mae": 0.9421548247337341
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 77.58,
+      "name": "1gpu_bf16_C1024_u128_comp"
+    }
+  ],
+  "offline_search_distill_results": [
+    {
+      "world_size": 1,
+      "amp_dtype": "none",
+      "muon_cast_dtype": "fp32",
+      "use_compile": false,
+      "batch_size_per_rank": 128,
+      "global_effective_batch": 128,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 1261.32,
+      "peak_vram_mib": 2562.7,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 3.6962,
+          "samples_per_sec": 811.64,
+          "policy_kl": 0.497995,
+          "top1_agree": 0.87767,
+          "critic_huber": 0.613506,
+          "critic_mae": 0.630247
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 2.3591,
+          "samples_per_sec": 1271.66,
+          "policy_kl": 0.237103,
+          "top1_agree": 0.966,
+          "critic_huber": 0.258272,
+          "critic_mae": 0.470615
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 2.3313,
+          "samples_per_sec": 1286.84,
+          "policy_kl": 0.129614,
+          "top1_agree": 0.99133,
+          "critic_huber": 0.153336,
+          "critic_mae": 0.35235
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 2.4481,
+          "samples_per_sec": 1225.46,
+          "policy_kl": 0.090747,
+          "top1_agree": 0.996,
+          "critic_huber": 0.10308,
+          "critic_mae": 0.299466
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 15.96,
+      "name": "1gpu_fp32_b128_eager"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "none",
+      "muon_cast_dtype": "fp32",
+      "use_compile": false,
+      "batch_size_per_rank": 64,
+      "global_effective_batch": 256,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 2364.86,
+      "peak_vram_mib": 1444.8,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.6455,
+          "samples_per_sec": 1133.99,
+          "policy_kl": 0.493913,
+          "top1_agree": 0.89733,
+          "critic_huber": 0.560275,
+          "critic_mae": 0.672995
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 1.2515,
+          "samples_per_sec": 2397.06,
+          "policy_kl": 0.299175,
+          "top1_agree": 0.96633,
+          "critic_huber": 0.262336,
+          "critic_mae": 0.483318
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 1.2769,
+          "samples_per_sec": 2349.48,
+          "policy_kl": 0.210528,
+          "top1_agree": 0.987,
+          "critic_huber": 0.168262,
+          "critic_mae": 0.40078
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 1.2777,
+          "samples_per_sec": 2348.05,
+          "policy_kl": 0.174896,
+          "top1_agree": 0.99167,
+          "critic_huber": 0.127349,
+          "critic_mae": 0.346083
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 15.97,
+      "name": "4gpu_fp32_b64_eager"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "none",
+      "muon_cast_dtype": "fp32",
+      "use_compile": false,
+      "batch_size_per_rank": 128,
+      "global_effective_batch": 512,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 4585.79,
+      "peak_vram_mib": 2582.0,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.0931,
+          "samples_per_sec": 1433.29,
+          "policy_kl": 0.495803,
+          "top1_agree": 0.91933,
+          "critic_huber": 0.644064,
+          "critic_mae": 0.734983
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 0.6272,
+          "samples_per_sec": 4783.37,
+          "policy_kl": 0.353983,
+          "top1_agree": 0.96433,
+          "critic_huber": 0.302643,
+          "critic_mae": 0.511345
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 0.6618,
+          "samples_per_sec": 4533.21,
+          "policy_kl": 0.28798,
+          "top1_agree": 0.97867,
+          "critic_huber": 0.20977,
+          "critic_mae": 0.43535
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 0.6756,
+          "samples_per_sec": 4440.78,
+          "policy_kl": 0.259496,
+          "top1_agree": 0.983,
+          "critic_huber": 0.172486,
+          "critic_mae": 0.402313
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 13.45,
+      "name": "4gpu_fp32_b128_eager"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "none",
+      "muon_cast_dtype": "fp32",
+      "use_compile": false,
+      "batch_size_per_rank": 256,
+      "global_effective_batch": 1024,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 6425.25,
+      "peak_vram_mib": 4876.5,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 1.965,
+          "samples_per_sec": 1526.69,
+          "policy_kl": 0.504193,
+          "top1_agree": 0.934,
+          "critic_huber": 0.712429,
+          "critic_mae": 0.786096
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 0.461,
+          "samples_per_sec": 6508.12,
+          "policy_kl": 0.407883,
+          "top1_agree": 0.95933,
+          "critic_huber": 0.434546,
+          "critic_mae": 0.607483
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 0.4701,
+          "samples_per_sec": 6381.64,
+          "policy_kl": 0.359136,
+          "top1_agree": 0.97567,
+          "critic_huber": 0.311925,
+          "critic_mae": 0.518466
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 0.4698,
+          "samples_per_sec": 6386.0,
+          "policy_kl": 0.337815,
+          "top1_agree": 0.97967,
+          "critic_huber": 0.267702,
+          "critic_mae": 0.485535
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 13.13,
+      "name": "4gpu_fp32_b256_eager"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 21.93,
+      "error": " 1 (pid: 373945) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n[2]:\n  time      : 2026-12-05_07:46:51\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : -15 (pid: 373946)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 373946\n[3]:\n  time      : 2026-12-05_07:46:51\n  host      : cpod-1yikykmmsvtw\n  rank      : 3 (local_rank: 3)\n  exitcode  : 1 (pid: 373947) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:46:51\n  host      : cpod-1yikykmmsvtw\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 373944) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================",
+      "name": "4gpu_fp32_b256_comp"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "bf16",
+      "muon_cast_dtype": "bf16",
+      "use_compile": false,
+      "batch_size_per_rank": 128,
+      "global_effective_batch": 512,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 4418.12,
+      "peak_vram_mib": 1950.1,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.4325,
+          "samples_per_sec": 1233.3,
+          "policy_kl": 0.496392,
+          "top1_agree": 0.917,
+          "critic_huber": 0.645437,
+          "critic_mae": 0.734997
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 0.6685,
+          "samples_per_sec": 4487.52,
+          "policy_kl": 0.354535,
+          "top1_agree": 0.96267,
+          "critic_huber": 0.302742,
+          "critic_mae": 0.511372
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 0.6809,
+          "samples_per_sec": 4405.74,
+          "policy_kl": 0.288598,
+          "top1_agree": 0.97833,
+          "critic_huber": 0.209704,
+          "critic_mae": 0.435395
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 0.6879,
+          "samples_per_sec": 4361.1,
+          "policy_kl": 0.260018,
+          "top1_agree": 0.98333,
+          "critic_huber": 0.172921,
+          "critic_mae": 0.402703
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 13.96,
+      "name": "4gpu_bf16_b128_eager"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "bf16",
+      "muon_cast_dtype": "bf16",
+      "use_compile": false,
+      "batch_size_per_rank": 256,
+      "global_effective_batch": 1024,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 7520.5,
+      "peak_vram_mib": 3586.5,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.0699,
+          "samples_per_sec": 1449.37,
+          "policy_kl": 0.504424,
+          "top1_agree": 0.93333,
+          "critic_huber": 0.714462,
+          "critic_mae": 0.786156
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 0.4394,
+          "samples_per_sec": 6828.02,
+          "policy_kl": 0.408033,
+          "top1_agree": 0.95533,
+          "critic_huber": 0.434874,
+          "critic_mae": 0.607848
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 0.3808,
+          "samples_per_sec": 7877.22,
+          "policy_kl": 0.359368,
+          "top1_agree": 0.97367,
+          "critic_huber": 0.312376,
+          "critic_mae": 0.519273
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 0.3819,
+          "samples_per_sec": 7856.26,
+          "policy_kl": 0.337743,
+          "top1_agree": 0.97733,
+          "critic_huber": 0.268092,
+          "critic_mae": 0.486089
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 12.63,
+      "name": "4gpu_bf16_b256_eager"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 22.3,
+      "error": " rank      : 1 (local_rank: 1)\n  exitcode  : -15 (pid: 375476)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 375476\n[2]:\n  time      : 2026-12-05_07:47:40\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : -15 (pid: 375477)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 375477\n[3]:\n  time      : 2026-12-05_07:47:40\n  host      : cpod-1yikykmmsvtw\n  rank      : 3 (local_rank: 3)\n  exitcode  : -15 (pid: 375478)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 375478\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:47:40\n  host      : cpod-1yikykmmsvtw\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 375475) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================",
+      "name": "4gpu_bf16_b256_comp"
+    },
+    {
+      "world_size": 4,
+      "amp_dtype": "bf16",
+      "muon_cast_dtype": "bf16",
+      "use_compile": false,
+      "batch_size_per_rank": 512,
+      "global_effective_batch": 2048,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 7502.69,
+      "peak_vram_mib": 6834.6,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.0858,
+          "samples_per_sec": 1438.27,
+          "policy_kl": 0.5077,
+          "top1_agree": 0.95733,
+          "critic_huber": 0.74721,
+          "critic_mae": 0.813605
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 0.3959,
+          "samples_per_sec": 7577.99,
+          "policy_kl": 0.431266,
+          "top1_agree": 0.95567,
+          "critic_huber": 0.519288,
+          "critic_mae": 0.67059
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 0.3952,
+          "samples_per_sec": 7591.33,
+          "policy_kl": 0.388681,
+          "top1_agree": 0.971,
+          "critic_huber": 0.402735,
+          "critic_mae": 0.586151
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 0.4088,
+          "samples_per_sec": 7338.76,
+          "policy_kl": 0.370156,
+          "top1_agree": 0.97467,
+          "critic_huber": 0.355242,
+          "critic_mae": 0.55337
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 12.75,
+      "name": "4gpu_bf16_b512_eager"
+    },
+    {
+      "world_size": 1,
+      "amp_dtype": "bf16",
+      "muon_cast_dtype": "bf16",
+      "use_compile": false,
+      "batch_size_per_rank": 256,
+      "global_effective_batch": 256,
+      "grad_accum_steps": 1,
+      "endgame_weight": 2.0,
+      "bomb_div_weight": 3.0,
+      "dataset_samples": 3000,
+      "steady_samples_per_sec": 2120.43,
+      "peak_vram_mib": 3569.9,
+      "epochs": [
+        {
+          "epoch": 1,
+          "samples": 3000,
+          "elapsed_sec": 2.8617,
+          "samples_per_sec": 1048.31,
+          "policy_kl": 0.497321,
+          "top1_agree": 0.897,
+          "critic_huber": 0.624333,
+          "critic_mae": 0.66077
+        },
+        {
+          "epoch": 2,
+          "samples": 3000,
+          "elapsed_sec": 1.4323,
+          "samples_per_sec": 2094.59,
+          "policy_kl": 0.297235,
+          "top1_agree": 0.96367,
+          "critic_huber": 0.251596,
+          "critic_mae": 0.477033
+        },
+        {
+          "epoch": 3,
+          "samples": 3000,
+          "elapsed_sec": 1.4462,
+          "samples_per_sec": 2074.35,
+          "policy_kl": 0.208162,
+          "top1_agree": 0.986,
+          "critic_huber": 0.17429,
+          "critic_mae": 0.403221
+        },
+        {
+          "epoch": 4,
+          "samples": 3000,
+          "elapsed_sec": 1.3684,
+          "samples_per_sec": 2192.35,
+          "policy_kl": 0.173731,
+          "top1_agree": 0.991,
+          "critic_huber": 0.130818,
+          "critic_mae": 0.350902
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 12.26,
+      "name": "1gpu_bf16_b256_eager"
+    }
+  ],
+  "recommended_profiles": {
+    "offline_search_distill_bf16_eager": {
+      "description": "4-GPU DDP Offline Search Teacher distillation (7,520.5 samples/s, 3,586 MiB VRAM, 0.0001 KL diff vs FP32)",
+      "steady_samples_per_sec": 7520.5,
+      "peak_vram_mib": 3586.0,
+      "launch_script": "MODE=offline bash scripts/launch_4x4090_search_distill.sh",
+      "recommended_args": [
+        "--batch-size",
+        "256",
+        "--grad-accum-steps",
+        "1",
+        "--amp-dtype",
+        "bf16",
+        "--muon-cast-dtype",
+        "bf16",
+        "--endgame-weight",
+        "2.0",
+        "--bomb-div-weight",
+        "3.0",
+        "--num-workers",
+        "4"
+      ]
+    },
+    "offline_search_distill_fp32_eager": {
+      "description": "4-GPU DDP Offline Search Teacher distillation in pure FP32 (6,425.2 samples/s, 4,876 MiB VRAM)",
+      "steady_samples_per_sec": 6425.2,
+      "peak_vram_mib": 4876.0,
+      "launch_script": "MODE=offline_fp32 bash scripts/launch_4x4090_search_distill.sh"
+    },
+    "online_distill_22m_bf16_eager": {
+      "description": "4-GPU DDP Online distillation 22.77M->22.77M BF16 eager (651.7 g/s, 8,944 MiB VRAM; rock-solid)",
+      "steady_games_per_sec": 651.7,
+      "peak_vram_mib": 8944.0,
+      "launch_script": "MODE=online_22m bash scripts/launch_4x4090_search_distill.sh"
+    },
+    "online_distill_22m_fp32_comp": {
+      "description": "4-GPU DDP Online distillation 22.77M->22.77M pure FP32 compiled (584.9 g/s, 12,091 MiB VRAM)",
+      "steady_games_per_sec": 584.9,
+      "peak_vram_mib": 12091.0
+    }
+  }
+}

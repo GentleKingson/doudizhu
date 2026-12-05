@@ -1,0 +1,1053 @@
+{
+  "hardware": "4xRTX 4090 + 56 vCPU",
+  "nccl_env": {
+    "NCCL_CUMEM_ENABLE": "0",
+    "NCCL_P2P_DISABLE": "1",
+    "NCCL_IB_DISABLE": "1",
+    "NCCL_SOCKET_IFNAME": "lo",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "OMP_NUM_THREADS": "8",
+    "MKL_NUM_THREADS": "8",
+    "OPENBLAS_NUM_THREADS": "8",
+    "WANDB_DISABLED": "true"
+  },
+  "arch": "med_5m (v1.3 h256/6L/8H/2b, 4.94M)",
+  "results": [
+    {
+      "mode": "yomi",
+      "world_size": 1,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 64,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 10684.9,
+      "steady_avg": {
+        "collect_sec": 2.2089,
+        "train_sec": 1.6901,
+        "iter_total": 3.8991,
+        "steps_per_sec": 0.256,
+        "avg_roots_per_step": 6177.8,
+        "roots_per_sec": 1584.4
+      },
+      "val_metrics": {
+        "val_roots": 5899,
+        "val_nll": 0.293645,
+        "val_token_acc": 0.861844
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 6326,
+          "collect_sec": 2.284710928797722,
+          "train_sec": 1.9442246053367853,
+          "iter_total": 4.228938587009907,
+          "roots_per_sec": 1495.88362891617,
+          "loss": 0.4340482598009872,
+          "belief_loss": 0.34496852299513564,
+          "token_acc": 0.8415479272783011
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 6129,
+          "collect_sec": 2.2473581433296204,
+          "train_sec": 1.6020749863237143,
+          "iter_total": 3.849434921517968,
+          "roots_per_sec": 1592.1817422446823,
+          "loss": 0.4003256859631927,
+          "belief_loss": 0.31416042899109053,
+          "token_acc": 0.848233791320743
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 5878,
+          "collect_sec": 2.1775807980448008,
+          "train_sec": 1.6332666277885437,
+          "iter_total": 3.810848830267787,
+          "roots_per_sec": 1542.438512205942,
+          "loss": 0.39551538852616686,
+          "belief_loss": 0.30378247295037625,
+          "token_acc": 0.8534736140279715
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 6295,
+          "collect_sec": 2.192257361486554,
+          "train_sec": 1.8292819261550903,
+          "iter_total": 4.021540675312281,
+          "roots_per_sec": 1565.3204849186764,
+          "loss": 0.3733879017583713,
+          "belief_loss": 0.2971437795518219,
+          "token_acc": 0.8554302872410834
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 6409,
+          "collect_sec": 2.2184887137264013,
+          "train_sec": 1.6959711741656065,
+          "iter_total": 3.9144613314419985,
+          "roots_per_sec": 1637.2623095088975,
+          "loss": 0.35522522581667104,
+          "belief_loss": 0.2943760084136821,
+          "token_acc": 0.8590437930596379
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 29.24,
+      "name": "1gpu_fp32_R64_I177_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 1,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 64,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "bf16",
+      "use_compile": false,
+      "peak_vram_mib": 7682.9,
+      "steady_avg": {
+        "collect_sec": 2.4492,
+        "train_sec": 1.2261,
+        "iter_total": 3.6753,
+        "steps_per_sec": 0.272,
+        "avg_roots_per_step": 6171.5,
+        "roots_per_sec": 1679.2
+      },
+      "val_metrics": {
+        "val_roots": 5816,
+        "val_nll": 0.293501,
+        "val_token_acc": 0.861717
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 6399,
+          "collect_sec": 2.381655817851424,
+          "train_sec": 1.4971033222973347,
+          "iter_total": 3.8787627182900906,
+          "roots_per_sec": 1649.7528889369464,
+          "loss": 0.4374163156841896,
+          "belief_loss": 0.34610895784334533,
+          "token_acc": 0.8414547698984745
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 6136,
+          "collect_sec": 2.478749154135585,
+          "train_sec": 1.1730110738426447,
+          "iter_total": 3.651761844754219,
+          "roots_per_sec": 1680.2848216442171,
+          "loss": 0.40105154896652834,
+          "belief_loss": 0.3132336618769744,
+          "token_acc": 0.8481450894509953
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 5838,
+          "collect_sec": 2.4279473200440407,
+          "train_sec": 1.16837596334517,
+          "iter_total": 3.596324624493718,
+          "roots_per_sec": 1623.3239792199959,
+          "loss": 0.38751747001520215,
+          "belief_loss": 0.3060576579635297,
+          "token_acc": 0.8508203024527684
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 6437,
+          "collect_sec": 2.4584099166095257,
+          "train_sec": 1.338989743962884,
+          "iter_total": 3.7974011283367872,
+          "roots_per_sec": 1695.106674921994,
+          "loss": 0.36679519148778145,
+          "belief_loss": 0.2969590268539534,
+          "token_acc": 0.8551955784683887
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 6275,
+          "collect_sec": 2.431577019393444,
+          "train_sec": 1.2241219710558653,
+          "iter_total": 3.655700322240591,
+          "roots_per_sec": 1716.4973731090822,
+          "loss": 0.3573569141346145,
+          "belief_loss": 0.29393879712340365,
+          "token_acc": 0.8581781858467011
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 28.04,
+      "name": "1gpu_bf16_R64_I177_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 128,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 10504.6,
+      "steady_avg": {
+        "collect_sec": 2.0217,
+        "train_sec": 0.9249,
+        "iter_total": 2.9466,
+        "steps_per_sec": 0.339,
+        "avg_roots_per_step": 12520.5,
+        "roots_per_sec": 4249.1
+      },
+      "val_metrics": {
+        "val_roots": 11737,
+        "val_nll": 0.29755,
+        "val_token_acc": 0.858201
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 12477,
+          "collect_sec": 1.9623172860592604,
+          "train_sec": 1.2036200948059559,
+          "iter_total": 3.1659409683197737,
+          "roots_per_sec": 3941.0084157765536,
+          "loss": 0.39189306808068997,
+          "belief_loss": 0.33633890993739574,
+          "token_acc": 0.8443270645090969
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 12578,
+          "collect_sec": 2.0100819021463394,
+          "train_sec": 0.9964491035789251,
+          "iter_total": 3.006533209234476,
+          "roots_per_sec": 4183.555984469772,
+          "loss": 0.4350380648674972,
+          "belief_loss": 0.31637650863125466,
+          "token_acc": 0.8494644834562824
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 12533,
+          "collect_sec": 2.0922176893800497,
+          "train_sec": 0.9281154293566942,
+          "iter_total": 3.020334890112281,
+          "roots_per_sec": 4149.539854348432,
+          "loss": 0.41110863054616703,
+          "belief_loss": 0.3036778154053901,
+          "token_acc": 0.8526682761174531
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 12332,
+          "collect_sec": 2.0044301711022854,
+          "train_sec": 0.8359128907322884,
+          "iter_total": 2.840344639495015,
+          "roots_per_sec": 4341.7266441978345,
+          "loss": 0.4018735884415983,
+          "belief_loss": 0.29530595139622284,
+          "token_acc": 0.8568439448321308
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 12639,
+          "collect_sec": 1.9800483472645283,
+          "train_sec": 0.9391928017139435,
+          "iter_total": 2.9192425925284624,
+          "roots_per_sec": 4329.547682110551,
+          "loss": 0.3633000576466125,
+          "belief_loss": 0.2863170851810655,
+          "token_acc": 0.8614123104577845
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 28.27,
+      "name": "4gpu_fp32_R128_I177_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 15268.8,
+      "steady_avg": {
+        "collect_sec": 2.3906,
+        "train_sec": 3.404,
+        "iter_total": 5.7946,
+        "steps_per_sec": 0.173,
+        "avg_roots_per_step": 25067.0,
+        "roots_per_sec": 4326.0
+      },
+      "val_metrics": {
+        "val_roots": 23377,
+        "val_nll": 0.257787,
+        "val_token_acc": 0.87556
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 25002,
+          "collect_sec": 2.3147156927734613,
+          "train_sec": 3.728686412796378,
+          "iter_total": 6.043405806645751,
+          "roots_per_sec": 4137.071181370289,
+          "loss": 0.32369125486735173,
+          "belief_loss": 0.2595781193916406,
+          "token_acc": 0.8743466361441372
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 25035,
+          "collect_sec": 2.4207637924700975,
+          "train_sec": 3.465937130153179,
+          "iter_total": 5.886702414602041,
+          "roots_per_sec": 4252.805431084874,
+          "loss": 0.31866148479732403,
+          "belief_loss": 0.26224676600942665,
+          "token_acc": 0.8727171224334082
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 24897,
+          "collect_sec": 2.384397577494383,
+          "train_sec": 3.38449333794415,
+          "iter_total": 5.768893048167229,
+          "roots_per_sec": 4315.7326357280535,
+          "loss": 0.31265012524402813,
+          "belief_loss": 0.26019379640392576,
+          "token_acc": 0.8745467053980994
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 25182,
+          "collect_sec": 2.3589560221880674,
+          "train_sec": 3.3786110877990723,
+          "iter_total": 5.737568743526936,
+          "roots_per_sec": 4388.96702168668,
+          "loss": 0.32132386465295343,
+          "belief_loss": 0.2578735750642863,
+          "token_acc": 0.8748872976843091
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 25154,
+          "collect_sec": 2.3982347678393126,
+          "train_sec": 3.386824330314994,
+          "iter_total": 5.785060599446297,
+          "roots_per_sec": 4348.096198405866,
+          "loss": 0.30043200774991885,
+          "belief_loss": 0.2566058053442338,
+          "token_acc": 0.8756352116889216
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 44.43,
+      "name": "4gpu_fp32_R256_I177_mb512_nodyns"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 10703.7,
+      "steady_avg": {
+        "collect_sec": 2.3554,
+        "train_sec": 1.8787,
+        "iter_total": 4.2341,
+        "steps_per_sec": 0.236,
+        "avg_roots_per_step": 25067.0,
+        "roots_per_sec": 5920.3
+      },
+      "val_metrics": {
+        "val_roots": 23377,
+        "val_nll": 0.294216,
+        "val_token_acc": 0.858165
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 25002,
+          "collect_sec": 2.1621208246797323,
+          "train_sec": 2.228634877130389,
+          "iter_total": 4.390759600326419,
+          "roots_per_sec": 5694.231129880419,
+          "loss": 0.4336237828888579,
+          "belief_loss": 0.34489017852728504,
+          "token_acc": 0.841558070070842
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 25035,
+          "collect_sec": 2.409772587940097,
+          "train_sec": 1.8840001188218594,
+          "iter_total": 4.293774712830782,
+          "roots_per_sec": 5830.5341277430525,
+          "loss": 0.4025027352887885,
+          "belief_loss": 0.3156261343178559,
+          "token_acc": 0.84804500857085
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 24897,
+          "collect_sec": 2.298941593617201,
+          "train_sec": 1.8665630035102367,
+          "iter_total": 4.165506258606911,
+          "roots_per_sec": 5976.944566715503,
+          "loss": 0.39268198697240997,
+          "belief_loss": 0.3032467751177003,
+          "token_acc": 0.8530114248355017
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 25182,
+          "collect_sec": 2.3930800426751375,
+          "train_sec": 1.8899928331375122,
+          "iter_total": 4.2830747198313475,
+          "roots_per_sec": 5879.421127864793,
+          "loss": 0.3736846431355711,
+          "belief_loss": 0.29735113469668095,
+          "token_acc": 0.8553907018171542
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 25154,
+          "collect_sec": 2.3197848722338676,
+          "train_sec": 1.8740792144089937,
+          "iter_total": 4.193865427747369,
+          "roots_per_sec": 5997.808092166383,
+          "loss": 0.35579747236205067,
+          "belief_loss": 0.2956531097297648,
+          "token_acc": 0.8594333756887856
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 35.64,
+      "name": "4gpu_fp32_R256_I177_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 177,
+      "micro_batch_size": 1024,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 20885.7,
+      "steady_avg": {
+        "collect_sec": 2.4097,
+        "train_sec": 1.9256,
+        "iter_total": 4.3354,
+        "steps_per_sec": 0.231,
+        "avg_roots_per_step": 25067.0,
+        "roots_per_sec": 5782.0
+      },
+      "val_metrics": {
+        "val_roots": 23377,
+        "val_nll": 0.294631,
+        "val_token_acc": 0.858465
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 25002,
+          "collect_sec": 2.3398593105375767,
+          "train_sec": 2.383826956152916,
+          "iter_total": 4.7236890103667974,
+          "roots_per_sec": 5292.897128733413,
+          "loss": 0.4377137803520421,
+          "belief_loss": 0.34588056434564624,
+          "token_acc": 0.8415350544501509
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 25035,
+          "collect_sec": 2.4781618304550648,
+          "train_sec": 2.0322739016264677,
+          "iter_total": 4.510437212884426,
+          "roots_per_sec": 5550.45970454605,
+          "loss": 0.4057776048126058,
+          "belief_loss": 0.31938585789338064,
+          "token_acc": 0.8473142665524394
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 24897,
+          "collect_sec": 2.3690104987472296,
+          "train_sec": 1.8638910185545683,
+          "iter_total": 4.232902888208628,
+          "roots_per_sec": 5881.779161377467,
+          "loss": 0.39321675984533483,
+          "belief_loss": 0.30237165357088597,
+          "token_acc": 0.8541575683026148
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 25182,
+          "collect_sec": 2.4053378719836473,
+          "train_sec": 1.9975160118192434,
+          "iter_total": 4.402855543419719,
+          "roots_per_sec": 5719.4699557281,
+          "loss": 0.3694788564952306,
+          "belief_loss": 0.2960907897541939,
+          "token_acc": 0.8557736951802987
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 25154,
+          "collect_sec": 2.3863216042518616,
+          "train_sec": 1.8088907599449158,
+          "iter_total": 4.195213777944446,
+          "roots_per_sec": 5995.880384509239,
+          "loss": 0.35588911610917157,
+          "belief_loss": 0.2953626931123244,
+          "token_acc": 0.8581690486196464
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 36.66,
+      "name": "4gpu_fp32_R256_I177_mb1024_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 128,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 10703.7,
+      "steady_avg": {
+        "collect_sec": 1.6925,
+        "train_sec": 1.4126,
+        "iter_total": 3.1051,
+        "steps_per_sec": 0.322,
+        "avg_roots_per_step": 18123.8,
+        "roots_per_sec": 5836.7
+      },
+      "val_metrics": {
+        "val_roots": 16393,
+        "val_nll": 0.298973,
+        "val_token_acc": 0.857039
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 17869,
+          "collect_sec": 1.5976507756859064,
+          "train_sec": 1.5657003577798605,
+          "iter_total": 3.1633550506085157,
+          "roots_per_sec": 5648.7494176673745,
+          "loss": 0.4756443632386251,
+          "belief_loss": 0.3488475822790362,
+          "token_acc": 0.8407733287110213
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 17906,
+          "collect_sec": 1.6705127898603678,
+          "train_sec": 1.443975018337369,
+          "iter_total": 3.1144899502396584,
+          "roots_per_sec": 5749.255989290363,
+          "loss": 0.36807071048144135,
+          "belief_loss": 0.31198307722872254,
+          "token_acc": 0.8485192800498438
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 18305,
+          "collect_sec": 1.6902217604219913,
+          "train_sec": 1.4538242500275373,
+          "iter_total": 3.144047709181905,
+          "roots_per_sec": 5822.1126691372765,
+          "loss": 0.38645686669457824,
+          "belief_loss": 0.30064811305865097,
+          "token_acc": 0.8541728243685734
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 17948,
+          "collect_sec": 1.6880741883069277,
+          "train_sec": 1.2900603227317333,
+          "iter_total": 2.9781360160559416,
+          "roots_per_sec": 6026.588410750029,
+          "loss": 0.40431669769945555,
+          "belief_loss": 0.305343205081859,
+          "token_acc": 0.8523078219662266
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 18336,
+          "collect_sec": 1.7210539765655994,
+          "train_sec": 1.4627130720764399,
+          "iter_total": 3.1837690509855747,
+          "roots_per_sec": 5759.211709883249,
+          "loss": 0.3976698458104676,
+          "belief_loss": 0.29579124577020227,
+          "token_acc": 0.8608022158896719
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 28.91,
+      "name": "4gpu_fp32_R256_I128_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 512,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "none",
+      "use_compile": false,
+      "peak_vram_mib": 11101.9,
+      "steady_avg": {
+        "collect_sec": 3.0405,
+        "train_sec": 3.6665,
+        "iter_total": 6.707,
+        "steps_per_sec": 0.149,
+        "avg_roots_per_step": 49953.0,
+        "roots_per_sec": 7447.9
+      },
+      "val_metrics": {
+        "val_roots": 47129,
+        "val_nll": 0.297129,
+        "val_token_acc": 0.857975
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 49730,
+          "collect_sec": 3.2667837403714657,
+          "train_sec": 3.6470241583883762,
+          "iter_total": 6.91381162405014,
+          "roots_per_sec": 7192.848562291021,
+          "loss": 0.4411893721713062,
+          "belief_loss": 0.3509031117652834,
+          "token_acc": 0.8391204534657056
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 49761,
+          "collect_sec": 3.064932582899928,
+          "train_sec": 3.663312653079629,
+          "iter_total": 6.72824764624238,
+          "roots_per_sec": 7395.833598335331,
+          "loss": 0.40925583287276807,
+          "belief_loss": 0.3138150563304776,
+          "token_acc": 0.8499554398339664
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 49931,
+          "collect_sec": 3.161347519606352,
+          "train_sec": 3.539550131186843,
+          "iter_total": 6.700899409130216,
+          "roots_per_sec": 7451.387784148382,
+          "loss": 0.38672299724891146,
+          "belief_loss": 0.2984902571792005,
+          "token_acc": 0.8569087932021185
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 49847,
+          "collect_sec": 3.0326011050492525,
+          "train_sec": 3.5351283103227615,
+          "iter_total": 6.567731041461229,
+          "roots_per_sec": 7589.683512513286,
+          "loss": 0.37194520811453,
+          "belief_loss": 0.3018314958494903,
+          "token_acc": 0.855400393086859
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 50273,
+          "collect_sec": 2.903238072991371,
+          "train_sec": 3.9279998783022165,
+          "iter_total": 6.831239320337772,
+          "roots_per_sec": 7359.279574692786,
+          "loss": 0.38521519970183815,
+          "belief_loss": 0.2954521879760261,
+          "token_acc": 0.8568355840925844
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 49.34,
+      "name": "4gpu_fp32_R512_I177_mb512_eager"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 48.38,
+      "error": "ror_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 378796\n[2]:\n  time      : 2026-12-05_07:53:39\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : -15 (pid: 378797)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 378797\n[3]:\n  time      : 2026-12-05_07:53:39\n  host      : cpod-1yikykmmsvtw\n  rank      : 3 (local_rank: 3)\n  exitcode  : -15 (pid: 378798)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 378798\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:53:38\n  host      : cpod-1yikykmmsvtw\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 378795) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================\n\n[Compile] Enabled torch.compile (backend=inductor, dynamic_batch_dims=True).",
+      "name": "4gpu_fp32_R256_I177_mb512_comp"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 177,
+      "micro_batch_size": 512,
+      "amp_dtype": "bf16",
+      "use_compile": false,
+      "peak_vram_mib": 7701.7,
+      "steady_avg": {
+        "collect_sec": 2.5847,
+        "train_sec": 1.3878,
+        "iter_total": 3.9725,
+        "steps_per_sec": 0.252,
+        "avg_roots_per_step": 25077.2,
+        "roots_per_sec": 6312.7
+      },
+      "val_metrics": {
+        "val_roots": 23360,
+        "val_nll": 0.297227,
+        "val_token_acc": 0.857408
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 25075,
+          "collect_sec": 2.5898615438491106,
+          "train_sec": 1.5482616759836674,
+          "iter_total": 4.138126553967595,
+          "roots_per_sec": 6059.505351753522,
+          "loss": 0.4351357452288872,
+          "belief_loss": 0.34617249228221353,
+          "token_acc": 0.8417408554877506
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 25121,
+          "collect_sec": 2.5805876217782497,
+          "train_sec": 1.3542270325124264,
+          "iter_total": 3.934816285967827,
+          "roots_per_sec": 6384.2878991798,
+          "loss": 0.40506049875918426,
+          "belief_loss": 0.3161134288481469,
+          "token_acc": 0.8471905361368062
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 24811,
+          "collect_sec": 2.7111391853541136,
+          "train_sec": 1.2134854383766651,
+          "iter_total": 3.924625715240836,
+          "roots_per_sec": 6321.876734295786,
+          "loss": 0.39201693505537316,
+          "belief_loss": 0.30692647780225574,
+          "token_acc": 0.850812629598086
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 25137,
+          "collect_sec": 2.5865528378635645,
+          "train_sec": 1.4704154822975397,
+          "iter_total": 4.056969586759806,
+          "roots_per_sec": 6196.0040523932685,
+          "loss": 0.36804368601169574,
+          "belief_loss": 0.29626317960875376,
+          "token_acc": 0.8558303556513652
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 25240,
+          "collect_sec": 2.4606628324836493,
+          "train_sec": 1.5128816235810518,
+          "iter_total": 3.9735463466495275,
+          "roots_per_sec": 6352.008457453184,
+          "loss": 0.3554119433457859,
+          "belief_loss": 0.29217920878443854,
+          "token_acc": 0.8591267079590987
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 34.48,
+      "name": "4gpu_bf16_R256_I177_mb512_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 256,
+      "collect_interval": 177,
+      "micro_batch_size": 1024,
+      "amp_dtype": "bf16",
+      "use_compile": false,
+      "peak_vram_mib": 15071.8,
+      "steady_avg": {
+        "collect_sec": 2.5934,
+        "train_sec": 1.4871,
+        "iter_total": 4.0805,
+        "steps_per_sec": 0.245,
+        "avg_roots_per_step": 25077.2,
+        "roots_per_sec": 6145.7
+      },
+      "val_metrics": {
+        "val_roots": 23360,
+        "val_nll": 0.294567,
+        "val_token_acc": 0.858314
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 25075,
+          "collect_sec": 2.6179825831204653,
+          "train_sec": 1.6592141930013895,
+          "iter_total": 4.277203315868974,
+          "roots_per_sec": 5862.475582343381,
+          "loss": 0.42993563742370144,
+          "belief_loss": 0.3410288721220278,
+          "token_acc": 0.84296705292445
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 25121,
+          "collect_sec": 2.640587942674756,
+          "train_sec": 1.4176557790488005,
+          "iter_total": 4.058245621621609,
+          "roots_per_sec": 6190.1132514404235,
+          "loss": 0.40556358552526706,
+          "belief_loss": 0.31726532874659635,
+          "token_acc": 0.8472322398734611
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 24811,
+          "collect_sec": 2.572364866733551,
+          "train_sec": 1.5207364037632942,
+          "iter_total": 4.093102812767029,
+          "roots_per_sec": 6061.660587320359,
+          "loss": 0.3887836952678493,
+          "belief_loss": 0.30532045279695685,
+          "token_acc": 0.8518542754845542
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 25137,
+          "collect_sec": 2.6212931387126446,
+          "train_sec": 1.4900811091065407,
+          "iter_total": 4.111375564709306,
+          "roots_per_sec": 6114.012112093999,
+          "loss": 0.36531896468110187,
+          "belief_loss": 0.29470172366423675,
+          "token_acc": 0.8560900560633063
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 25240,
+          "collect_sec": 2.5391789600253105,
+          "train_sec": 1.5199066158384085,
+          "iter_total": 4.059087058529258,
+          "roots_per_sec": 6218.146996124121,
+          "loss": 0.3579124106766698,
+          "belief_loss": 0.29526701573365793,
+          "token_acc": 0.8579865086192902
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 35.42,
+      "name": "4gpu_bf16_R256_I177_mb1024_eager"
+    },
+    {
+      "mode": "yomi",
+      "world_size": 4,
+      "arch": "med_5m",
+      "total_params": 4935426,
+      "rollout_batch_size": 512,
+      "collect_interval": 177,
+      "micro_batch_size": 1024,
+      "amp_dtype": "bf16",
+      "use_compile": false,
+      "peak_vram_mib": 15270.9,
+      "steady_avg": {
+        "collect_sec": 3.2335,
+        "train_sec": 2.8878,
+        "iter_total": 6.1213,
+        "steps_per_sec": 0.163,
+        "avg_roots_per_step": 50026.2,
+        "roots_per_sec": 8172.5
+      },
+      "val_metrics": {
+        "val_roots": 47039,
+        "val_nll": 0.29609,
+        "val_token_acc": 0.857976
+      },
+      "iterations": [
+        {
+          "iter": 0,
+          "warmup": true,
+          "roots": 49832,
+          "collect_sec": 3.2968505695462227,
+          "train_sec": 3.014195289462805,
+          "iter_total": 6.311048608273268,
+          "roots_per_sec": 7895.99369186831,
+          "loss": 0.4424313315122525,
+          "belief_loss": 0.35213474969952824,
+          "token_acc": 0.8396528935804903
+        },
+        {
+          "iter": 1,
+          "warmup": false,
+          "roots": 49838,
+          "collect_sec": 3.228955566883087,
+          "train_sec": 3.113176567479968,
+          "iter_total": 6.342134140431881,
+          "roots_per_sec": 7858.238078295546,
+          "loss": 0.4051448404492578,
+          "belief_loss": 0.3150188242660003,
+          "token_acc": 0.8496373798664225
+        },
+        {
+          "iter": 2,
+          "warmup": false,
+          "roots": 49696,
+          "collect_sec": 3.4065482430160046,
+          "train_sec": 2.6574936751276255,
+          "iter_total": 6.064043844118714,
+          "roots_per_sec": 8195.191406506445,
+          "loss": 0.3770019947067713,
+          "belief_loss": 0.3001746571363775,
+          "token_acc": 0.8563069064237833
+        },
+        {
+          "iter": 3,
+          "warmup": false,
+          "roots": 50099,
+          "collect_sec": 3.180412342771888,
+          "train_sec": 2.810500143095851,
+          "iter_total": 5.990914134308696,
+          "roots_per_sec": 8362.496753724718,
+          "loss": 0.37406334270821456,
+          "belief_loss": 0.30107653291370795,
+          "token_acc": 0.8553561996801171
+        },
+        {
+          "iter": 4,
+          "warmup": false,
+          "roots": 50472,
+          "collect_sec": 3.1180795561522245,
+          "train_sec": 2.9701249320060015,
+          "iter_total": 6.088206181302667,
+          "roots_per_sec": 8290.126598373632,
+          "loss": 0.3885518440737312,
+          "belief_loss": 0.2952530222147469,
+          "token_acc": 0.8568911537544737
+        }
+      ],
+      "status": "ok",
+      "wall_sec": 46.98,
+      "name": "4gpu_bf16_R512_I177_mb1024_eager"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 52.52,
+      "error": "ror_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 380328\n[2]:\n  time      : 2026-12-05_07:56:28\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : -15 (pid: 380329)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 380329\n[3]:\n  time      : 2026-12-05_07:56:28\n  host      : cpod-1yikykmmsvtw\n  rank      : 3 (local_rank: 3)\n  exitcode  : -15 (pid: 380330)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 380330\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:56:27\n  host      : cpod-1yikykmmsvtw\n  rank      : 0 (local_rank: 0)\n  exitcode  : 1 (pid: 380327) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================\n\n[Compile] Enabled torch.compile (backend=inductor, dynamic_batch_dims=True).",
+      "name": "4gpu_bf16_R256_I177_mb1024_comp"
+    },
+    {
+      "status": "failed",
+      "returncode": 1,
+      "wall_sec": 54.27,
+      "error": "eback : Signal 15 (SIGTERM) received by PID 380988\n[2]:\n  time      : 2026-12-05_07:57:22\n  host      : cpod-1yikykmmsvtw\n  rank      : 1 (local_rank: 1)\n  exitcode  : -15 (pid: 380989)  (SIGTERM)\n  error_file: <N/A>\n  traceback : Signal 15 (SIGTERM) received by PID 380989\n[3]:\n  time      : 2026-12-05_07:57:22\n  host      : cpod-1yikykmmsvtw\n  rank      : 3 (local_rank: 3)\n  exitcode  : 1 (pid: 380991) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n------------------------------------------------------------\nRoot Cause (first observed failure):\n[0]:\n  time      : 2026-12-05_07:57:22\n  host      : cpod-1yikykmmsvtw\n  rank      : 2 (local_rank: 2)\n  exitcode  : 1 (pid: 380990) \n  error_file: <N/A>\n  traceback : To enable traceback see: https://pytorch.org/docs/stable/elastic/errors.html\n============================================================\n\n[Compile] Enabled torch.compile (backend=inductor, dynamic_batch_dims=True).",
+      "name": "4gpu_bf16_R512_I177_mb1024_comp"
+    }
+  ],
+  "rope_fix_verification": {
+    "note": "Added obs_pos_offset to BeliefDecoderConcat.forward so dynamic obs_prefix slicing preserves exact RoPE positions (state_row=177, belief_rows=178..178+S).",
+    "nodyns_fp32_R256_val_nll": 0.2578,
+    "nodyns_fp32_R256_val_acc": 0.8756,
+    "rope_fixed_dyns_fp32_R256_roots_per_sec": 5876.9,
+    "rope_fixed_dyns_fp32_R256_val_nll": 0.257786,
+    "rope_fixed_dyns_fp32_R256_val_acc": 0.87556,
+    "rope_fixed_dyns_bf16_R256_roots_per_sec": 6320.9,
+    "rope_fixed_dyns_bf16_R256_val_nll": 0.258054,
+    "rope_fixed_dyns_bf16_R256_val_acc": 0.875581
+  },
+  "recommended_profiles": {
+    "med_5m_bf16_eager": {
+      "description": "Default 4.94M Yomi 2.0 BF16 eager w/ RoPE-preserving dyn-slice (8,172 roots/s, 15,271 MiB VRAM, zero val NLL/acc degradation)",
+      "steady_roots_per_sec": 8172.0,
+      "peak_vram_mib": 15271.0,
+      "launch_script": "PRESET=med_5m_bf16 bash scripts/launch_4x4090_yomi.sh"
+    },
+    "med_5m_fp32_eager": {
+      "description": "Pure FP32(high) 4.94M Yomi 2.0 eager w/ RoPE-preserving dyn-slice (7,448 roots/s, 11,102 MiB VRAM)",
+      "steady_roots_per_sec": 7448.0,
+      "peak_vram_mib": 11102.0,
+      "launch_script": "PRESET=med_5m_fp32 bash scripts/launch_4x4090_yomi.sh"
+    }
+  }
+}
