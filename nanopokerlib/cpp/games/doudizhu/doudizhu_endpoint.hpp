@@ -55,6 +55,36 @@ struct DouDiZhuGame<Config>::Endpoint : DouDiZhuGame<Config> {
     static HistoryBatch<Game>
     parse_infoset_strs(const std::vector<std::string>& infoset_strs, const std::vector<std::string>& pending_actions);
 
+    static History<Game> parse_history_str(const std::string& history_str, const std::string& pending_action = "");
+
+    static HistoryBatch<Game>
+    parse_history_strs(const std::vector<std::string>& history_strs, const std::vector<std::string>& pending_actions = {});
+
+    struct EndgameSolveItem {
+        std::vector<std::string> action_strs;
+        std::vector<double> action_values;
+        bool solved{false};
+        std::int64_t nodes{0};
+        int root_player{-1};
+    };
+
+    static EndgameSolveItem solve_endgame_history(
+        const std::string& history_str,
+        const std::string& pending_action = "",
+        double win_reward_weight = 0.5,
+        std::int64_t max_nodes = 150000,
+        int max_depth = 64
+    );
+
+    static std::vector<EndgameSolveItem> solve_endgame_histories(
+        const std::vector<std::string>& history_strs,
+        const std::string& pending_action = "",
+        double win_reward_weight = 0.5,
+        std::int64_t max_nodes = 150000,
+        int max_depth = 64,
+        int num_threads = 4
+    );
+
     static BeliefStepResult expand_belief_prefix_str(const std::string& infoset_str, const std::string& belief_str = "");
     static BeliefStepBatchResult
     expand_belief_prefix_strs(const std::vector<std::string>& infoset_strs, const std::vector<std::string>& belief_strs = {});
@@ -550,4 +580,5 @@ private:
 #include "endpoint/doudizhu_endpoint_methods_replay.hpp"
 #include "endpoint/doudizhu_endpoint_methods_belief.hpp"
 #include "endpoint/doudizhu_endpoint_methods_encode.hpp"
+#include "endpoint/doudizhu_endpoint_endgame.hpp"
 #endif

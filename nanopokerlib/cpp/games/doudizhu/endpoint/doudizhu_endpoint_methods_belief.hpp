@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_map>
+
 #include "games/doudizhu/doudizhu_endpoint.hpp"
 
 #ifdef NANOPOKERLIB_IMPLEMENTATION
@@ -49,77 +51,102 @@ template<typename Config>
 typename DouDiZhuGame<Config>::Endpoint::BeliefStepResult
 DouDiZhuGame<Config>::Endpoint::expand_belief_prefix_str(const std::string& infoset_str, const std::string& belief_str) {
     using Game = DouDiZhuGame<Config>;
-    // Reconstruct once to validate infoset semantics/replay legality before belief decoding.
-    (void)reconstruct_state_from_infoset(infoset_str);
-    const ParsedInput parsed = parse(infoset_str);
-    const auto played = compute_played_counts(parsed.actions);
+    struct InfosetBeliefCtx {
+        int view_player_id{0};
+        HandCounts unseen_counts{};
+        std::vector<int> canonical_rank_rows;
+        std::array<int, Game::NUM_PLAYERS> expected_current_sizes{};
+        HandCounts landlord_min_current{};
+    };
+    // Pure deterministic cache keyed by exact infoset_str: eliminates 37xB redundant full-game replays per Yomi batch.
+    thread_local std::unordered_map<std::string, InfosetBeliefCtx> ctx_cache;
+    const InfosetBeliefCtx* ctx_ptr = nullptr;
+    auto it_cache = ctx_cache.find(infoset_str);
+    if (it_cache != ctx_cache.end()) {
+        ctx_ptr = &it_cache->second;
+    } else {
+        // Reconstruct once to validate infoset semantics/replay legality before belief decoding.
+        (void)reconstruct_state_from_infoset(infoset_str);
+        const ParsedInput parsed = parse(infoset_str);
+        const auto played = compute_played_counts(parsed.actions);
 
-    HandCounts viewer_current = parsed.view_private_counts;
-    if (parsed.view_player_id == 0) {
-        for (int r = 0; r < Game::NUM_RANKS; ++r) {
-            viewer_current[r] += parsed.landlord_public_counts[r];
-        }
-    }
-    for (int r = 0; r < Game::NUM_RANKS; ++r) {
-        viewer_current[r] -= played[parsed.view_player_id][r];
-        if (viewer_current[r] < 0) {
-            throw std::runtime_error("expand_belief_prefix_str: viewer current hand counts became negative.");
-        }
-    }
-
-    HandCounts full_deck{};
-    for (int r = 0; r < Game::NORMAL_RANKS; ++r)
-        full_deck[r] = 4;
-    for (int r = Game::NORMAL_RANKS; r < Game::NUM_RANKS; ++r)
-        full_deck[r] = 1;
-
-    HandCounts played_total{};
-    for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
-        for (int r = 0; r < Game::NUM_RANKS; ++r) {
-            played_total[r] += played[p][r];
-        }
-    }
-
-    HandCounts unseen_counts{};
-    int unseen_total = 0;
-    for (int r = 0; r < Game::NUM_RANKS; ++r) {
-        unseen_counts[r] = full_deck[r] - viewer_current[r] - played_total[r];
-        if (unseen_counts[r] < 0) {
-            throw std::runtime_error("expand_belief_prefix_str: unseen opponent card counts became negative.");
-        }
-        unseen_total += unseen_counts[r];
-    }
-
-    std::vector<int> canonical_rank_rows;
-    canonical_rank_rows.reserve(static_cast<size_t>(unseen_total));
-    for (int rank = Game::NUM_RANKS - 1; rank >= 0; --rank) {
-        const int copies = unseen_counts[rank];
-        for (int i = 0; i < copies; ++i) {
-            canonical_rank_rows.push_back(rank);
-        }
-    }
-
-    std::array<int, Game::NUM_PLAYERS> expected_current_sizes{};
-    expected_current_sizes.fill(0);
-    for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
-        const int expected = expected_cards_for_player(p) - count_cards(played[p]);
-        if (expected < 0) {
-            throw std::runtime_error("expand_belief_prefix_str: expected current hand size became negative.");
-        }
-        expected_current_sizes[p] = expected;
-    }
-
-    HandCounts landlord_min_current{};
-    if (parsed.view_player_id != 0) {
-        for (int r = 0; r < Game::NUM_RANKS; ++r) {
-            landlord_min_current[r] = std::max(0, parsed.landlord_public_counts[r] - played[0][r]);
-            if (landlord_min_current[r] > unseen_counts[r]) {
-                throw std::runtime_error(
-                    "expand_belief_prefix_str: infoset/history/public cards imply impossible landlord ownership for a rank."
-                );
+        HandCounts viewer_current = parsed.view_private_counts;
+        if (parsed.view_player_id == 0) {
+            for (int r = 0; r < Game::NUM_RANKS; ++r) {
+                viewer_current[r] += parsed.landlord_public_counts[r];
             }
         }
+        for (int r = 0; r < Game::NUM_RANKS; ++r) {
+            viewer_current[r] -= played[parsed.view_player_id][r];
+            if (viewer_current[r] < 0) {
+                throw std::runtime_error("expand_belief_prefix_str: viewer current hand counts became negative.");
+            }
+        }
+
+        HandCounts full_deck{};
+        for (int r = 0; r < Game::NORMAL_RANKS; ++r)
+            full_deck[r] = 4;
+        for (int r = Game::NORMAL_RANKS; r < Game::NUM_RANKS; ++r)
+            full_deck[r] = 1;
+
+        HandCounts played_total{};
+        for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
+            for (int r = 0; r < Game::NUM_RANKS; ++r) {
+                played_total[r] += played[p][r];
+            }
+        }
+
+        InfosetBeliefCtx built{};
+        built.view_player_id = parsed.view_player_id;
+        int unseen_total = 0;
+        for (int r = 0; r < Game::NUM_RANKS; ++r) {
+            built.unseen_counts[r] = full_deck[r] - viewer_current[r] - played_total[r];
+            if (built.unseen_counts[r] < 0) {
+                throw std::runtime_error("expand_belief_prefix_str: unseen opponent card counts became negative.");
+            }
+            unseen_total += built.unseen_counts[r];
+        }
+
+        built.canonical_rank_rows.reserve(static_cast<size_t>(unseen_total));
+        for (int rank = Game::NUM_RANKS - 1; rank >= 0; --rank) {
+            const int copies = built.unseen_counts[rank];
+            for (int i = 0; i < copies; ++i) {
+                built.canonical_rank_rows.push_back(rank);
+            }
+        }
+
+        built.expected_current_sizes.fill(0);
+        for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
+            const int expected = expected_cards_for_player(p) - count_cards(played[p]);
+            if (expected < 0) {
+                throw std::runtime_error("expand_belief_prefix_str: expected current hand size became negative.");
+            }
+            built.expected_current_sizes[p] = expected;
+        }
+
+        if (built.view_player_id != 0) {
+            for (int r = 0; r < Game::NUM_RANKS; ++r) {
+                built.landlord_min_current[r] = std::max(0, parsed.landlord_public_counts[r] - played[0][r]);
+                if (built.landlord_min_current[r] > built.unseen_counts[r]) {
+                    throw std::runtime_error(
+                        "expand_belief_prefix_str: infoset/history/public cards imply impossible landlord ownership for a rank."
+                    );
+                }
+            }
+        }
+
+        if (ctx_cache.size() >= 128) {
+            ctx_cache.clear();
+        }
+        auto [ins_it, _ok] = ctx_cache.emplace(infoset_str, std::move(built));
+        ctx_ptr = &ins_it->second;
     }
+
+    const int view_player_id = ctx_ptr->view_player_id;
+    const HandCounts& unseen_counts = ctx_ptr->unseen_counts;
+    const std::vector<int>& canonical_rank_rows = ctx_ptr->canonical_rank_rows;
+    const std::array<int, Game::NUM_PLAYERS>& expected_current_sizes = ctx_ptr->expected_current_sizes;
+    const HandCounts& landlord_min_current = ctx_ptr->landlord_min_current;
 
     std::vector<std::pair<int, int>> prefix_rows;
     prefix_rows.reserve(Game::MAX_BELIEF_ROWS);
@@ -128,7 +155,7 @@ DouDiZhuGame<Config>::Endpoint::expand_belief_prefix_str(const std::string& info
     std::array<int, Game::NUM_PLAYERS> assigned_by_owner{};
     assigned_by_owner.fill(0);
     const auto landlord_remaining_feasible_after = [&](int extra_owner, int extra_rank) -> bool {
-        if (parsed.view_player_id == 0) {
+        if (view_player_id == 0) {
             return true;
         }
 
@@ -163,7 +190,7 @@ DouDiZhuGame<Config>::Endpoint::expand_belief_prefix_str(const std::string& info
             throw std::runtime_error("belief_str segments must use '<player>+<single_rank>' format.");
         }
         const int owner = parse_player_tag(tagged->tag);
-        if (owner == parsed.view_player_id) {
+        if (owner == view_player_id) {
             throw std::runtime_error("expand_belief_prefix_str: belief_str cannot assign hidden cards to the viewer.");
         }
         auto [counts, order] = parse_cards_with_order(tagged->payload);
@@ -183,7 +210,7 @@ DouDiZhuGame<Config>::Endpoint::expand_belief_prefix_str(const std::string& info
         if (owner == 0) {
             assigned_landlord_ranks[rank] += 1;
         }
-        if (parsed.view_player_id != 0) {
+        if (view_player_id != 0) {
             const int remaining_of_rank = unseen_counts[rank] - assigned_ranks[rank];
             if (assigned_landlord_ranks[rank] + remaining_of_rank < landlord_min_current[rank]) {
                 throw std::runtime_error(
@@ -228,10 +255,10 @@ DouDiZhuGame<Config>::Endpoint::expand_belief_prefix_str(const std::string& info
     const int next_rank = canonical_rank_rows[prefix_rows.size()];
     int owner_count = 0;
     for (int owner = 0; owner < Game::NUM_PLAYERS; ++owner) {
-        if (owner == parsed.view_player_id) continue;
+        if (owner == view_player_id) continue;
         const int remaining_owner_capacity = expected_current_sizes[owner] - assigned_by_owner[owner];
         if (remaining_owner_capacity <= 0) continue;
-        if (parsed.view_player_id != 0) {
+        if (view_player_id != 0) {
             const int assigned_next_rank = assigned_ranks[next_rank] + 1;
             const int assigned_landlord_next_rank = assigned_landlord_ranks[next_rank] + (owner == 0 ? 1 : 0);
             const int remaining_next_rank = unseen_counts[next_rank] - assigned_next_rank;
@@ -396,7 +423,11 @@ std::string DouDiZhuGame<Config>::Endpoint::determinize_history_str(const std::s
         const std::string payload = action.is_pass ? "PASS" : counts_to_cards(action.counts);
         segments.push_back(player_tag(action.player_id) + "-" + payload);
     }
-    return semantic_string::join_segments(segments);
+    const std::string raw_history = semantic_string::join_segments(segments);
+    // Canonicalize committed action strings (e.g. trio+kicker 'AAAK' vs rank-sorted 'KAAA')
+    // via reconstruct_env so live_history_tracker_.advance() matches unconditionally.
+    auto [rebuilt_state, _rebuilt_step] = reconstruct_env(raw_history, "", 0);
+    return rebuilt_state.live_history_tracker_.live_history_str;
 }
 
 template<typename Config>

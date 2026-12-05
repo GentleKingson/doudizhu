@@ -137,6 +137,62 @@ inline void init_doudizhu_bindings(py::module_& m_doudizhu, const char* docstrin
         "Batch version of parse_infoset_str with per-infoset pending_action prefixes."
     );
     m_doudizhu.def(
+        "parse_history_str",
+        [](const std::string& history_str, const std::string& pending_action) {
+            return Game::Endpoint::parse_history_str(history_str, pending_action);
+        },
+        py::arg("history_str"), py::arg("pending_action") = std::string(),
+        "Reconstruct an exact 3-player History from a canonical determinized history string."
+    );
+    m_doudizhu.def(
+        "parse_history_strs",
+        [](const std::vector<std::string>& history_strs, const std::vector<std::string>& pending_actions) {
+            return Game::Endpoint::parse_history_strs(history_strs, pending_actions);
+        },
+        py::arg("history_strs"), py::arg("pending_actions") = std::vector<std::string>(),
+        "Batch version of parse_history_str with optional per-history pending_action prefixes."
+    );
+    m_doudizhu.def(
+        "solve_endgame_histories",
+        [](const std::vector<std::string>& history_strs,
+           const std::string& pending_action,
+           double win_reward_weight,
+           std::int64_t max_nodes,
+           int max_depth,
+           int num_threads) {
+            std::vector<typename Game::Endpoint::EndgameSolveItem> items;
+            {
+                py::gil_scoped_release release;
+                items = Game::Endpoint::solve_endgame_histories(
+                    history_strs,
+                    pending_action,
+                    win_reward_weight,
+                    max_nodes,
+                    max_depth,
+                    num_threads
+                );
+            }
+            py::list out;
+            for (const auto& item : items) {
+                py::dict d;
+                d["action_strs"] = item.action_strs;
+                d["action_values"] = item.action_values;
+                d["solved"] = item.solved;
+                d["nodes"] = item.nodes;
+                d["root_player"] = item.root_player;
+                out.append(std::move(d));
+            }
+            return out;
+        },
+        py::arg("history_strs"),
+        py::arg("pending_action") = std::string(),
+        py::arg("win_reward_weight") = 0.5,
+        py::arg("max_nodes") = 150000,
+        py::arg("max_depth") = 64,
+        py::arg("num_threads") = 4,
+        "Exact two-team zero-sum alpha-beta endgame solver across determinized DouDiZhu histories."
+    );
+    m_doudizhu.def(
         "expand_belief_prefix_str",
         [](const std::string& infoset_str, const std::string& belief_str) {
             const auto step = Game::Endpoint::expand_belief_prefix_str(infoset_str, belief_str);

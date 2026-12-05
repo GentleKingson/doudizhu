@@ -100,6 +100,171 @@ HistoryBatch<Game> parse_infoset_strs(const std::vector<std::string>& infoset_st
 }
 
 template<typename Config>
+History<DouDiZhuGame<Config>>
+DouDiZhuGame<Config>::Endpoint::parse_history_str(const std::string& history_str, const std::string& pending_action) {
+    using Game = DouDiZhuGame<Config>;
+    const std::vector<std::string> segments = semantic_string::split_segments(history_str);
+    if (segments.size() < static_cast<size_t>(Game::NUM_PLAYERS + 1)) {
+        throw std::runtime_error(
+            "History string must start with "
+            + std::to_string(Game::NUM_PLAYERS)
+            + " '<player>+<private_cards>' segments followed by 'L+<landlord_public>'."
+        );
+    }
+
+    std::array<HandCounts, Game::NUM_PLAYERS> private_hands{};
+    std::array<std::vector<int>, Game::NUM_PLAYERS> private_orders{};
+    std::array<bool, Game::NUM_PLAYERS> seen_private{};
+    seen_private.fill(false);
+
+    for (int idx = 0; idx < Game::NUM_PLAYERS; ++idx) {
+        const auto tagged = semantic_string::try_parse_tagged_segment(segments[static_cast<size_t>(idx)]);
+        if (!tagged.has_value() || tagged->op != '+') {
+            throw std::runtime_error("History string must start with '<player>+<private_cards>' segments.");
+        }
+        const int player = parse_player_tag(tagged->tag);
+        if (player < 0 || player >= Game::NUM_PLAYERS || seen_private[player]) {
+            throw std::runtime_error("History string has invalid or duplicate private-hand player tag.");
+        }
+        auto [counts, order] = parse_cards_with_order(tagged->payload);
+        if (count_cards(counts) != Game::BASE_HAND_CARDS) {
+            throw std::runtime_error("History string private-hand segment card count mismatch.");
+        }
+        private_hands[player] = counts;
+        private_orders[player] = std::move(order);
+        seen_private[player] = true;
+    }
+
+    const auto public_tagged = semantic_string::try_parse_tagged_segment(segments[static_cast<size_t>(Game::NUM_PLAYERS)]);
+    if (!public_tagged.has_value() || public_tagged->op != '+' || parse_player_tag(public_tagged->tag) != 0) {
+        throw std::runtime_error("History string must include landlord public-card segment 'L+<cards>' after private heads.");
+    }
+    auto [landlord_public_counts, landlord_public_order] = parse_cards_with_order(public_tagged->payload);
+    if (count_cards(landlord_public_counts) != Game::NUM_PUBLIC_LANDLORD_CARDS) {
+        throw std::runtime_error("Landlord public-card segment card count mismatch.");
+    }
+
+    ParsedInput replay_input;
+    replay_input.view_player_id = 0;
+    replay_input.view_private_counts = private_hands[0];
+    replay_input.view_private_order = private_orders[0];
+    replay_input.has_view_private = true;
+    replay_input.landlord_public_counts = landlord_public_counts;
+    replay_input.landlord_public_order = std::move(landlord_public_order);
+    replay_input.has_landlord_public = true;
+    replay_input.actions.clear();
+
+    for (size_t idx = static_cast<size_t>(Game::NUM_PLAYERS + 1); idx < segments.size(); ++idx) {
+        const auto tagged = semantic_string::try_parse_tagged_segment(segments[idx]);
+        if (!tagged.has_value() || tagged->op != '-') {
+            throw std::runtime_error("History string action suffix must use '<player>-<move>' segments.");
+        }
+        ParsedAction action;
+        action.player_id = parse_player_tag(tagged->tag);
+        const std::string payload = semantic_string::normalize_compact_upper(tagged->payload);
+        if (payload.empty() || payload == "PASS") {
+            action.is_pass = true;
+        } else {
+            action.counts = parse_cards(tagged->payload);
+        }
+        replay_input.actions.push_back(std::move(action));
+    }
+
+    std::array<HandCounts, Game::NUM_PLAYERS> initial_hands{};
+    for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
+        initial_hands[p] = private_hands[p];
+    }
+    for (int r = 0; r < Game::NUM_RANKS; ++r) {
+        initial_hands[0][r] += landlord_public_counts[r];
+    }
+
+    HandCounts deck{};
+    for (int r = 0; r < Game::NORMAL_RANKS; ++r)
+        deck[r] = 4;
+    for (int r = Game::NORMAL_RANKS; r < Game::NUM_RANKS; ++r)
+        deck[r] = 1;
+    for (int p = 0; p < Game::NUM_PLAYERS; ++p) {
+        for (int r = 0; r < Game::NUM_RANKS; ++r) {
+            deck[r] -= initial_hands[p][r];
+            if (deck[r] < 0) {
+                throw std::runtime_error("History string hand assignments exceed deck card counts.");
+            }
+        }
+    }
+    if (count_cards(deck) != 0) {
+        throw std::runtime_error("History string hand assignments do not consume the full deck.");
+    }
+
+    Endpoint state;
+    seed_state_with_hands(state, replay_input, initial_hands);
+
+    std::vector<StepResult<Game>> history_steps;
+    std::vector<std::vector<int>> action_taken_tokens;
+    Observation<Game> init_obs;
+    for (auto& tok_vec : init_obs.tokens) {
+        tok_vec = {Game::Token::INIT_TOKEN};
+    }
+    init_obs.channels = state.build_channels();
+    std::array<float, Game::NUM_PLAYERS> zero_rewards{};
+    history_steps.push_back(
+        StepResult<Game>{zero_rewards, false, init_obs, state.player_, {ActionProto<Game>{{}, 1.f, false}}}
+    );
+    auto apply_and_record = [&](std::vector<int> tokens) {
+        history_steps.push_back(state.step(Action<Game>{tokens}));
+        action_taken_tokens.push_back(std::move(tokens));
+    };
+
+    const int num_deal_steps = Game::BASE_HAND_CARDS + Game::NUM_PUBLIC_LANDLORD_CARDS;
+    for (int t = 0; t < num_deal_steps; ++t) {
+        apply_and_record({});
+    }
+    apply_and_record({});
+
+    for (size_t act_idx = 0; act_idx < replay_input.actions.size(); ++act_idx) {
+        const auto& act = replay_input.actions[act_idx];
+        if (state.player_ != act.player_id) { throw std::runtime_error("Action order mismatch while replaying history."); }
+        const Sequence* seq_match = match_sequence(state, act);
+        if (seq_match == nullptr) { throw std::runtime_error("No legal sequence matches action for player " + std::to_string(act.player_id)); }
+        const Sequence seq_copy = *seq_match;
+        for (size_t step_idx = 0; step_idx < seq_copy.steps.size(); ++step_idx) {
+            apply_and_record(seq_copy.steps[step_idx].tokens);
+        }
+    }
+
+    std::vector<std::vector<int>> pending_tokens = resolve_pending_actions(state, pending_action);
+    for (const auto& tok : pending_tokens) {
+        apply_and_record(tok);
+    }
+
+    const std::vector<std::string> last_available_action_strs =
+        available_action_strings(state, history_steps.back().available_actions);
+    action_taken_tokens.push_back({});
+    return History<Game>::from_inference_steps(
+        std::move(history_steps),
+        std::move(action_taken_tokens),
+        std::move(last_available_action_strs)
+    );
+}
+
+template<typename Config>
+HistoryBatch<DouDiZhuGame<Config>> DouDiZhuGame<Config>::Endpoint::parse_history_strs(
+    const std::vector<std::string>& history_strs, const std::vector<std::string>& pending_actions
+) {
+    using Game = DouDiZhuGame<Config>;
+    if (!pending_actions.empty() && pending_actions.size() != history_strs.size()) {
+        throw std::runtime_error("pending_actions must match the number of history_strs.");
+    }
+    std::vector<History<Game>> histories;
+    histories.reserve(history_strs.size());
+    const std::string empty;
+    for (size_t i = 0; i < history_strs.size(); ++i) {
+        const std::string& pending = pending_actions.empty() ? empty : pending_actions[i];
+        histories.push_back(parse_history_str(history_strs[i], pending));
+    }
+    return HistoryBatch<Game>(std::move(histories));
+}
+
+template<typename Config>
 std::pair<DouDiZhuGame<Config>, StepResult<DouDiZhuGame<Config>>> DouDiZhuGame<Config>::Endpoint::reconstruct_env(
     const std::string& history_str,
     const std::string& pending_action,
