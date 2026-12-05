@@ -17,11 +17,65 @@ from kagami.core.types import (
     policy_action_prob_batch_from_rows,
     policy_action_prob_row_from_batch,
 )
-from marvel.device import resolve_device
+from marvel.device import autocast_context, is_tpu_device, resolve_device
 from marvel.model import Agent
 from marvel.model.tensordict import TensorDict
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
 from marvel.runtime.rollout_conversion import history_batch_to_rollout
+
+
+_MARVEL_TPU_B_BUCKETS = (1, 16, 64)
+_MARVEL_TPU_T_BUCKETS = (48, 96, 177)
+
+
+def _next_marvel_bucket(val: int, buckets: tuple[int, ...]) -> int:
+    for b in buckets:
+        if val <= b:
+            return b
+    return val
+
+
+def _pad_agent_rollout_for_tpu(
+    rollout: TensorDict,
+    *,
+    pad_token: int,
+    target_b: int,
+    target_t: int,
+) -> TensorDict:
+    cur_b = int(rollout.batch_size[0])
+    cur_t = int(rollout["player_ids"].shape[1])
+    if cur_b == target_b and cur_t == target_t:
+        return rollout
+    dev = rollout["player_ids"].device
+    out: dict[str, torch.Tensor] = {}
+    for key, val in rollout.items():
+        t = val
+        if t.ndim >= 2 and key != "num_steps" and target_t > cur_t:
+            if key in {"obs_tokens", "avail_tokens"}:
+                fill = int(pad_token)
+            elif key == "player_ids":
+                fill = -1
+            else:
+                fill = 0
+            t = torch.cat(
+                [t, torch.full((t.shape[0], target_t - cur_t, *t.shape[2:]), fill, dtype = t.dtype, device = dev)],
+                dim = 1,
+            )
+        if target_b > cur_b:
+            if key == "num_steps":
+                fill = 1
+            elif key in {"obs_tokens", "avail_tokens"}:
+                fill = int(pad_token)
+            elif key == "player_ids":
+                fill = -1
+            else:
+                fill = 0
+            t = torch.cat(
+                [t, torch.full((target_b - cur_b, *t.shape[1:]), fill, dtype = t.dtype, device = dev)],
+                dim = 0,
+            )
+        out[key] = t
+    return TensorDict(out, batch_size = [target_b], device = dev)
 
 
 @dataclass(frozen = True)
@@ -43,16 +97,22 @@ class MarvelModel(PolicyModel):
         *,
         checkpoint: str | Path | None = None,
         device: str | "torch.device" = "cuda",
+        amp_dtype: str | "torch.dtype" | None = None,
+        max_eval_batch_size: int = 128,
         _agent: Any | None = None,
         _game: Any | None = None,
         _device: "torch.device" | None = None,
     ) -> None:
+        self._amp_dtype = amp_dtype
+        self._max_eval_batch_size = max(1, int(max_eval_batch_size))
         if checkpoint is None:
             if _agent is None or _game is None or _device is None:
                 raise ValueError("MarvelModel requires checkpoint=... or internal bound components.")
             self._agent = _agent
             self._game = _game
             self._device = _device
+            self._on_tpu = is_tpu_device(_device)
+            self._agent_call: Any = _agent
             return
         if _agent is not None or _game is not None or _device is not None:
             raise ValueError("checkpoint cannot be combined with internal bound-component overrides.")
@@ -76,6 +136,15 @@ class MarvelModel(PolicyModel):
         self._agent = agent
         self._game = train_cfg.game
         self._device = device_obj
+        self._on_tpu = is_tpu_device(device_obj)
+        if hasattr(self._agent, "refresh_action_vocab_cache"):
+            with torch.inference_mode():
+                self._agent.refresh_action_vocab_cache()
+        self._agent_call = (
+            torch.compile(self._agent, backend = "tpu", dynamic = False)
+            if self._on_tpu
+            else self._agent
+        )
 
     def evaluate(self, *, infoset_str: str, pending_action: str) -> PolicyEval:
         results = self.evaluate_batch(
@@ -153,19 +222,55 @@ class MarvelModel(PolicyModel):
         pending_list = [str(pending_action) for pending_action in pending_actions]
         batch = self._game.parse_infoset_strs(state_strings, pending_list)
         infosets = list(batch)
+        on_tpu = bool(getattr(self, "_on_tpu", False))
+        rollout_dev = torch.device("cpu") if on_tpu else self._device
         rollout, num_steps_np, player_ids_np, is_commit_np, _avail_weights_np = history_batch_to_rollout(
             history_batch = batch,
-            device = self._device,
+            device = rollout_dev,
             pad_token_id = int(self._game.PAD_TOKEN),
             prefix_mode = "ignore",
         )
         batch_size = len(infosets)
-        num_steps_t = torch.as_tensor(num_steps_np, dtype = torch.long, device = self._device)
+        num_steps_t = torch.as_tensor(num_steps_np, dtype = torch.long, device = rollout_dev)
         if batch_size != int(num_steps_t.shape[0]):
             raise RuntimeError("parse_infoset_strs returned inconsistent history rows.")
 
-        with torch.inference_mode():
-            probs = self._agent(rollout = rollout, use_cache = False).avail_probs
+        with torch.inference_mode(), autocast_context(self._device, amp_dtype = getattr(self, "_amp_dtype", None)):
+            if on_tpu:
+                cur_t = int(rollout["player_ids"].shape[1])
+                target_t = _next_marvel_bucket(cur_t, _MARVEL_TPU_T_BUCKETS)
+                max_chunk_b = _MARVEL_TPU_B_BUCKETS[-1]
+                pad_tok = int(self._game.PAD_TOKEN)
+                parts = []
+                for start in range(0, batch_size, max_chunk_b):
+                    end = min(start + max_chunk_b, batch_size)
+                    sub = rollout[start:end] if (start > 0 or end < batch_size) else rollout
+                    sub_b = end - start
+                    target_b = _next_marvel_bucket(sub_b, _MARVEL_TPU_B_BUCKETS)
+                    padded_cpu = _pad_agent_rollout_for_tpu(
+                        sub,
+                        pad_token = pad_tok,
+                        target_b = target_b,
+                        target_t = target_t,
+                    )
+                    padded_tpu = TensorDict(
+                        {k: v.to(self._device) for k, v in padded_cpu.items()},
+                        batch_size = [target_b],
+                        device = self._device,
+                    )
+                    p_sub = self._agent_call(rollout = padded_tpu, use_cache = False).avail_probs
+                    parts.append(p_sub.float().detach().cpu()[:sub_b, :cur_t])
+                probs = torch.cat(parts, dim = 0) if len(parts) > 1 else parts[0]
+            else:
+                max_chunk_b = max(1, int(getattr(self, "_max_eval_batch_size", 512)))
+                if batch_size > max_chunk_b:
+                    parts = []
+                    for start in range(0, batch_size, max_chunk_b):
+                        end = min(start + max_chunk_b, batch_size)
+                        parts.append(self._agent(rollout = rollout[start:end], use_cache = False).avail_probs)
+                    probs = torch.cat(parts, dim = 0)
+                else:
+                    probs = self._agent(rollout = rollout, use_cache = False).avail_probs
 
         device = probs.device
         num_steps_t = num_steps_t.to(device = device)

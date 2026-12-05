@@ -90,6 +90,59 @@ class PendingPolicyQueryService:
             logits = logits,
         )
 
+    def evaluate_pending_policies_batch(
+        self,
+        *,
+        infoset_strs: Sequence[str],
+        pending_actions: Sequence[str],
+    ) -> list[tuple[PendingPolicyEval, int]]:
+        """Batched version of :meth:`evaluate_pending_policy`, also returning each root ``player_id``."""
+        infs = [str(s) for s in infoset_strs]
+        pends = [str(p) for p in pending_actions]
+        if len(infs) != len(pends):
+            raise ValueError("infoset_strs and pending_actions must have the same length.")
+        if not infs:
+            return []
+        eval_rows = self._policy_model.evaluate_batch(
+            infoset_strs = infs,
+            pending_actions = pends,
+        )
+        if len(eval_rows) != len(infs):
+            raise RuntimeError(f"Expected {len(infs)} pending-policy evaluations, got {len(eval_rows)}.")
+        results: list[tuple[PendingPolicyEval, int]] = []
+        for idx, (inf_s, pend_s, eval_row) in enumerate(zip(infs, pends, eval_rows, strict = False)):
+            action_strs, is_commit, logits = validate_policy_eval_row(eval_row)
+            decoded = self._game.parse_infoset_str(inf_s, pend_s)
+            root_pid = int(np.asarray(decoded.player_ids, dtype = np.int64)[-1])
+            decoded_strs_full = [str(action).strip() for action in decoded.last_available_action_strs]
+            decoded_commit_full = [bool(flag) for flag in decoded.last_available_actions.is_commit]
+            decoded_tokens_full = np.asarray(decoded.last_available_actions.tokens, dtype = np.int64)
+            decoded_weights_full = np.asarray(decoded.last_available_actions.weights, dtype = np.float64)
+            valid_indices = [i for i, weight in enumerate(decoded_weights_full.tolist()) if float(weight) > 0.0]
+            decoded_strs = [decoded_strs_full[i] for i in valid_indices]
+            decoded_commit = [decoded_commit_full[i] for i in valid_indices]
+            decoded_tokens = decoded_tokens_full[valid_indices]
+            if len(decoded_strs) != len(action_strs):
+                raise RuntimeError(
+                    f"Batch row {idx}: parse_infoset_str valid action count mismatch: "
+                    f"decoded={len(decoded_strs)} eval={len(action_strs)}."
+                )
+            for r_i, (e_s, e_c, d_s, d_c) in enumerate(zip(action_strs, is_commit, decoded_strs, decoded_commit, strict = False)):
+                if str(e_s) != str(d_s) or bool(e_c) != bool(d_c):
+                    raise RuntimeError(
+                        f"Batch row {idx} action {r_i} mismatch: eval=({e_s!r},{e_c}) decoded=({d_s!r},{d_c})."
+                    )
+            results.append((
+                PendingPolicyEval(
+                    action_strs = action_strs,
+                    is_commit = is_commit,
+                    action_token_rows = decoded_tokens,
+                    logits = logits,
+                ),
+                root_pid,
+            ))
+        return results
+
     def sample_committed_actions_batch(
         self,
         *,

@@ -129,20 +129,27 @@ def prefill_sampler_rollout_buffer_from_history_strs(
     history_rows = [str(item) for item in history_strs]
     pending = str(pending_action)
     parse_history_strs = getattr(game, "parse_history_strs", None)
-    if callable(parse_history_strs) and not pending:
-        history_batch = parse_history_strs(history_rows)
-        rollout_prefix, num_steps_np, _player_ids_np, _is_commit_np, _avail_weights_np = history_batch_to_rollout(
-            history_batch = history_batch,
-            device = sampler.device,
-            pad_token_id = int(game.PAD_TOKEN),
-            prefix_mode = "from_action_taken",
-        )
-        _write_rollout_prefix_excluding_current_state(
-            sampler = sampler,
-            rollout_prefix = rollout_prefix,
-            num_steps_np = num_steps_np,
-        )
-        return
+    if callable(parse_history_strs):
+        try:
+            if pending:
+                history_batch = parse_history_strs(history_rows, [pending] * len(history_rows))
+            else:
+                history_batch = parse_history_strs(history_rows)
+            rollout_prefix, num_steps_np, _player_ids_np, _is_commit_np, _avail_weights_np = history_batch_to_rollout(
+                history_batch = history_batch,
+                device = sampler.device,
+                pad_token_id = int(game.PAD_TOKEN),
+                prefix_mode = "from_action_taken",
+            )
+            _write_rollout_prefix_excluding_current_state(
+                sampler = sampler,
+                rollout_prefix = rollout_prefix,
+                num_steps_np = num_steps_np,
+            )
+            return
+        except TypeError:
+            # Legacy 1-arg parse_history_strs signature when pending is non-empty: fall through below.
+            pass
 
     infoset_str_from_history_strs = getattr(game, "infoset_str_from_history_strs", None)
     if not callable(infoset_str_from_history_strs):

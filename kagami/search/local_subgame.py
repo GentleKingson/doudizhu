@@ -22,6 +22,7 @@ from kagami.search.routines import (
     validate_search_floor,
 )
 from kagami.search.update_equivalent import PendingPolicyAction, UpdateEquivalentSearchEngine
+from kagami.search.utility import shape_doudizhu_utility
 
 
 ActionValueEstimatorFactory = Callable[..., ActionValueEstimator]
@@ -436,6 +437,7 @@ class _SampledSubgameBuilder:
         root_player_id: int,
         max_query_depth: int,
         seed: int,
+        win_reward_weight: float = 0.0,
     ) -> None:
         self._game = game
         self._policy_query_service = policy_query_service
@@ -443,6 +445,7 @@ class _SampledSubgameBuilder:
         self._root_player_id = int(root_player_id)
         self._max_query_depth = int(max_query_depth)
         self._seed = int(seed)
+        self._win_reward_weight = float(win_reward_weight)
         if self._max_query_depth <= 0:
             raise ValueError("max_query_depth must be positive.")
 
@@ -514,8 +517,11 @@ class _SampledSubgameBuilder:
             return
         next_history, terminal, rewards, next_player_id = step_result
         if bool(terminal):
-            edge.terminal_values.append(np.asarray(rewards, dtype = np.float64))
-            tree.record_value_width(np.asarray(rewards, dtype = np.float64))
+            rew_arr = np.asarray(rewards, dtype = np.float64)
+            if self._win_reward_weight > 0.0 and rew_arr.ndim == 1 and int(rew_arr.shape[0]) == 3:
+                rew_arr = shape_doudizhu_utility(rew_arr, win_reward_weight = self._win_reward_weight)
+            edge.terminal_values.append(rew_arr)
+            tree.record_value_width(rew_arr)
             return
         if int(next_player_id) < 0:
             return
@@ -696,6 +702,10 @@ class LocalSubgameSearchEngine:
         action_temp: float = 0.0,
         seed: int = 0,
         max_query_depth: int = 2,
+        win_reward_weight: float = 0.0,
+        symmetric_mode: bool = False,
+        max_actions: int = 6,
+        top_p: float = 0.98,
     ) -> None:
         self._game = game
         self._policy_model = policy_model
@@ -717,6 +727,10 @@ class LocalSubgameSearchEngine:
         self._action_temp = float(action_temp)
         self._seed = int(seed)
         self._max_query_depth = int(max_query_depth)
+        self._win_reward_weight = float(win_reward_weight)
+        self._symmetric_mode = bool(symmetric_mode)
+        self._max_actions = int(max_actions)
+        self._top_p = float(top_p)
         self._last_budget_snapshots: tuple[LocalSearchSnapshot, ...] = ()
 
         validate_search_budget(self._search_budget)
@@ -762,6 +776,33 @@ class LocalSubgameSearchEngine:
 
         normalized_pending = str(pending_action).strip()
         root_seed = UpdateEquivalentSearchEngine.mix_seed(self._seed, str(infoset_str), normalized_pending)
+
+        if self._symmetric_mode and self._critic_model is not None:
+            from kagami.search.symmetric_lookahead import SymmetricCriticLookaheadEngine
+
+            sym_engine = SymmetricCriticLookaheadEngine(
+                game = self._game,
+                policy_model = self._policy_model,
+                belief_model = self._belief_model,
+                critic_model = self._critic_model,
+                device = self._critic_device,
+                policy_query_service = self._policy_query_service,
+                num_particles = int(self._search_budget),
+                max_actions = int(self._max_actions),
+                top_p = float(self._top_p),
+                lookahead_depth = min(int(self._max_query_depth), 2),
+                search_beta = float(self._search_beta),
+                belief_temp = float(self._belief_temp),
+                child_policy_temp = float(self._search_temp),
+                action_temp = float(self._action_temp),
+                win_reward_weight = float(self._win_reward_weight),
+                seed = int(self._seed),
+            )
+            return sym_engine.compute_policy_action_prob(
+                infoset_str = str(infoset_str),
+                pending_action = normalized_pending,
+            )
+
         belief_samples = self._sample_root_belief_particles(
             infoset_str = str(infoset_str),
             seed = UpdateEquivalentSearchEngine.mix_seed(root_seed, "belief"),
@@ -779,6 +820,7 @@ class LocalSubgameSearchEngine:
                 root_player_id = int(root_player_id),
                 max_query_depth = int(self._max_query_depth),
                 seed = UpdateEquivalentSearchEngine.mix_seed(root_seed, str(budget), "tree"),
+                win_reward_weight = float(self._win_reward_weight),
             )
             tree = builder.build(
                 infoset_str = str(infoset_str),

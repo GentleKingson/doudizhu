@@ -1,4 +1,4 @@
-"""Game-agnostic policy-action value estimation for search rollouts."""
+"""Game-agnostic policy-action value estimation for search rollouts (with CRN support)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,24 @@ from kagami.search.rollout_session import SearchRolloutSession
 
 
 class PolicyActionValueEstimator:
-    """Batched committed-action value estimation via determinized rollouts."""
+    """Batched committed-action value estimation via CRN determinized rollouts."""
 
-    def __init__(self, *, game: Any, policy_model: PolicyModel, rollout_temp: float) -> None:
+    def __init__(
+        self,
+        *,
+        game: Any,
+        policy_model: PolicyModel,
+        rollout_temp: float,
+        win_reward_weight: float = 0.0,
+        rollout_horizon: int | None = None,
+        critic_model: Any | None = None,
+    ) -> None:
         self._game = game
         self._policy_model = policy_model
         self._rollout_temp = float(rollout_temp)
+        self._win_reward_weight = float(win_reward_weight)
+        self._rollout_horizon = None if rollout_horizon is None else int(rollout_horizon)
+        self._critic_model = critic_model
         self._max_horizon = int(resolve_max_game_horizon(self._game))
         if self._max_horizon <= 0:
             raise RuntimeError(f"max_horizon must be positive, got {self._max_horizon}.")
@@ -62,13 +74,17 @@ class PolicyActionValueEstimator:
                 f"len(actions)={len(actions)} token_rows={int(token_rows.shape[0])} len(rollout_counts)={len(counts)}."
             )
 
-        history_pool = [str(item.history_str) for item in belief_samples]
+        history_pool = [
+            str(item) if isinstance(item, str) else str(item.history_str)
+            for item in belief_samples
+        ]
         if not history_pool:
             raise RuntimeError("Update-equivalent value estimation requires at least one belief sample.")
 
         expanded_histories: list[str] = []
         expanded_tokens: list[np.ndarray] = []
         action_indices: list[int] = []
+        particle_ids: list[int] = []
         for action_idx, rollout_count in enumerate(counts):
             if int(rollout_count) <= 0:
                 raise RuntimeError(
@@ -84,14 +100,24 @@ class PolicyActionValueEstimator:
             expanded_histories.extend(selected_histories)
             expanded_tokens.extend([token_rows[action_idx]] * int(rollout_count))
             action_indices.extend([int(action_idx)] * int(rollout_count))
+            # Common Random Numbers (CRN): action k and action j share particle index 0..rollout_count-1
+            particle_ids.extend(range(int(rollout_count)))
 
         session = self._lookup_rollout_session(root_player_id = int(root_player_id))
-        rewards = session.rollout_selected_action_rows(
-            root_history_strs = expanded_histories,
-            pending_action = str(pending_action),
-            action_token_rows = np.asarray(expanded_tokens, dtype = np.int64),
-            seed = int(seed),
-        )
+        rollout_kwargs: dict[str, Any] = {
+            "root_history_strs": expanded_histories,
+            "pending_action": str(pending_action),
+            "action_token_rows": np.asarray(expanded_tokens, dtype = np.int64),
+            "seed": int(seed),
+        }
+        try:
+            rewards = session.rollout_selected_action_rows(
+                **rollout_kwargs,
+                particle_ids = particle_ids,
+            )
+        except TypeError:
+            rewards = session.rollout_selected_action_rows(**rollout_kwargs)
+
         if int(rewards.shape[0]) != len(action_indices):
             raise RuntimeError(
                 "Batched rollout reward shape mismatch during policy action value estimation: "
@@ -126,6 +152,9 @@ class PolicyActionValueEstimator:
             root_player_id = resolved_root_player_id,
             rollout_temp = float(self._rollout_temp),
             max_horizon = int(self._max_horizon),
+            win_reward_weight = float(self._win_reward_weight),
+            rollout_horizon = self._rollout_horizon,
+            critic_model = self._critic_model,
         )
         self._rollout_sessions[resolved_root_player_id] = session
         return session
