@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 from marvel.device import is_tpu_device, parse_amp_dtype
 from marvel.model.base import BaseMarvelModule, ResGatedMLP, _dynamo_disable
+from marvel.model.cache import DynamicCache
 from marvel.model.trainable import TrainableModule
 from marvel.optim.common import MultiOptimizer
 
@@ -213,7 +214,13 @@ class BeliefDecoderConcat(nn.Module):
 
         sample_param = wd_params[0] if wd_params else no_wd_params[0]
         use_tensor_lr = is_tpu_device(sample_param.device)
-        adamw_kwargs = {"capturable": True} if use_tensor_lr else {}
+        on_cuda = sample_param.device.type == "cuda"
+        use_fused = bool(getattr(optimizer, "fused_adamw", True)) and on_cuda and not use_tensor_lr
+        adamw_kwargs: dict[str, object] = {}
+        if use_tensor_lr:
+            adamw_kwargs["capturable"] = True
+        elif use_fused:
+            adamw_kwargs["fused"] = True
 
         def _make_lr() -> float | torch.Tensor:
             if use_tensor_lr:
@@ -369,6 +376,7 @@ class BeliefDecoderConcat(nn.Module):
         candidate_tokens: torch.Tensor,  # [B, S, A, E]
         candidate_valid: torch.Tensor,  # [B, S, A]
         reward_to_go_input_tokens: torch.Tensor | None = None,  # [B, S + 1, E]
+        obs_pos_offset: int | None = None,
     ) -> BeliefTokenOutput:
         if obs_prefix_tokens.ndim != 3:
             raise RuntimeError(
@@ -452,9 +460,22 @@ class BeliefDecoderConcat(nn.Module):
             dim = 1,
         )
 
+        position_ids = None
+        if obs_pos_offset is not None and int(obs_pos_offset) > obs_rows_len:
+            obs_pos = torch.arange(obs_rows_len, dtype = torch.long, device = full_rows.device)
+            tail_len = 1 + decoder_belief_rows_len
+            tail_pos = torch.arange(
+                int(obs_pos_offset),
+                int(obs_pos_offset) + tail_len,
+                dtype = torch.long,
+                device = full_rows.device,
+            )
+            position_ids = torch.cat([obs_pos, tail_pos], dim = 0).unsqueeze(0).expand(batch_size, -1)
+
         hidden = self.decoder(
             inputs_embeds = full_rows,
             attention_mask = attn_mask,
+            position_ids = position_ids,
             use_cache = False,
             return_dict = True,
         ).last_hidden_state
@@ -474,3 +495,83 @@ class BeliefDecoderConcat(nn.Module):
             full_hidden = hidden,
             reward_to_go = reward_to_go,
         )
+
+    def prefill_belief_prefix(
+        self,
+        *,
+        obs_prefix_tokens: torch.Tensor,  # [B, T_obs, L_obs]
+        obs_prefix_mask: torch.Tensor,  # [B, T_obs]
+        state_channels: torch.Tensor,  # [B, C]
+        num_samples: int = 1,
+    ) -> tuple[DynamicCache, torch.Tensor]:
+        """Run one-shot prefill of `[obs_prefix, state_row]` and expand KV cache for `num_samples` particles."""
+        obs_rows = self._pool_rows(self.obs_embed, obs_prefix_tokens)
+        state_row = self.state_mlp(state_channels.to(dtype = torch.float32)).unsqueeze(1)
+        batch_size, obs_rows_len = obs_rows.shape[:2]
+
+        prefix_rows = torch.cat([obs_rows, state_row], dim = 1)
+        seg_obs = torch.zeros((batch_size, obs_rows_len), dtype = torch.long, device = prefix_rows.device)
+        seg_state = torch.ones((batch_size, 1), dtype = torch.long, device = prefix_rows.device)
+        prefix_rows = prefix_rows + self.segment_embed(torch.cat([seg_obs, seg_state], dim = 1))
+
+        prefix_mask = torch.cat(
+            [
+                obs_prefix_mask.to(dtype = torch.long),
+                torch.ones((batch_size, 1), dtype = torch.long, device = prefix_rows.device),
+            ],
+            dim = 1,
+        )
+        out = self.decoder(
+            inputs_embeds = prefix_rows,
+            attention_mask = prefix_mask,
+            past_key_values = DynamicCache(),
+            use_cache = True,
+            return_dict = True,
+        )
+        past_kv = out.past_key_values
+        assert isinstance(past_kv, DynamicCache)
+        k_samples = int(num_samples)
+        if k_samples > 1:
+            expanded_kv = DynamicCache()
+            expanded_kv._seen_tokens = past_kv._seen_tokens
+            expanded_kv.key_cache = [k.repeat_interleave(k_samples, dim = 0) for k in past_kv.key_cache]
+            expanded_kv.value_cache = [v.repeat_interleave(k_samples, dim = 0) for v in past_kv.value_cache]
+            prefix_mask = prefix_mask.repeat_interleave(k_samples, dim = 0)
+            return expanded_kv, prefix_mask
+        return past_kv, prefix_mask
+
+    def decode_belief_step(
+        self,
+        *,
+        belief_input_token_step: torch.Tensor,  # [B, E]
+        candidate_tokens_step: torch.Tensor,  # [B, A, E]
+        candidate_valid_step: torch.Tensor,  # [B, A]
+        past_key_values: DynamicCache,
+        attention_mask: torch.Tensor,  # [B, L_past]
+    ) -> tuple[torch.Tensor, DynamicCache, torch.Tensor]:
+        """Advance autoregressive belief decoding by 1 row using cached prefix/past KVs."""
+        batch_size = int(belief_input_token_step.shape[0])
+        step_row = self._encode_belief_input_rows(belief_input_token_step.unsqueeze(1))
+        seg_belief = torch.full((batch_size, 1), 2, dtype = torch.long, device = step_row.device)
+        step_row = step_row + self.segment_embed(seg_belief)
+
+        next_mask = torch.cat(
+            [attention_mask, torch.ones((batch_size, 1), dtype = attention_mask.dtype, device = step_row.device)],
+            dim = 1,
+        )
+        out = self.decoder(
+            inputs_embeds = step_row,
+            attention_mask = next_mask,
+            past_key_values = past_key_values,
+            use_cache = True,
+            return_dict = True,
+        )
+        belief_hidden_step = out.last_hidden_state  # [B, 1, D]
+        logits = self.score_candidates(
+            belief_hidden = belief_hidden_step,
+            candidate_tokens = candidate_tokens_step.unsqueeze(1),
+            candidate_valid = candidate_valid_step.unsqueeze(1),
+        ).squeeze(1)
+        next_kv = out.past_key_values
+        assert isinstance(next_kv, DynamicCache)
+        return logits, next_kv, next_mask

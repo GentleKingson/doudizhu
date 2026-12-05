@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Callable
 
 import torch
@@ -13,6 +14,7 @@ from yomi.training.loss import masked_belief_candidate_nll, masked_reward_to_go_
 
 _TPU_BATCH_BUCKETS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _TPU_OBS_BUCKETS = (32, 64, 128, 177)
+_TPU_YOMI_MICRO_BATCH = 512
 
 
 def _next_bucket(size: int, buckets: tuple[int, ...]) -> int:
@@ -22,12 +24,20 @@ def _next_bucket(size: int, buckets: tuple[int, ...]) -> int:
     return size
 
 
-def _pad_yomi_batch_for_tpu(batch: TensorDict, *, pad_token: int) -> tuple[TensorDict, torch.Tensor]:
-    """Pad variable-size Yomi batch along B and T_obs to static TPU buckets on CPU."""
+def _pad_yomi_batch_for_tpu(
+    batch: TensorDict,
+    *,
+    pad_token: int,
+    fixed_batch: int | None = None,
+    fixed_obs_len: int | None = None,
+) -> tuple[TensorDict, torch.Tensor]:
+    """Pad variable-size Yomi batch along B and T_obs to static TPU buckets."""
     B = int(batch.batch_size[0])
-    target_B = _next_bucket(B, _TPU_BATCH_BUCKETS)
+    target_B = int(fixed_batch) if fixed_batch is not None else _next_bucket(B, _TPU_BATCH_BUCKETS)
     T_obs = int(batch["obs_prefix_tokens"].shape[1])
-    target_T = _next_bucket(T_obs, _TPU_OBS_BUCKETS)
+    target_T = int(fixed_obs_len) if fixed_obs_len is not None else _next_bucket(T_obs, _TPU_OBS_BUCKETS)
+    if target_B < B or target_T < T_obs:
+        raise ValueError(f"Static pad targets ({target_B}, {target_T}) smaller than batch ({B}, {T_obs}).")
 
     seq_valid = torch.zeros(target_B, dtype = torch.bool, device = batch.device)
     seq_valid[:B] = True
@@ -70,19 +80,65 @@ _MODEL_BATCH_FIELDS = (
 )
 
 
-def _mark_batch_axis_dynamic(tensor: torch.Tensor) -> None:
+def _ddp_sync_context(model: torch.nn.Module, *, should_sync: bool):
+    if should_sync:
+        return nullcontext()
+    no_sync = getattr(model, "no_sync", None)
+    return no_sync() if callable(no_sync) else nullcontext()
+
+
+def _mark_axis_dynamic(tensor: torch.Tensor, dim: int) -> None:
     dynamo = getattr(torch, "_dynamo", None)
     mark_dynamic = getattr(dynamo, "maybe_mark_dynamic", None)
     if mark_dynamic is None:
         mark_dynamic = getattr(dynamo, "mark_dynamic", None)
-    if mark_dynamic is None or tensor.ndim <= 0:
+    if mark_dynamic is None or tensor.ndim <= dim:
         return
-    mark_dynamic(tensor, 0)
+    mark_dynamic(tensor, dim)
+
+
+def _mark_batch_axis_dynamic(tensor: torch.Tensor) -> None:
+    _mark_axis_dynamic(tensor, 0)
 
 
 def _mark_model_batch_axis_dynamic(batch: TensorDict) -> None:
     for key in _MODEL_BATCH_FIELDS:
         _mark_batch_axis_dynamic(batch[key])
+    for seq_key in ("obs_prefix_tokens", "obs_prefix_mask"):
+        if seq_key in batch.keys():
+            _mark_axis_dynamic(batch[seq_key], 1)
+
+
+def _slice_yomi_obs_dynamic(
+    batch: TensorDict,
+    *,
+    align: int = 8,
+    min_len: int = 16,
+) -> TensorDict:
+    """Slice trailing zero-padded obs_prefix steps on CPU/CUDA (100% mathematically equivalent)."""
+    if "obs_prefix_mask" not in batch.keys() or "obs_prefix_tokens" not in batch.keys():
+        return batch
+    obs_mask = batch["obs_prefix_mask"]
+    cur_t = int(obs_mask.shape[1])
+    if cur_t <= min_len:
+        return batch
+    max_len = int(obs_mask.sum(dim = 1).max().item())
+    a = max(1, int(align))
+    target_t = min(cur_t, max(int(min_len), ((max_len + a - 1) // a) * a))
+    if target_t >= cur_t:
+        return batch
+    sliced = {k: v for k, v in batch.items()}
+    sliced["obs_prefix_tokens"] = batch["obs_prefix_tokens"][:, :target_t].contiguous()
+    sliced["obs_prefix_mask"] = obs_mask[:, :target_t].contiguous()
+    return TensorDict(sliced, batch_size = list(batch.batch_size), device = batch.device)
+
+
+def _move_yomi_batch(batch: TensorDict, target_device: torch.device) -> TensorDict:
+    if batch.device == target_device:
+        return batch
+    if target_device.type == "cuda" and batch.device.type == "cpu":
+        return batch.pin_memory().to(target_device, non_blocking = True)
+    return batch.to(target_device)
 
 
 def _build_reward_to_go_input_tokens(
@@ -121,6 +177,7 @@ def _compute_loss_output_from_batch(
     amp_dtype: str | torch.dtype | None = None,
     sequence_valid_mask: torch.Tensor | None = None,
     validate: bool | None = None,
+    obs_pos_offset: int | None = None,
 ) -> dict[str, torch.Tensor | int | None]:
     reward_weight = float(reward_to_go_loss_weight)
     if reward_weight < 0.0:
@@ -128,7 +185,7 @@ def _compute_loss_output_from_batch(
 
     device = batch["obs_prefix_tokens"].device
     on_tpu = is_tpu_device(device)
-    do_validate = (not on_tpu) if validate is None else bool(validate)
+    do_validate = (device.type == "cpu") if validate is None else bool(validate)
     if not on_tpu:
         _mark_model_batch_axis_dynamic(batch)
     reward_to_go_input_tokens = _build_reward_to_go_input_tokens(
@@ -139,15 +196,18 @@ def _compute_loss_output_from_batch(
     if not on_tpu:
         _mark_batch_axis_dynamic(reward_to_go_input_tokens)
     with autocast_context(device, amp_dtype = amp_dtype):
-        out = model(
-            obs_prefix_tokens = batch["obs_prefix_tokens"],
-            obs_prefix_mask = batch["obs_prefix_mask"],
-            state_channels = batch["state_channels"],
-            belief_input_tokens = batch["belief_input_tokens"],
-            candidate_tokens = batch["candidate_tokens"],
-            candidate_valid = batch["candidate_valid"],
-            reward_to_go_input_tokens = reward_to_go_input_tokens,
-        )
+        fwd_kwargs: dict[str, object] = {
+            "obs_prefix_tokens": batch["obs_prefix_tokens"],
+            "obs_prefix_mask": batch["obs_prefix_mask"],
+            "state_channels": batch["state_channels"],
+            "belief_input_tokens": batch["belief_input_tokens"],
+            "candidate_tokens": batch["candidate_tokens"],
+            "candidate_valid": batch["candidate_valid"],
+            "reward_to_go_input_tokens": reward_to_go_input_tokens,
+        }
+        if obs_pos_offset is not None and int(obs_pos_offset) > int(batch["obs_prefix_tokens"].shape[1]):
+            fwd_kwargs["obs_pos_offset"] = int(obs_pos_offset)
+        out = model(**fwd_kwargs)
 
     target_index = batch["belief_target_index"].to(dtype = torch.long)
     if do_validate:
@@ -234,6 +294,34 @@ def _metrics_from_loss_output(loss_out: dict[str, torch.Tensor | int | None]) ->
     return metrics
 
 
+def _iter_tpu_static_chunks(
+    batch: TensorDict,
+    *,
+    pad_token: int,
+    target_device: torch.device,
+    micro_batch: int = _TPU_YOMI_MICRO_BATCH,
+) -> list[tuple[TensorDict, torch.Tensor, int]]:
+    """Split a variable-size batch into uniform static-shape TPU micro-batches."""
+    total_b = int(batch.batch_size[0])
+    t_obs = int(batch["obs_prefix_tokens"].shape[1])
+    target_t = _next_bucket(t_obs, _TPU_OBS_BUCKETS)
+    # Use fixed static micro_batch (default 512) so XLA compiles a single graph regardless of root count.
+    fixed_b = int(micro_batch)
+    chunks: list[tuple[TensorDict, torch.Tensor, int]] = []
+    for start in range(0, total_b, fixed_b):
+        end = min(start + fixed_b, total_b)
+        sub = batch[start:end]
+        sub_n = end - start
+        padded, seq_valid = _pad_yomi_batch_for_tpu(
+            sub,
+            pad_token = int(pad_token),
+            fixed_batch = fixed_b,
+            fixed_obs_len = target_t,
+        )
+        chunks.append((padded.to(target_device), seq_valid.to(target_device), sub_n))
+    return chunks
+
+
 def compute_batch_metrics(
     *,
     model: torch.nn.Module,
@@ -241,30 +329,80 @@ def compute_batch_metrics(
     pad_token: int,
     reward_to_go_loss_weight: float = 1.0,
     amp_dtype: str | torch.dtype | None = None,
+    micro_batch_size: int = 0,
+    dynamic_seq_slice: bool = True,
 ) -> dict[str, float]:
     target_device = next(model.parameters()).device
-    if int(batch.batch_size[0]) <= 0:
+    total_b = int(batch.batch_size[0])
+    if total_b <= 0:
         raise RuntimeError("Training batch is empty.")
-    seq_valid: torch.Tensor | None = None
-    if is_tpu_device(target_device):
-        batch, seq_valid = _pad_yomi_batch_for_tpu(batch, pad_token = int(pad_token))
-        seq_valid = seq_valid.to(target_device)
-    batch = batch.to(target_device)
 
     was_training = bool(model.training)
     model.eval()
-    with torch.inference_mode():
-        loss_out = _compute_loss_output_from_batch(
-            model = model,
-            batch = batch,
-            pad_token = pad_token,
-            reward_to_go_loss_weight = float(reward_to_go_loss_weight),
-            amp_dtype = amp_dtype,
-            sequence_valid_mask = seq_valid,
-        )
-    if was_training:
-        model.train()
-    return _metrics_from_loss_output(loss_out)
+    eval_model = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
+    try:
+        if is_tpu_device(target_device):
+            chunks = _iter_tpu_static_chunks(batch, pad_token = int(pad_token), target_device = target_device)
+            accum: dict[str, float] = {}
+            with torch.inference_mode():
+                for chunk_batch, seq_valid, sub_n in chunks:
+                    loss_out = _compute_loss_output_from_batch(
+                        model = eval_model,
+                        batch = chunk_batch,
+                        pad_token = pad_token,
+                        reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+                        amp_dtype = amp_dtype,
+                        sequence_valid_mask = seq_valid,
+                    )
+                    m = _metrics_from_loss_output(loss_out)
+                    w = float(sub_n) / float(total_b)
+                    for k, v in m.items():
+                        accum[k] = accum.get(k, 0.0) + v * w
+            return accum
+
+        eff_mb = int(micro_batch_size) if int(micro_batch_size) > 0 else total_b
+        use_dyn = bool(dynamic_seq_slice) and (target_device.type == "cuda")
+        if eff_mb < total_b:
+            accum_c: dict[str, float] = {}
+            with torch.inference_mode():
+                for start in range(0, total_b, eff_mb):
+                    end = min(start + eff_mb, total_b)
+                    sub = batch[start:end]
+                    orig_t_obs = int(sub["obs_prefix_tokens"].shape[1]) if use_dyn else None
+                    if use_dyn:
+                        sub = _slice_yomi_obs_dynamic(sub, align = 16, min_len = 16)
+                    sub = _move_yomi_batch(sub, target_device)
+                    loss_out = _compute_loss_output_from_batch(
+                        model = eval_model,
+                        batch = sub,
+                        pad_token = pad_token,
+                        reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+                        amp_dtype = amp_dtype,
+                        obs_pos_offset = orig_t_obs,
+                    )
+                    m = _metrics_from_loss_output(loss_out)
+                    w = float(end - start) / float(total_b)
+                    for k, v in m.items():
+                        accum_c[k] = accum_c.get(k, 0.0) + v * w
+            return accum_c
+
+        orig_t_obs = int(batch["obs_prefix_tokens"].shape[1]) if use_dyn else None
+        if use_dyn:
+            batch = _slice_yomi_obs_dynamic(batch, align = 16, min_len = 16)
+        batch = _move_yomi_batch(batch, target_device)
+        with torch.inference_mode():
+            loss_out = _compute_loss_output_from_batch(
+                model = eval_model,
+                batch = batch,
+                pad_token = pad_token,
+                reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+                amp_dtype = amp_dtype,
+                obs_pos_offset = orig_t_obs,
+            )
+        return _metrics_from_loss_output(loss_out)
+    finally:
+        if was_training:
+            model.train()
 
 
 def run_training_step(
@@ -277,36 +415,83 @@ def run_training_step(
     reward_to_go_loss_weight: float = 1.0,
     amp_dtype: str | torch.dtype | None = None,
     clip_and_step_fn: Callable[[], None] | None = None,
+    micro_batch_size: int = 0,
+    dynamic_seq_slice: bool = True,
 ) -> dict[str, float]:
     target_device = next(model.parameters()).device
-    if int(batch.batch_size[0]) <= 0:
+    total_b = int(batch.batch_size[0])
+    if total_b <= 0:
         raise RuntimeError("Training batch is empty.")
-    seq_valid: torch.Tensor | None = None
-    if is_tpu_device(target_device):
-        batch, seq_valid = _pad_yomi_batch_for_tpu(batch, pad_token = int(pad_token))
-        seq_valid = seq_valid.to(target_device)
-    batch = batch.to(target_device)
     model.train()
     optimizer.zero_grad(set_to_none = True)
 
-    loss_out = _compute_loss_output_from_batch(
-        model = model,
-        batch = batch,
-        pad_token = pad_token,
-        reward_to_go_loss_weight = float(reward_to_go_loss_weight),
-        amp_dtype = amp_dtype,
-        sequence_valid_mask = seq_valid,
-    )
-    loss_tensor = loss_out["loss"]
-    if not isinstance(loss_tensor, torch.Tensor):
-        raise RuntimeError("Training loss must be a tensor.")
-    loss_tensor.backward()
+    if is_tpu_device(target_device):
+        chunks = _iter_tpu_static_chunks(batch, pad_token = int(pad_token), target_device = target_device)
+        accum: dict[str, float] = {}
+        for chunk_batch, seq_valid, sub_n in chunks:
+            loss_out = _compute_loss_output_from_batch(
+                model = model,
+                batch = chunk_batch,
+                pad_token = pad_token,
+                reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+                amp_dtype = amp_dtype,
+                sequence_valid_mask = seq_valid,
+            )
+            loss_tensor = loss_out["loss"]
+            if not isinstance(loss_tensor, torch.Tensor):
+                raise RuntimeError("Training loss must be a tensor.")
+            weight = float(sub_n) / float(total_b)
+            scaled_loss = loss_tensor if len(chunks) == 1 else (loss_tensor * weight)
+            scaled_loss.backward()
+            m = _metrics_from_loss_output(loss_out)
+            for k, v in m.items():
+                accum[k] = accum.get(k, 0.0) + v * weight
+        if clip_and_step_fn is not None:
+            clip_and_step_fn()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_max_norm))
+            optimizer.step()
+        return accum
+
+    eff_mb = int(micro_batch_size) if int(micro_batch_size) > 0 else total_b
+    use_dyn = bool(dynamic_seq_slice) and (target_device.type == "cuda")
+    starts = list(range(0, total_b, eff_mb))
+    num_chunks = len(starts)
+    accum_cuda: dict[str, float] = {}
+    for c_idx, start in enumerate(starts):
+        end = min(start + eff_mb, total_b)
+        sub_n = end - start
+        is_last = (c_idx == num_chunks - 1)
+        sub = batch if num_chunks == 1 else batch[start:end]
+        orig_t_obs = int(sub["obs_prefix_tokens"].shape[1]) if use_dyn else None
+        if use_dyn:
+            sub = _slice_yomi_obs_dynamic(sub, align = 16, min_len = 16)
+        sub = _move_yomi_batch(sub, target_device)
+        with _ddp_sync_context(model, should_sync = is_last):
+            loss_out = _compute_loss_output_from_batch(
+                model = model,
+                batch = sub,
+                pad_token = pad_token,
+                reward_to_go_loss_weight = float(reward_to_go_loss_weight),
+                amp_dtype = amp_dtype,
+                obs_pos_offset = orig_t_obs,
+            )
+            loss_tensor = loss_out["loss"]
+            if not isinstance(loss_tensor, torch.Tensor):
+                raise RuntimeError("Training loss must be a tensor.")
+            weight = float(sub_n) / float(total_b)
+            scaled_loss = loss_tensor if num_chunks == 1 else (loss_tensor * weight)
+            scaled_loss.backward()
+        m = _metrics_from_loss_output(loss_out)
+        for k, v in m.items():
+            accum_cuda[k] = accum_cuda.get(k, 0.0) + v * weight
+
     if clip_and_step_fn is not None:
         clip_and_step_fn()
     else:
         torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_max_norm))
         optimizer.step()
-    return _metrics_from_loss_output(loss_out)
+    return accum_cuda
 
 
 __all__ = ["compute_batch_metrics", "run_training_step"]

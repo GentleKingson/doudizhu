@@ -26,7 +26,7 @@ class CompletedEpisodeRootCollector:
         self.game = game
         self.pad_token = int(pad_token)
 
-        self.device = torch.device(sampler.device)
+        self.device = torch.device(getattr(sampler, "buffer_device", sampler.device))
         self.target = int(sampler.rollout_batch_size)
         if self.target <= 0:
             raise RuntimeError("Sampler rollout batch size must be positive for supervised root collection.")
@@ -42,7 +42,7 @@ class CompletedEpisodeRootCollector:
         self.env_indices = torch.arange(self.target, dtype = torch.long, device = self.device)
         self.time_indices = torch.arange(self.max_horizon, dtype = torch.long, device = self.device).unsqueeze(0)
 
-        self._pending_roots: list[list[TensorDict]] = [[] for _ in range(self.target)]
+        self._pending_roots: list[list[tuple[TensorDict, int]]] = [[] for _ in range(self.target)]
         self._episode_returns = torch.zeros((self.target, self.num_players), dtype = torch.float32, device = self.device)
         self._cache_prepared = False
         self._validate_game_endpoints()
@@ -171,7 +171,8 @@ class CompletedEpisodeRootCollector:
             raise RuntimeError("game.reconstruct_envs() must return tuple[EnvBatch, StepBatch].")
         envs, envs_step = reconstructed
         self.sampler.envs = envs
-        self.sampler.parsed_envs_step = EnvStepBatch.from_env_step(envs_step, self.sampler.config)
+        step_cfg = getattr(self.sampler, "_env_step_cfg", self.sampler.config)
+        self.sampler.parsed_envs_step = EnvStepBatch.from_env_step(envs_step, step_cfg)
 
     def _prefill_rollout_buffer_from_history_strs(self, *, history_strs: list[str]) -> dict[str, int]:
         parse_history_strs = getattr(self.game, "parse_history_strs", None)
@@ -320,9 +321,10 @@ class CompletedEpisodeRootCollector:
             raise RuntimeError(
                 f"Sampler max_game_horizon changed: expected {self.max_horizon}, got {int(self.sampler.T)}."
             )
-        if torch.device(self.sampler.device) != self.device:
+        expected_buf_dev = torch.device(getattr(self.sampler, "buffer_device", self.sampler.device))
+        if expected_buf_dev != self.device:
             raise RuntimeError(
-                f"Sampler device changed: expected {self.device}, got {torch.device(self.sampler.device)}."
+                f"Sampler buffer device changed: expected {self.device}, got {expected_buf_dev}."
             )
         rollout_num_steps = self.sampler.rollout_buffer["num_steps"]
         if tuple(rollout_num_steps.shape) != (self.target,):
@@ -400,32 +402,31 @@ class CompletedEpisodeRootCollector:
         if bool((belief_length_np < 0).any()) or bool((belief_length_np > self.max_rows).any()):
             raise RuntimeError("belief_length must be within [0, MAX_BELIEF_ROWS].")
 
-        target_tokens_np = np.full(
-            (self.target, self.max_rows, self.max_tokens),
-            fill_value = int(self.pad_token),
-            dtype = np.int32,
-        )
-        target_mask_np = np.zeros((self.target, self.max_rows), dtype = np.uint8)
+        row_grid = np.arange(self.max_rows, dtype = np.int64)[None, :]
+        active_rows_mask = row_grid < belief_length_np[:, None]
+        row_has_candidates = np.any(candidate_valid_np == 1, axis = 2)
 
-        for b in range(self.target):
-            active_rows = int(belief_length_np[b])
-            for t in range(self.max_rows):
-                idx = int(target_index_np[b, t])
-                row_has_candidates = bool(np.any(candidate_valid_np[b, t] == 1))
-                if t < active_rows:
-                    if idx < 0 or idx >= self.max_candidates:
-                        raise RuntimeError("Active belief rows must have target_index in candidate range.")
-                    if not row_has_candidates:
-                        raise RuntimeError("Active belief rows must have at least one valid candidate.")
-                    if int(candidate_valid_np[b, t, idx]) != 1:
-                        raise RuntimeError("Active target_index must point to a valid candidate.")
-                    target_tokens_np[b, t] = candidate_tokens_np[b, t, idx]
-                    target_mask_np[b, t] = 1
-                else:
-                    if idx != -1:
-                        raise RuntimeError("Inactive belief rows must use target_index = -1.")
-                    if row_has_candidates:
-                        raise RuntimeError("Inactive belief rows must not expose valid candidates.")
+        if bool(np.any(active_rows_mask & ((target_index_np < 0) | (target_index_np >= self.max_candidates)))):
+            raise RuntimeError("Active belief rows must have target_index in candidate range.")
+        if bool(np.any(active_rows_mask & ~row_has_candidates)):
+            raise RuntimeError("Active belief rows must have at least one valid candidate.")
+        if bool(np.any(~active_rows_mask & (target_index_np != -1))):
+            raise RuntimeError("Inactive belief rows must use target_index = -1.")
+        if bool(np.any(~active_rows_mask & row_has_candidates)):
+            raise RuntimeError("Inactive belief rows must not expose valid candidates.")
+
+        safe_idx = np.where(active_rows_mask, target_index_np, 0)
+        b_idx = np.arange(self.target, dtype = np.int64)[:, None]
+        t_idx = np.arange(self.max_rows, dtype = np.int64)[None, :]
+        if bool(np.any(active_rows_mask & (candidate_valid_np[b_idx, t_idx, safe_idx] != 1))):
+            raise RuntimeError("Active target_index must point to a valid candidate.")
+
+        target_tokens_np = np.where(
+            active_rows_mask[:, :, None],
+            candidate_tokens_np[b_idx, t_idx, safe_idx],
+            int(self.pad_token),
+        ).astype(np.int32, copy = False)
+        target_mask_np = active_rows_mask.astype(np.uint8)
 
         return (
             torch.as_tensor(candidate_tokens_np, dtype = torch.long, device = self.device),
@@ -588,7 +589,7 @@ class CompletedEpisodeRootCollector:
         )
         env_ids = root_env_indices.detach().cpu().tolist()
         for row, env_id in enumerate(env_ids):
-            self._pending_roots[int(env_id)].append(root_chunk[row: row + 1].clone())
+            self._pending_roots[int(env_id)].append((root_chunk, row))
 
     def _read_last_step_rewards(self, step_done: torch.Tensor) -> torch.Tensor:
         rewards = getattr(self.sampler, "last_step_rewards", None)
@@ -612,7 +613,12 @@ class CompletedEpisodeRootCollector:
             env_idx = int(env_id)
             pending = self._pending_roots[env_idx]
             if pending:
-                env_batch = self._cat_chunks(pending)
+                keys = tuple(pending[0][0].keys())
+                stacked = {
+                    key: torch.stack([chunk[key][row] for chunk, row in pending], dim = 0)
+                    for key in keys
+                }
+                env_batch = TensorDict(stacked, batch_size = [len(pending)], device = self.device)
                 players = env_batch["player_ids"].to(dtype = torch.long)
                 final_returns = self._episode_returns[env_idx].index_select(dim = 0, index = players)
                 reward_to_go = final_returns.to(dtype = torch.float32) - env_batch["return_before_root"].to(
