@@ -69,6 +69,15 @@ class ResumePolicy:
             state.entries.update(saved_optimizers)
         else:
             load_checkpoint_into_state(checkpoint, state)
+            opt_cfg = getattr(runtime.cfg, "optimizer", None)
+            if opt_cfg is not None and bool(getattr(opt_cfg, "override_muon_cast_dtype_on_resume", False)):
+                from marvel.device import parse_amp_dtype
+                from marvel.optim.common import normalize_optimizer_for_device
+                from marvel.runtime.checkpoints import _is_stateful_object
+                muon_dtype = parse_amp_dtype(getattr(opt_cfg, "muon_cast_dtype", "fp32")) or torch.float32
+                for obj in state.entries.values():
+                    if not isinstance(obj, torch.nn.Module) and _is_stateful_object(obj):
+                        normalize_optimizer_for_device(obj, muon_cast_dtype = muon_dtype)
 
         iteration = state.iteration
         if iteration <= 0:
@@ -118,6 +127,8 @@ class CheckpointPolicy:
         return False
 
     def save(self, state: CheckpointState) -> None:
+        if not self.runtime.is_primary:
+            return
         import time as _time
         self.runtime.checkpoint_manager.save_from_state(state)
         self._last_save_time = _time.monotonic()
@@ -226,17 +237,37 @@ class TrainingWorkflow(RuntimeOrchestrator):
         collect_batch_size = int(self.cfg.collect_batch_size) // self.world_size
         env_seed = self.cfg.seed + self.rank
 
-        raw_buf_dev = str(getattr(self.cfg, "sampler_buffer_device", "auto") or "auto").strip().lower()
-        if raw_buf_dev == "auto":
-            buffer_device: torch.device | str = "cpu" if is_tpu_device(self.device) else self.device
-        else:
-            buffer_device = raw_buf_dev
-
+        on_tpu = is_tpu_device(self.device)
+        on_cuda = self.device.type == "cuda"
         raw_action_mode = str(getattr(self.cfg, "action_encoder_mode", "auto") or "auto").strip().lower()
         use_action_vocab: bool | None = (
             True
             if raw_action_mode == "vocab"
             else (False if raw_action_mode in {"sparse", "dense"} else None)
+        )
+
+        raw_buf_dev = str(getattr(self.cfg, "sampler_buffer_device", "auto") or "auto").strip().lower()
+        if raw_buf_dev == "auto":
+            if on_tpu or (on_cuda and raw_action_mode == "vocab"):
+                buffer_device: torch.device | str = "cpu"
+            else:
+                buffer_device = self.device
+        else:
+            buffer_device = raw_buf_dev
+
+        cfg_streams = getattr(self.cfg, "rollout_streams", None)
+        if cfg_streams is not None:
+            resolved_streams = int(cfg_streams)
+        elif on_tpu or on_cuda:
+            resolved_streams = int(getattr(self.cfg, "tpu_rollout_streams", 2))
+        else:
+            resolved_streams = 1
+
+        use_cuda_static_buckets = on_cuda and bool(getattr(self.cfg, "use_compile", False)) and (not bool(getattr(self.cfg, "compile_dynamic_shapes", False)))
+        active_seq_buckets = (
+            tuple(getattr(self.cfg, "tpu_seq_buckets", (128,)))
+            if (on_tpu or use_cuda_static_buckets)
+            else ()
         )
         return Sampler(
             config = SamplerConfig(
@@ -247,8 +278,10 @@ class TrainingWorkflow(RuntimeOrchestrator):
                 env_seed = env_seed,
                 buffer_device = buffer_device,
                 amp_dtype = getattr(self.cfg, "amp_dtype", "none"),
-                seq_buckets = tuple(getattr(self.cfg, "tpu_seq_buckets", (128,))) if is_tpu_device(self.device) else (),
-                rollout_streams = int(getattr(self.cfg, "tpu_rollout_streams", 2)) if is_tpu_device(self.device) else 1,
+                rollout_amp_dtype = getattr(self.cfg, "rollout_amp_dtype", "auto"),
+                seq_buckets = active_seq_buckets,
+                dynamic_seq_slice = bool(getattr(self.cfg, "cuda_dynamic_seq_slice", True)) and on_cuda and (not active_seq_buckets),
+                rollout_streams = resolved_streams,
                 use_action_vocab = use_action_vocab,
             )
         )

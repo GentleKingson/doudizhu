@@ -9,7 +9,7 @@ from marvel.model import Agent
 from marvel.optim.common import ExponentialMovingAverageUpdater, apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
 from marvel.runtime.persistence import GracefulStopGuard
-from marvel.training.gae import compute_gae_from_value
+from marvel.training.gae import compute_gae_from_value, mix_doudizhu_win_rewards
 from marvel.training.losses import compute_clipped_pg_loss, compute_value_loss
 from marvel.training.trainer import AlgorithmTrainer
 
@@ -51,6 +51,12 @@ class IPPOTrainer(AlgorithmTrainer):
             )
             grad_accum_steps = max(1, int(getattr(cfg, "grad_accum_steps", 1)))
             lazy_zero_beta_ema = float(cfg.agent_merging_beta) == 0.0
+            win_reward_weight = float(getattr(cfg, "doudizhu_win_reward_weight", 0.0) or 0.0)
+            if not (0.0 <= win_reward_weight <= 1.0):
+                raise ValueError(f"doudizhu_win_reward_weight must be in [0.0, 1.0]; got {win_reward_weight}.")
+            if win_reward_weight > 0.0 and not str(cfg.game_identifier).startswith("DouDiZhu"):
+                raise ValueError("doudizhu_win_reward_weight requires a DouDiZhu game.")
+            role_balanced_adv = bool(getattr(cfg, "role_balanced_advantage", False))
             agent_params = list(agent_model_base.parameters())
 
             def _agent_clip_and_step() -> None:
@@ -63,6 +69,7 @@ class IPPOTrainer(AlgorithmTrainer):
                     clip_coef = clip_t,
                     avail_probs_new = mb_avail_probs_new,
                     player_advantage = mb_adv,
+                    role_balanced_advantage = role_balanced_adv,
                 )
                 value_loss = compute_value_loss(
                     mb_rollout,
@@ -129,11 +136,17 @@ class IPPOTrainer(AlgorithmTrainer):
                             with autocast_context(runtime.device, amp_dtype = amp_dtype):
                                 roll_agent_output = agent_model(rollout = rollout)
                             roll_state_values = roll_agent_output.state_values.detach().float()
+                        gae_rewards = (
+                            mix_doudizhu_win_rewards(rollout["rewards"], win_reward_weight)
+                            if win_reward_weight > 0.0
+                            else None
+                        )
                         roll_gae = gae_from_v_fn(
                             rollout,
                             roll_state_values,
                             discount_gamma = cfg.discount_gamma,
                             gae_lambda = cfg.ppo.gae_lambda,
+                            rewards_override = gae_rewards,
                         )
 
                     log_param_stats = runtime.param_stats_due()

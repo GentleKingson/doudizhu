@@ -21,8 +21,11 @@ __all__ = [
     "BufferFieldSpec",
     "TrajectoryBuffer",
     "pack_obs_channels_bits",
+    "select_dynamic_seq_len",
     "select_seq_bucket",
+    "slice_rollout_dynamic",
     "slice_rollout_to_bucket",
+    "slice_rollout_to_len",
     "supports_bitpacked_channels",
     "trajectory_field_specs",
 ]
@@ -92,6 +95,72 @@ def slice_rollout_to_bucket(
         else:
             sliced[key] = val
     return TensorDict(sliced, batch_size = list(batch.batch_size), device = batch.device)
+
+
+def select_dynamic_seq_len(
+    num_steps: torch.Tensor,
+    *,
+    horizon: int,
+    align: int = 8,
+    min_len: int = 16,
+) -> int:
+    """Choose a dynamic sequence length >= max(num_steps), aligned up to *align* and clamped to *horizon*."""
+    h = int(horizon)
+    if num_steps.numel() == 0:
+        return h
+    max_len = int(num_steps.max().item())
+    if max_len <= 0:
+        return min(h, max(1, int(min_len)))
+    a = max(1, int(align))
+    target = max(int(min_len), ((max_len + a - 1) // a) * a)
+    return min(h, target)
+
+
+def slice_rollout_to_len(
+    batch: TensorDict,
+    *,
+    target_t: int,
+    horizon: int | None = None,
+) -> TensorDict:
+    """Slice time-dimension fields of *batch* to *target_t*."""
+    if "player_ids" in batch.keys() and batch["player_ids"].dim() >= 2:
+        current_t = int(batch["player_ids"].shape[1])
+    elif "obs_tokens" in batch.keys() and batch["obs_tokens"].dim() >= 2:
+        current_t = int(batch["obs_tokens"].shape[1])
+    elif horizon is not None:
+        current_t = int(horizon)
+    else:
+        return batch
+    t = int(target_t)
+    if t <= 0 or t >= current_t:
+        return batch
+    sliced: dict[str, torch.Tensor] = {}
+    for key in batch.keys():
+        val = batch[key]
+        if val.dim() >= 2 and int(val.shape[1]) == current_t:
+            sliced[key] = val[:, :t].contiguous()
+        else:
+            sliced[key] = val
+    return TensorDict(sliced, batch_size = list(batch.batch_size), device = batch.device)
+
+
+def slice_rollout_dynamic(
+    batch: TensorDict,
+    *,
+    horizon: int,
+    align: int = 8,
+    min_len: int = 16,
+) -> TensorDict:
+    """Dynamically slice time-dimension fields of *batch* to aligned max(num_steps) <= horizon."""
+    if "num_steps" not in batch.keys():
+        return batch
+    target_t = select_dynamic_seq_len(
+        batch["num_steps"],
+        horizon = horizon,
+        align = align,
+        min_len = min_len,
+    )
+    return slice_rollout_to_len(batch, target_t = target_t, horizon = horizon)
 
 
 _COMPACT_RESTORE_LONG_KEYS = frozenset({

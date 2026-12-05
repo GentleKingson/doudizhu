@@ -9,12 +9,16 @@ from marvel.device import is_tpu_device
 from marvel.utils import unwrap_distributed_module
 
 
-def normalize_optimizer_for_device(optimizer: Optimizer | "MultiOptimizer") -> None:
+def normalize_optimizer_for_device(
+    optimizer: Optimizer | "MultiOptimizer",
+    *,
+    muon_cast_dtype: torch.dtype | None = None,
+) -> None:
     """Align loaded optimizer param_groups/state with the live device (CPU/CUDA/TPU portability).
 
     Prevents crashes when loading a TPU checkpoint (`capturable=True`, tensor `lr`) onto CPU,
-    and prevents TPU recompilations when loading a CPU checkpoint (`capturable=False`, float `lr`)
-    onto TPU.
+    and prevents TPU recompilations when loading a CPU/CUDA checkpoint (`capturable=False`, float `lr`)
+    onto TPU. When *muon_cast_dtype* is provided on TPU, overrides Muon's `cast_dtype` in-place.
     """
     sub_opts = list(optimizer.optimizers.values()) if isinstance(optimizer, MultiOptimizer) else [optimizer]
     for sub in sub_opts:
@@ -33,12 +37,17 @@ def normalize_optimizer_for_device(optimizer: Optimizer | "MultiOptimizer") -> N
                     group["lr"] = torch.tensor(lr_float, dtype = torch.float32, device = target_dev)
                 if "capturable" in group:
                     group["capturable"] = True
+                if muon_cast_dtype is not None and "cast_dtype" in group:
+                    group["cast_dtype"] = muon_cast_dtype
             else:
                 group["lr"] = lr_float
                 if "capturable" in group:
                     group["capturable"] = False
                 if target_dev.type == "cpu" and group.get("cast_dtype") == torch.bfloat16:
                     group["cast_dtype"] = torch.float32
+                if target_dev.type == "cpu" and "fused" in group:
+                    group["fused"] = False
+            step_on_device = on_tpu or bool(group.get("fused", False)) or bool(group.get("capturable", False))
             for p in params:
                 st = sub.state.get(p)
                 if not isinstance(st, dict):
@@ -46,7 +55,7 @@ def normalize_optimizer_for_device(optimizer: Optimizer | "MultiOptimizer") -> N
                 for k, v in list(st.items()):
                     if isinstance(v, torch.Tensor):
                         if k == "step":
-                            want_dev = target_dev if on_tpu else torch.device("cpu")
+                            want_dev = target_dev if step_on_device else torch.device("cpu")
                             if v.device != want_dev:
                                 st[k] = v.to(device = want_dev)
                         elif v.device != target_dev:

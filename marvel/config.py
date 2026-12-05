@@ -76,6 +76,8 @@ class OptimizerConfig:
     adam_beta2: float = 0.999
     muon_beta1: float = 0.95
     muon_cast_dtype: str = "fp32"
+    override_muon_cast_dtype_on_resume: bool = False
+    fused_adamw: bool = True
     weight_decay: float = 1e-2
     grad_max_norm: float = 1.0
 
@@ -156,11 +158,19 @@ class TrainConfig:
 
     use_compile: bool = True
     compile_backend: str = "auto"
+    compile_dynamic_shapes: bool = False
     amp_dtype: str = "none"
+    rollout_amp_dtype: str = "auto"
     tpu_matmul_precision: str = "medium"
     tpu_eager_mode: str = "defer_and_fuse"
     tpu_seq_buckets: tuple[int, ...] = (128,)
     tpu_rollout_streams: int = 2
+    rollout_streams: int | None = None
+    cuda_dynamic_seq_slice: bool = True
+    ddp_gradient_as_bucket_view: bool = True
+    ddp_static_graph: bool = False
+    ddp_bucket_cap_mb: int = 50
+    ddp_broadcast_buffers: bool = False
     use_sparse_encoding: bool | None = None
     action_encoder_mode: str = "auto"
     sampler_buffer_device: str = "auto"
@@ -191,6 +201,19 @@ class TrainConfig:
     lr_stable_iterations: int = 500
     reg_stable_iterations: int = 500
     discount_gamma: float = 1.0
+    doudizhu_win_reward_weight: float = 0.0
+    critic_warmup_iterations: int = 0
+    role_balanced_advantage: bool = False
+    opponent_pool_prob: float = 0.0
+    opponent_pool_checkpoints: tuple[str, ...] = ()
+    opponent_pool_snapshot_interval: int = 0
+    opponent_pool_max_snapshots: int = 8
+    opponent_pool_temperature: float = 0.0
+    opponent_pool_batch_size: int = 256
+    probe_interval: int = 0
+    probe_deals: int = 512
+    probe_batch_size: int = 256
+    probe_seed: int = 20261202
     agent_merging_beta: float = 0.0
     value_loss_coef: float = 0.5
 
@@ -209,6 +232,20 @@ class TrainConfig:
             raise ValueError(f"checkpoint_minutes must be non-negative; got {self.checkpoint_minutes}.")
         if int(self.max_checkpoints_to_keep) < 0:
             raise ValueError(f"max_checkpoints_to_keep must be non-negative; got {self.max_checkpoints_to_keep}.")
+        w = float(self.doudizhu_win_reward_weight)
+        if not (0.0 <= w <= 1.0):
+            raise ValueError(f"doudizhu_win_reward_weight must be in [0.0, 1.0]; got {self.doudizhu_win_reward_weight}.")
+        if int(self.critic_warmup_iterations) < 0:
+            raise ValueError(f"critic_warmup_iterations must be non-negative; got {self.critic_warmup_iterations}.")
+        opp_p = float(self.opponent_pool_prob)
+        if not (0.0 <= opp_p <= 1.0):
+            raise ValueError(f"opponent_pool_prob must be in [0.0, 1.0]; got {self.opponent_pool_prob}.")
+        if int(self.probe_interval) < 0:
+            raise ValueError(f"probe_interval must be non-negative; got {self.probe_interval}.")
+        if int(self.probe_deals) <= 0:
+            raise ValueError(f"probe_deals must be positive; got {self.probe_deals}.")
+        if int(self.probe_batch_size) <= 0:
+            raise ValueError(f"probe_batch_size must be positive; got {self.probe_batch_size}.")
         if not self.run_name:
             timestamp = time.strftime('%Y-%m-%d_%H-%M-%S')
             self.run_name = f"{self.game_identifier}_{timestamp}"

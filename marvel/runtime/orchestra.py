@@ -83,11 +83,39 @@ class TrainingRuntime:
         module: torch.nn.Module,
         *,
         find_unused_parameters: bool = False,
+        gradient_as_bucket_view: bool | None = None,
+        static_graph: bool | None = None,
+        bucket_cap_mb: int | None = None,
+        broadcast_buffers: bool | None = None,
     ) -> torch.nn.Module:
         """Wrap a module in DistributedDataParallel when multi-GPU training is active."""
+        gav = (
+            bool(getattr(self.cfg, "ddp_gradient_as_bucket_view", True))
+            if gradient_as_bucket_view is None
+            else bool(gradient_as_bucket_view)
+        )
+        sg = (
+            bool(getattr(self.cfg, "ddp_static_graph", False))
+            if static_graph is None
+            else bool(static_graph)
+        )
+        cap = (
+            getattr(self.cfg, "ddp_bucket_cap_mb", None)
+            if bucket_cap_mb is None
+            else bucket_cap_mb
+        )
+        bb = (
+            bool(getattr(self.cfg, "ddp_broadcast_buffers", False))
+            if broadcast_buffers is None
+            else bool(broadcast_buffers)
+        )
         return self.distributed.wrap_model(
             module,
             find_unused_parameters = find_unused_parameters,
+            gradient_as_bucket_view = gav,
+            static_graph = sg,
+            bucket_cap_mb = int(cap) if (cap is not None and int(cap) > 0) else None,
+            broadcast_buffers = bb,
         )
 
     def prepare(
@@ -95,12 +123,26 @@ class TrainingRuntime:
         module: torch.nn.Module,
         *,
         find_unused_parameters: bool = False,
+        gradient_as_bucket_view: bool | None = None,
+        static_graph: bool | None = None,
+        bucket_cap_mb: int | None = None,
+        broadcast_buffers: bool | None = None,
     ) -> torch.nn.Module:
         """Compile and distribute a module for training in one step."""
         return self.distribute(
             self.compile(module),
             find_unused_parameters = find_unused_parameters,
+            gradient_as_bucket_view = gradient_as_bucket_view,
+            static_graph = static_graph,
+            bucket_cap_mb = bucket_cap_mb,
+            broadcast_buffers = broadcast_buffers,
         )
+
+    def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
+        return self.distributed.broadcast_object(obj, src = src)
+
+    def barrier(self) -> None:
+        self.distributed.barrier()
 
     def reduce_mean(self, value: float | int | torch.Tensor | None) -> float | None:
         return self.distributed.reduce_mean(value)

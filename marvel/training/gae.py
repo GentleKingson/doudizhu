@@ -22,12 +22,31 @@ class GAEFromQValueOutput:
     qvalue_td1_true: torch.Tensor  # [B, T, P]
 
 
+def mix_doudizhu_win_rewards(
+    rewards: torch.Tensor,
+    win_reward_weight: float = 0.0,
+) -> torch.Tensor:
+    """Blend raw DouDiZhu bomb-multiplied rewards with fixed zero-sum win/loss rewards `(±2, ∓1, ∓1)`.
+
+    Leaves the underlying rollout/replay rewards unmodified; intended solely for GAE target
+    computation when ``0 < win_reward_weight <= 1``.
+    """
+    w = float(win_reward_weight)
+    if w <= 0.0:
+        return rewards
+    if rewards.shape[-1] != 3:
+        raise ValueError(f"mix_doudizhu_win_rewards expects 3 players, got shape {tuple(rewards.shape)}.")
+    role_scale = rewards.new_tensor((2.0, 1.0, 1.0))
+    return (1.0 - w) * rewards + w * (rewards.sign() * role_scale)
+
+
 def compute_gae_from_value(
     rollout: TensorDict,
     state_values: torch.Tensor,
     *,
     discount_gamma: float = 1.0,
     gae_lambda: float = 0.95,
+    rewards_override: torch.Tensor | None = None,
 ) -> GAEFromValueOutput:
     """Compute GAE advantages/value targets from rollout rewards and predicted values.
 
@@ -45,7 +64,7 @@ def compute_gae_from_value(
     """
     num_steps = rollout["num_steps"]
     player_ids = rollout["player_ids"]
-    rewards = rollout["rewards"]
+    rewards = rollout["rewards"] if rewards_override is None else rewards_override
 
     B, T, P = rewards.shape
     device = rewards.device
@@ -171,13 +190,14 @@ def compute_gae_from_value_and_qpred(
     qvalue_pred: torch.Tensor,
     discount_gamma: float = 1.0,
     gae_lambda: float = 0.95,
+    rewards_override: torch.Tensor | None = None,
 ) -> GAEFromQValueOutput:
     """Compute TD(lambda)/TD(1) targets and advantages directly from [B, T, P] V_pi and Q_taken."""
     num_steps = rollout["num_steps"]
     player_ids = rollout["player_ids"]
     dtype = qvalue_pred.dtype
     device = qvalue_pred.device
-    rewards = rollout["rewards"].to(dtype = dtype)
+    rewards = (rollout["rewards"] if rewards_override is None else rewards_override).to(dtype = dtype)
 
     B, T = player_ids.shape
     P = rewards.shape[-1]
@@ -245,6 +265,7 @@ def compute_gae_from_qvalue(
     avail_probs_new: torch.Tensor | None = None,
     discount_gamma: float = 1.0,
     gae_lambda: float = 0.95,
+    rewards_override: torch.Tensor | None = None,
 ) -> GAEFromQValueOutput:
     """Compute GAE-style lambda advantages from rollout rewards and predicted Q-values.
 
@@ -274,7 +295,7 @@ def compute_gae_from_qvalue(
     """
     num_steps = rollout["num_steps"]
     player_ids = rollout["player_ids"]
-    rewards = rollout["rewards"].to(dtype = state_qvalues.dtype)
+    rewards = (rollout["rewards"] if rewards_override is None else rewards_override).to(dtype = state_qvalues.dtype)
     action_taken = rollout["action_taken"].to(dtype = torch.long)
     if avail_probs_new is None:
         avail_probs_new = rollout["avail_probs"]
@@ -307,6 +328,7 @@ def compute_gae_from_qvalue(
         qvalue_pred = qvalue_pred,
         discount_gamma = discount_gamma,
         gae_lambda = gae_lambda,
+        rewards_override = rewards,
     )
 
 
@@ -316,4 +338,5 @@ __all__ = [
     "compute_gae_from_value",
     "compute_gae_from_value_and_qpred",
     "compute_gae_from_qvalue",
+    "mix_doudizhu_win_rewards",
 ]

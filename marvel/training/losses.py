@@ -36,6 +36,10 @@ def compute_clipped_pg_loss(
     clip_coef: float | torch.Tensor,
     avail_probs_new: torch.Tensor,
     player_advantage: torch.Tensor,
+    role_balanced_advantage: bool = False,
+    seat_mask: torch.Tensor | None = None,
+    adv_norm_mean: torch.Tensor | None = None,
+    adv_norm_std: torch.Tensor | None = None,
 ) -> ClippedPGLossOutput:
     """Compute the PPO clipped policy gradient objective terms.
 
@@ -80,6 +84,8 @@ def compute_clipped_pg_loss(
     time_range = torch.arange(T, device = player_ids.device).unsqueeze(0)
     history_mask = time_range < num_steps.unsqueeze(1)
     player_mask = history_mask & (player_ids >= 0)
+    if seat_mask is not None:
+        player_mask = player_mask & seat_mask.to(dtype = torch.bool, device = player_ids.device)
     mask_f = player_mask.to(dtype = avail_probs_new.dtype)
     valid_count = mask_f.sum().clamp(min = 1.0)
 
@@ -120,11 +126,38 @@ def compute_clipped_pg_loss(
     clip_frac = (clipped * mask_f).sum() / valid_count
 
     adv = player_advantage.to(dtype = avail_probs_new.dtype)
-    adv_mean = (adv * mask_f).sum() / valid_count
-    adv_centered = (adv - adv_mean) * mask_f
-    var_denom = (mask_f.sum() - 1.0).clamp(min = 1.0)
-    adv_std = torch.sqrt((adv_centered * adv_centered).sum() / var_denom)
-    norm_adv = (adv - adv_mean) / (adv_std + 1e-8)
+    if (not role_balanced_advantage) and (adv_norm_mean is not None) and (adv_norm_std is not None):
+        adv_mean = adv_norm_mean.to(dtype = adv.dtype, device = adv.device)
+        adv_std = adv_norm_std.to(dtype = adv.dtype, device = adv.device)
+        norm_adv = (adv - adv_mean) / (adv_std + 1e-8)
+    else:
+        adv_mean = (adv * mask_f).sum() / valid_count
+        adv_centered = (adv - adv_mean) * mask_f
+        var_denom = (mask_f.sum() - 1.0).clamp(min = 1.0)
+        adv_std = torch.sqrt((adv_centered * adv_centered).sum() / var_denom)
+        if role_balanced_advantage:
+            # Normalize landlord (player 0, payoff ±2) and peasants (players >0, payoff ±1) separately
+            # using static-shape masked ops so both roles contribute balanced policy gradient scale.
+            landlord_mask = player_mask & (player_ids == 0)
+            peasant_mask = player_mask & (player_ids > 0)
+            ll_f = landlord_mask.to(dtype = adv.dtype)
+            pe_f = peasant_mask.to(dtype = adv.dtype)
+
+            ll_cnt = ll_f.sum().clamp(min = 1.0)
+            ll_mean = (adv * ll_f).sum() / ll_cnt
+            ll_cent = (adv - ll_mean) * ll_f
+            ll_std = torch.sqrt((ll_cent * ll_cent).sum() / (ll_f.sum() - 1.0).clamp(min = 1.0))
+            norm_ll = (adv - ll_mean) / (ll_std + 1e-8)
+
+            pe_cnt = pe_f.sum().clamp(min = 1.0)
+            pe_mean = (adv * pe_f).sum() / pe_cnt
+            pe_cent = (adv - pe_mean) * pe_f
+            pe_std = torch.sqrt((pe_cent * pe_cent).sum() / (pe_f.sum() - 1.0).clamp(min = 1.0))
+            norm_pe = (adv - pe_mean) / (pe_std + 1e-8)
+
+            norm_adv = torch.where(landlord_mask, norm_ll, norm_pe)
+        else:
+            norm_adv = (adv - adv_mean) / (adv_std + 1e-8)
 
     pg_loss1 = -norm_adv * ratio
     pg_loss2 = -norm_adv * torch.clamp(

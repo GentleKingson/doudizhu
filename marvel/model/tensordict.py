@@ -63,6 +63,13 @@ class TensorDict:
             device = next(iter(converted.values())).device
         return TensorDict(converted, batch_size = self._batch_size, device = device)
 
+    def pin_memory(self) -> "TensorDict":
+        pinned = {
+            key: (value.pin_memory() if value.device.type == "cpu" else value)
+            for key, value in self._data.items()
+        }
+        return TensorDict(pinned, batch_size = self._batch_size, device = self.device)
+
     def clone(self) -> "TensorDict":
         cloned = {key: value.clone() for key, value in self._data.items()}
         return TensorDict(cloned, batch_size = self._batch_size, device = self.device)

@@ -1243,3 +1243,91 @@ def test_monitor_downsampling_and_static_snapshot_generation(tmp_path: Path) -> 
     assert merged_idx["experiment_count"] == 2
     assert merged_idx["active_experiment_id"] == "tpu_v5e1_exp002_live"
     assert merged_idx["experiments"][0]["experiment_id"] == "tpu_v5e1_exp002_live"
+
+
+def test_orchestrator_multi_anchor_opponent_checkpoints_and_probe_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    import tyro
+
+    spec = importlib.util.spec_from_file_location(
+        "tpu_orchestrator_multi",
+        Path(__file__).resolve().parents[2] / "scripts" / "tpu_orchestrator.py",
+    )
+    assert spec is not None and spec.loader is not None
+    orch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(orch)
+
+    # 1. Comma-separated and single-path parsing (backward compatible)
+    assert orch.parse_opponent_checkpoint_specs(None) == []
+    assert orch.parse_opponent_checkpoint_specs(" /a/ckpt0.pt ") == ["/a/ckpt0.pt"]
+    assert orch.parse_opponent_checkpoint_specs("/a/ckpt0.pt, /b/ckpt1.pt ,") == [
+        "/a/ckpt0.pt",
+        "/b/ckpt1.pt",
+    ]
+
+    # 2. Staging uploads each anchor to inputs/opponent_anchor_<i>.pt in order
+    recorded: list[tuple[str, str]] = []
+
+    def _fake_ensure(*, session, local_or_gdrive, remote_path, local_stage_dir, drive_store):
+        del session, local_stage_dir, drive_store
+        recorded.append((local_or_gdrive, remote_path))
+        return remote_path
+
+    monkeypatch.setattr(orch, "_ensure_remote_input_file", _fake_ensure)
+
+    single_paths = orch.stage_opponent_checkpoints(
+        session = "s1",
+        opponent_checkpoint = "/local/base.pt",
+        remote_run_dir = "/content/doudizhu_runs/exp009",
+        local_stage_dir = tmp_path,
+        drive_store = None,
+    )
+    assert single_paths == ["/content/doudizhu_runs/exp009/inputs/opponent_anchor_0.pt"]
+
+    recorded.clear()
+    dual_paths = orch.stage_opponent_checkpoints(
+        session = "s1",
+        opponent_checkpoint = "/local/base.pt,/local/champ.pt",
+        remote_run_dir = "/content/doudizhu_runs/exp009",
+        local_stage_dir = tmp_path,
+        drive_store = None,
+    )
+    assert dual_paths == [
+        "/content/doudizhu_runs/exp009/inputs/opponent_anchor_0.pt",
+        "/content/doudizhu_runs/exp009/inputs/opponent_anchor_1.pt",
+    ]
+    assert recorded == [
+        ("/local/base.pt", "/content/doudizhu_runs/exp009/inputs/opponent_anchor_0.pt"),
+        ("/local/champ.pt", "/content/doudizhu_runs/exp009/inputs/opponent_anchor_1.pt"),
+    ]
+
+    # 3. Multi-value CLI flag stripping + tyro round-trip for dual anchors and probe defaults/flags
+    raw_args = [
+        "--algo-name", "vrpo",
+        "--opponent-pool-checkpoints", "/old/a.pt", "/old/b.pt",
+        "--probe-interval", "150",
+        "--probe-deals", "512",
+        "--probe-batch-size", "256",
+        "--probe-seed", "20261202",
+    ]
+    cleaned = orch._strip_cli_flags(
+        raw_args,
+        {"--opponent-pool-checkpoints"},
+        multi_value_flags = {"--opponent-pool-checkpoints"},
+    ) + ["--opponent-pool-checkpoints", *dual_paths, "--max-train-hours", "0"]
+    cfg = tyro.cli(TrainConfig, args = cleaned)
+    assert cfg.opponent_pool_checkpoints == tuple(dual_paths)
+    assert cfg.probe_interval == 150
+    assert cfg.probe_deals == 512
+    assert cfg.probe_batch_size == 256
+    assert cfg.probe_seed == 20261202
+
+    default_cfg = TrainConfig(game_name = "doudizhu_tiny", device = "cpu")
+    assert default_cfg.probe_interval == 0
+    for bad in ({"probe_interval": -1}, {"probe_deals": 0}, {"probe_batch_size": 0}):
+        with pytest.raises(ValueError):
+            TrainConfig(game_name = "doudizhu_tiny", device = "cpu", **bad)
+

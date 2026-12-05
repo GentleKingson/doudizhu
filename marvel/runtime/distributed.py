@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -31,17 +32,48 @@ class DistributedContext:
         model: torch.nn.Module,
         *,
         find_unused_parameters: bool = False,
+        gradient_as_bucket_view: bool = True,
+        static_graph: bool = False,
+        bucket_cap_mb: int | None = None,
+        broadcast_buffers: bool = False,
     ) -> torch.nn.Module:
         if not self.enabled:
             return model
         if self.device.type != "cuda":
             raise RuntimeError("Distributed training requires CUDA.")
-        return DDP(
-            model,
-            device_ids = [self.device.index],
-            output_device = self.device,
-            find_unused_parameters = bool(find_unused_parameters),
-        )
+        ddp_params = inspect.signature(DDP.__init__).parameters
+        ddp_kwargs: dict[str, Any] = {
+            "device_ids": [self.device.index],
+            "output_device": self.device,
+            "find_unused_parameters": bool(find_unused_parameters),
+            "gradient_as_bucket_view": bool(gradient_as_bucket_view),
+            "static_graph": bool(static_graph),
+        }
+        if "forward_sync_buffers" in ddp_params:
+            ddp_kwargs["forward_sync_buffers"] = bool(broadcast_buffers)
+        else:
+            ddp_kwargs["broadcast_buffers"] = bool(broadcast_buffers)
+        if bucket_cap_mb is not None and int(bucket_cap_mb) > 0:
+            ddp_kwargs["bucket_cap_mb"] = int(bucket_cap_mb)
+        return DDP(model, **ddp_kwargs)
+
+    def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
+        if not self.enabled:
+            return obj
+        payload = [obj if self.rank == int(src) else None]
+        broadcast_kwargs: dict[str, Any] = {}
+        if dist.get_backend() == "nccl" and isinstance(self.device, torch.device):
+            broadcast_kwargs["device"] = self.device
+        dist.broadcast_object_list(payload, src = int(src), **broadcast_kwargs)
+        return payload[0]
+
+    def barrier(self) -> None:
+        if not self.enabled:
+            return
+        if dist.get_backend() == "nccl" and self.device.type == "cuda" and self.device.index is not None:
+            dist.barrier(device_ids = [self.device.index])
+        else:
+            dist.barrier()
 
     def _reduce_scalar(
         self,
@@ -129,11 +161,25 @@ class DistributedRuntime:
         model: torch.nn.Module,
         *,
         find_unused_parameters: bool = False,
+        gradient_as_bucket_view: bool = True,
+        static_graph: bool = False,
+        bucket_cap_mb: int | None = None,
+        broadcast_buffers: bool = False,
     ) -> torch.nn.Module:
         return self.context.wrap_model(
             model,
             find_unused_parameters = find_unused_parameters,
+            gradient_as_bucket_view = gradient_as_bucket_view,
+            static_graph = static_graph,
+            bucket_cap_mb = bucket_cap_mb,
+            broadcast_buffers = broadcast_buffers,
         )
+
+    def broadcast_object(self, obj: Any, *, src: int = 0) -> Any:
+        return self.context.broadcast_object(obj, src = src)
+
+    def barrier(self) -> None:
+        self.context.barrier()
 
     def reduce_mean(self, value: float | int | torch.Tensor | None) -> float | None:
         return self.context.reduce_mean(value)
@@ -183,10 +229,17 @@ class DistributedRuntime:
         world_size = dist.get_world_size() if is_initialized else 1
         local_rank = env_local_rank if is_initialized else 0
 
-        # torchrun defaults OMP_NUM_THREADS=1; let rank0 use available cores for CPU-heavy routines.
+        # torchrun defaults OMP_NUM_THREADS=1; split available cores evenly across all ranks
+        # unless explicitly configured (> 1 or MARVEL_KEEP_OMP_1=1).
+        # On multi-GPU hosts, cap auto OMP threads at 8/rank to leave CPU headroom for
+        # NCCL proxies, async rollout workers, and replay prefetchers (avoids libgomp spin-wait thrashing).
         omp_threads = int(os.environ.get("OMP_NUM_THREADS", "0") or 0)
-        if rank == 0 and omp_threads <= 1:
-            omp_threads = cls._available_cpu_count()
+        if omp_threads <= 1 and not os.environ.get("MARVEL_KEEP_OMP_1"):
+            avail_cpus = cls._available_cpu_count()
+            if world_size > 1:
+                omp_threads = max(1, min(8, avail_cpus // world_size))
+            else:
+                omp_threads = max(1, avail_cpus)
             os.environ["OMP_NUM_THREADS"] = str(omp_threads)
         if omp_threads > 0:
             torch.set_num_threads(omp_threads)

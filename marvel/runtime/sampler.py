@@ -13,7 +13,9 @@ from marvel.buffer import (
     BufferConfig,
     FieldSpecLike,
     TrajectoryBuffer,
+    select_dynamic_seq_len,
     select_seq_bucket,
+    slice_rollout_dynamic,
     slice_rollout_to_bucket,
     supports_bitpacked_channels,
     trajectory_field_specs,
@@ -40,7 +42,11 @@ class SamplerConfig:
     state_logger: Optional[Callable[[Any, int], None]] = None
     buffer_device: torch.device | str | None = None
     amp_dtype: str | torch.dtype | None = None
+    rollout_amp_dtype: str | torch.dtype | None = None
     seq_buckets: tuple[int, ...] = ()
+    dynamic_seq_slice: bool = False
+    dynamic_seq_align: int = 8
+    dynamic_seq_min_len: int = 16
     rollout_streams: int = 1
     use_action_vocab: bool | None = None
 
@@ -73,11 +79,20 @@ class Sampler:
         self.device = config.device
         self.buffer_device = torch.device(config.buffer_device) if config.buffer_device is not None else self.device
         self._amp_dtype = parse_amp_dtype(config.amp_dtype)
-        self._cache_dtype = config.cache_dtype or self._amp_dtype
+        raw_rollout_amp = config.rollout_amp_dtype
+        if raw_rollout_amp is None or (isinstance(raw_rollout_amp, str) and raw_rollout_amp.strip().lower() in {"", "auto"}):
+            self._rollout_amp_dtype = self._amp_dtype
+        else:
+            self._rollout_amp_dtype = parse_amp_dtype(raw_rollout_amp)
+        self._cache_dtype = config.cache_dtype or self._rollout_amp_dtype
         self._sampling_temperature = float(config.sampling_temperature)
         self._env_seed = config.env_seed
         self._on_tpu = is_tpu_device(self.device)
-        self._seq_buckets = tuple(config.seq_buckets) if self._on_tpu else ()
+        self._on_cuda = self.device.type == "cuda"
+        self._seq_buckets = tuple(config.seq_buckets) if (self._on_tpu or self._on_cuda) else ()
+        self._dynamic_seq_slice = bool(config.dynamic_seq_slice) and (not self._on_tpu) and (not self._seq_buckets)
+        self._dynamic_seq_align = max(1, int(config.dynamic_seq_align))
+        self._dynamic_seq_min_len = max(1, int(config.dynamic_seq_min_len))
 
         def game_attr(name: str) -> int:
             if hasattr(self.game, name):
@@ -119,7 +134,8 @@ class Sampler:
             and self._num_tokens <= 255
             and hasattr(self.game.EnvBatch, "step_packed")
         )
-        self._use_packed_tpu_step = self._use_packed_env and self._on_tpu
+        self._use_packed_tpu_step = self._use_packed_env and (self._on_tpu or self._on_cuda)
+        self._use_packed_device_step = self._use_packed_tpu_step
         self._pack_channels_bits = self._use_packed_tpu_step and supports_bitpacked_channels(self.game)
         self._ch_dim = (self.C // 8) if self._pack_channels_bits else self.C
         self._pkt_off_reset = self.A * 4 + self.A * 2 + 1
@@ -136,6 +152,7 @@ class Sampler:
             )
             else 1
         )
+        self._stream_pinned_pkts: list[torch.Tensor | None] = [None] * self._rollout_streams
 
         specs = dict(config.field_specs)
         compact_host_buffers = (self.buffer_device != self.device) and self._on_tpu
@@ -307,8 +324,15 @@ class Sampler:
             self._ensure_agent_cache(agent_model)
             self._rebuild_agent_cache(agent_model)
 
+    @staticmethod
+    def _unwrap_ddp_only(agent_model: Any) -> Any:
+        """Bypass DistributedDataParallel wrapper during inference_mode while preserving torch.compile."""
+        if isinstance(agent_model, torch.nn.parallel.DistributedDataParallel):
+            return agent_model.module
+        return agent_model
+
     def _tpu_decode_stream(self, agent_model: Any, s_idx: int) -> torch.Tensor:
-        """Run single-transfer packed T=1 decode on TPU for stream *s_idx* and return host avail_probs."""
+        """Run single-transfer packed T=1 decode on TPU/CUDA for stream *s_idx* and return host avail_probs."""
         parsed = self._stream_steps[s_idx]
         kv_cache = self._stream_kvs[s_idx]
         pending_reset = self._stream_pending_kv_reset[s_idx]
@@ -319,9 +343,19 @@ class Sampler:
         pkt = parsed.tpu_packet
         pkt[:, self._pkt_off_reset] = pending_reset
         pending_reset.fill(0)
-        pkt_dev = torch.from_numpy(pkt).to(self.device)
-        with autocast_context(self.device, amp_dtype = self._amp_dtype):
-            per_env_output = agent_model(
+        pkt_t = torch.from_numpy(pkt)
+        if self._on_cuda:
+            pin_buf = self._stream_pinned_pkts[s_idx]
+            if pin_buf is None or pin_buf.shape != pkt_t.shape:
+                pin_buf = torch.empty(pkt_t.shape, dtype = pkt_t.dtype, pin_memory = True)
+                self._stream_pinned_pkts[s_idx] = pin_buf
+            pin_buf.copy_(pkt_t)
+            pkt_dev = pin_buf.to(self.device, non_blocking = True)
+        else:
+            pkt_dev = pkt_t.to(self.device)
+        infer_agent = self._unwrap_ddp_only(agent_model)
+        with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
+            per_env_output = infer_agent(
                 rollout = None,
                 use_cache = True,
                 past_key_values = kv_cache,
@@ -331,10 +365,10 @@ class Sampler:
                 packed_channel_dim = self._ch_dim,
             )
         avail_probs = per_env_output.avail_probs.squeeze(1)
-        if avail_probs.device != self.buffer_device:
-            avail_probs = avail_probs.to(device = self.buffer_device)
         if avail_probs.dtype != torch.float32:
             avail_probs = avail_probs.float()
+        if avail_probs.device != self.buffer_device:
+            avail_probs = avail_probs.to(device = self.buffer_device)
         return avail_probs
 
     def _sample_actions(
@@ -485,28 +519,29 @@ class Sampler:
                 "Use rollout_step() and read sampler.envs/parsed_envs_step directly in no-commit mode."
             )
         base_agent = unwrap_distributed_module(agent_model)
+        infer_agent = self._unwrap_ddp_only(agent_model)
         refresh_vocab = getattr(base_agent, "refresh_action_vocab_cache", None)
         clear_vocab = getattr(base_agent, "clear_action_vocab_cache", None)
         try:
             with torch.inference_mode():
                 if callable(refresh_vocab):
-                    with autocast_context(self.device, amp_dtype = self._amp_dtype):
+                    with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
                         refresh_vocab()
-                self.prepare_agent_cache(agent_model = agent_model)
+                self.prepare_agent_cache(agent_model = infer_agent)
                 if self._rollout_streams == 2 and self._cpu_worker is not None:
                     if self.commit_buffer_size < self.collect_batch_size:
-                        # Ping-pong double-buffered async rollout: overlap TPU decode of Stream B
+                        # Ping-pong double-buffered async rollout: overlap TPU/CUDA decode of Stream B
                         # with CPU sampling + C++ OpenMP step_packed + buffer commit of Stream A!
-                        probs_0 = self._tpu_decode_stream(agent_model, 0)
+                        probs_0 = self._tpu_decode_stream(infer_agent, 0)
                         fut_0 = self._cpu_worker.submit(self._cpu_step_stream, 0, probs_0)
                         while True:
-                            probs_1 = self._tpu_decode_stream(agent_model, 1)
+                            probs_1 = self._tpu_decode_stream(infer_agent, 1)
                             fut_0.result()
                             if self.commit_buffer_size >= self.collect_batch_size:
                                 self._cpu_step_stream(1, probs_1)
                                 break
                             fut_1 = self._cpu_worker.submit(self._cpu_step_stream, 1, probs_1)
-                            probs_0 = self._tpu_decode_stream(agent_model, 0)
+                            probs_0 = self._tpu_decode_stream(infer_agent, 0)
                             fut_1.result()
                             if self.commit_buffer_size >= self.collect_batch_size:
                                 self._cpu_step_stream(0, probs_0)
@@ -514,7 +549,7 @@ class Sampler:
                             fut_0 = self._cpu_worker.submit(self._cpu_step_stream, 0, probs_0)
                 else:
                     while self.commit_buffer_size < self.collect_batch_size:
-                        self.rollout_step(agent_model = agent_model, sync_step_outputs_to_device = False)
+                        self.rollout_step(agent_model = infer_agent, sync_step_outputs_to_device = False)
         finally:
             if callable(clear_vocab):
                 clear_vocab()
@@ -526,7 +561,7 @@ class Sampler:
             self.last_collect_batch_cpu = collect_batch
             transfer_keys = tuple(collect_batch.keys())
             if (
-                self._on_tpu
+                (self._on_tpu or self._on_cuda)
                 and "avail_action_ids" in collect_batch.keys()
                 and callable(getattr(base_agent, "_use_action_vocab", None))
                 and base_agent._use_action_vocab()
@@ -542,7 +577,17 @@ class Sampler:
                     horizon = self.T,
                     bucket_lens = self._seq_buckets,
                 )
-            collect_batch = host_transfer.to(self.device)
+            elif self._dynamic_seq_slice:
+                host_transfer = slice_rollout_dynamic(
+                    host_transfer,
+                    horizon = self.T,
+                    align = self._dynamic_seq_align,
+                    min_len = self._dynamic_seq_min_len,
+                )
+            if self._on_cuda and host_transfer.device.type == "cpu":
+                collect_batch = host_transfer.pin_memory().to(self.device, non_blocking = True)
+            else:
+                collect_batch = host_transfer.to(self.device)
             if self._buffer_config.compact and not self._on_tpu:
                 for k in ("obs_tokens", "avail_tokens", "player_ids", "action_taken"):
                     if k in collect_batch.keys() and collect_batch[k].dtype != torch.long:
@@ -595,11 +640,32 @@ class Sampler:
         agent_model = unwrap_distributed_module(agent_model)
         if agent_model is None:
             raise TypeError("agent_model must be a torch.nn.Module.")
+        decoder_config = agent_model.decoder.config
+        kv_heads = (
+            decoder_config.num_key_value_heads
+            if decoder_config.num_key_value_heads is not None
+            else decoder_config.num_attention_heads
+        )
+        head_dim = decoder_config.hidden_size // decoder_config.num_attention_heads
+        expected_layers = int(agent_model.decoder_n_layers)
         expected_batch = self._stream_batch * self.P
         for s_idx in range(self._rollout_streams):
             kv = self._stream_kvs[s_idx]
-            if kv is not None and kv.batch_size == expected_batch and kv.max_ctx_len == self.T:
+            if (
+                kv is not None
+                and kv.batch_size == expected_batch
+                and kv.max_ctx_len == self.T
+                and kv.n_layers == expected_layers
+                and kv.num_heads == int(kv_heads)
+                and kv.head_dim == int(head_dim)
+            ):
                 continue
+            # Release any mismatched cache before allocating a new shape to avoid peak HBM doubling.
+            self._stream_kvs[s_idx] = None
+            self._stream_reset_masks_full[s_idx] = None
+            if s_idx == 0:
+                self.agent_kv = None
+                self._reset_mask_full = None
             new_kv, reset_mask = self._allocate_kv(agent_model, self._stream_batch)
             self._stream_kvs[s_idx] = new_kv
             self._stream_reset_masks_full[s_idx] = reset_mask
@@ -621,23 +687,39 @@ class Sampler:
         if not torch.any(num_steps > 0):
             return
 
-        target_t = select_seq_bucket(num_steps, horizon = self.T, bucket_lens = self._seq_buckets)
+        if self._seq_buckets:
+            target_t = select_seq_bucket(num_steps, horizon = self.T, bucket_lens = self._seq_buckets)
+        elif self._dynamic_seq_slice:
+            target_t = select_dynamic_seq_len(
+                num_steps,
+                horizon = self.T,
+                align = self._dynamic_seq_align,
+                min_len = 1,
+            )
+        else:
+            target_t = self.T
         obs_tok_src = buf["obs_tokens"]
         if target_t < int(obs_tok_src.shape[1]):
             obs_tok_src = obs_tok_src[:, :target_t].contiguous()
-        obs_tok_rebuild = obs_tok_src.to(self.device)
+        if self._on_cuda and obs_tok_src.device.type == "cpu":
+            obs_tok_rebuild = obs_tok_src.pin_memory().to(self.device, non_blocking = True)
+            num_steps_dev = num_steps.pin_memory().to(self.device, non_blocking = True)
+        else:
+            obs_tok_rebuild = obs_tok_src.to(self.device)
+            num_steps_dev = num_steps.to(self.device)
         if not self._on_tpu and obs_tok_rebuild.dtype != torch.long:
             obs_tok_rebuild = obs_tok_rebuild.to(dtype = torch.long)
         rollout = TensorDict(
             {
-                "num_steps": num_steps.to(self.device),
+                "num_steps": num_steps_dev,
                 "obs_tokens": obs_tok_rebuild,
             },
             batch_size = [self._stream_batch],
             device = self.device,
         )
-        with autocast_context(self.device, amp_dtype = self._amp_dtype):
-            agent_model(
+        infer_agent = self._unwrap_ddp_only(agent_model)
+        with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
+            infer_agent(
                 rollout = rollout,
                 use_cache = True,
                 past_key_values = kv,
@@ -710,8 +792,9 @@ class Sampler:
                 batch_size = [self.rollout_batch_size],
                 device = self.device,
             )
-            with autocast_context(self.device, amp_dtype = self._amp_dtype):
-                per_env_output = agent_model(
+            infer_agent = self._unwrap_ddp_only(agent_model)
+            with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
+                per_env_output = infer_agent(
                     rollout = step_rollout,
                     use_cache = True,
                     past_key_values = self.agent_kv,
@@ -755,8 +838,9 @@ class Sampler:
         outcome = next_parsed_envs_step.outcome
         step_done_mask = outcome["is_terminal"].to(dtype = torch.bool)
         if sync_step_outputs_to_device:
-            self.last_step_rewards = outcome["rewards"].to(dtype = torch.float32, device = self.device).clone()
-            self.last_step_is_terminal = step_done_mask.to(device = self.device).clone()
+            out_dev = self.buffer_device
+            self.last_step_rewards = outcome["rewards"].to(dtype = torch.float32, device = out_dev).clone()
+            self.last_step_is_terminal = step_done_mask.to(device = out_dev).clone()
         else:
             self.last_step_rewards = None
             self.last_step_is_terminal = None
@@ -767,4 +851,4 @@ class Sampler:
 
         self.parsed_envs_step = next_parsed_envs_step
         self._stream_steps[0] = next_parsed_envs_step
-        return step_done_mask.to(device = self.device) if sync_step_outputs_to_device else step_done_mask
+        return step_done_mask.to(device = self.buffer_device) if sync_step_outputs_to_device else step_done_mask

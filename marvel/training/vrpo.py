@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 import math
+from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from marvel.buffer import (
     BufferConfig,
     TrajectoryBuffer,
+    select_dynamic_seq_len,
+    slice_rollout_dynamic,
     slice_rollout_to_bucket,
+    slice_rollout_to_len,
     supports_bitpacked_channels,
     trajectory_field_specs,
 )
@@ -18,14 +25,30 @@ from marvel.device import autocast_context, is_tpu_device, resolve_device
 from marvel.model import Agent, CentralCritic
 from marvel.optim.common import ExponentialMovingAverageUpdater, apply_learning_rate
 from marvel.runtime.checkpoints import CheckpointState
+from marvel.runtime.opponent_pool import HistoricalOpponentPool
 from marvel.runtime.persistence import GracefulStopGuard
-from marvel.training.gae import compute_gae_from_qvalue, compute_gae_from_value_and_qpred
+from marvel.training.gae import (
+    compute_gae_from_qvalue,
+    compute_gae_from_value_and_qpred,
+    mix_doudizhu_win_rewards,
+)
 from marvel.training.losses import (
     compute_clipped_pg_loss,
     compute_qvalue_loss_from_pred,
 )
 from marvel.training.trainer import AlgorithmTrainer
 from marvel.utils import get_game_attr
+
+
+def _ddp_sync_context(model: torch.nn.Module, *, should_sync: bool):
+    if should_sync:
+        return nullcontext()
+    no_sync = getattr(model, "no_sync", None)
+    return no_sync() if callable(no_sync) else nullcontext()
+
+
+def _unwrap_ddp_only(model: torch.nn.Module) -> torch.nn.Module:
+    return model.module if isinstance(model, DDP) else model
 
 
 class VRPOTrainer(AlgorithmTrainer):
@@ -39,10 +62,33 @@ class VRPOTrainer(AlgorithmTrainer):
         chunked_critic = bool(getattr(cfg, "chunked_critic_eval", True))
         compact_replay = bool(getattr(cfg.vrpo, "replay_buffer_compact", False))
         on_tpu = is_tpu_device(runtime.device)
+        on_cuda = runtime.device.type == "cuda"
         T_horizon = int(get_game_attr(game, "max_game_horizon"))
-        seq_buckets = tuple(getattr(cfg, "tpu_seq_buckets", (128,))) if on_tpu else ()
+        use_cuda_static_buckets = on_cuda and bool(getattr(cfg, "use_compile", False)) and (not bool(getattr(cfg, "compile_dynamic_shapes", False)))
+        seq_buckets = tuple(getattr(cfg, "tpu_seq_buckets", (128,))) if (on_tpu or use_cuda_static_buckets) else ()
+        cuda_dynamic_slice = bool(getattr(cfg, "cuda_dynamic_seq_slice", True)) and on_cuda and (not seq_buckets)
+        dynamic_slice_align = 8
+        local_collect_batch_size = max(1, int(cfg.collect_batch_size) // max(int(runtime.world_size), 1))
         grad_accum_steps = max(1, int(getattr(cfg, "grad_accum_steps", 1)))
         lazy_zero_beta_ema = float(cfg.agent_merging_beta) == 0.0
+        win_reward_weight = float(getattr(cfg, "doudizhu_win_reward_weight", 0.0) or 0.0)
+        if not (0.0 <= win_reward_weight <= 1.0):
+            raise ValueError(f"doudizhu_win_reward_weight must be in [0.0, 1.0]; got {win_reward_weight}.")
+        if win_reward_weight > 0.0 and not str(cfg.game_identifier).startswith("DouDiZhu"):
+            raise ValueError("doudizhu_win_reward_weight requires a DouDiZhu game.")
+        critic_warmup_iters = max(0, int(getattr(cfg, "critic_warmup_iterations", 0) or 0))
+        role_balanced_adv = bool(getattr(cfg, "role_balanced_advantage", False))
+        opp_pool_prob = float(getattr(cfg, "opponent_pool_prob", 0.0) or 0.0)
+        opp_pool_ckpts = tuple(getattr(cfg, "opponent_pool_checkpoints", ()) or ())
+        opp_pool_snap_interval = max(0, int(getattr(cfg, "opponent_pool_snapshot_interval", 0) or 0))
+        opp_pool_max_snaps = max(0, int(getattr(cfg, "opponent_pool_max_snapshots", 8) or 0))
+        opp_pool_temp = float(getattr(cfg, "opponent_pool_temperature", 0.0) or 0.0)
+        opp_pool_batch = max(1, int(getattr(cfg, "opponent_pool_batch_size", 256) or 256))
+        use_opp_pool = opp_pool_prob > 0.0 and (bool(opp_pool_ckpts) or opp_pool_snap_interval > 0)
+        probe_interval = max(0, int(getattr(cfg, "probe_interval", 0) or 0))
+        probe_deals = max(1, int(getattr(cfg, "probe_deals", 512) or 512))
+        probe_batch_size = max(1, int(getattr(cfg, "probe_batch_size", 256) or 256))
+        probe_seed = int(getattr(cfg, "probe_seed", 20261202))
 
         with runtime:
             agent_model_base = Agent(cfg, enable_value_head = False).to(runtime.device)
@@ -72,11 +118,130 @@ class VRPOTrainer(AlgorithmTrainer):
 
             agent_model = runtime.prepare(agent_model_base)
             critic_model = runtime.prepare(critic_model_base)
+            agent_infer_model = _unwrap_ddp_only(agent_model)
+            critic_infer_model = _unwrap_ddp_only(critic_model)
+
+            opponent_pool: HistoricalOpponentPool | None = None
+            opp_pool_rng: torch.Generator | None = None
+            if use_opp_pool:
+                opponent_pool = HistoricalOpponentPool(
+                    cfg = cfg,
+                    game = game,
+                    device = runtime.device,
+                    anchor_checkpoints = opp_pool_ckpts,
+                    max_rolling_snapshots = opp_pool_max_snaps,
+                    opponent_temperature = opp_pool_temp,
+                    batch_size = min(opp_pool_batch, local_collect_batch_size),
+                    seed = int(cfg.seed) + 17 * (int(runtime.rank) + 1),
+                )
+                opp_pool_rng = torch.Generator(device = "cpu")
+                opp_pool_rng.manual_seed(int(cfg.seed) + 91823)
+
+            probe_learner_policy: Any | None = None
+            probe_anchor_policies: list[Any] | None = None
+
+            def _run_greedy_anchor_probe(cur_iter: int) -> dict[str, float]:
+                nonlocal probe_learner_policy, probe_anchor_policies
+                from marvel.eval.arena import MarvelCheckpointPolicy, evaluate_head_to_head
+
+                prev_matmul_prec = torch.get_float32_matmul_precision()
+                was_merged_training = bool(agent_model_merged.training)
+                probe_metrics: dict[str, float] = {}
+                try:
+                    use_probe_compile = bool(getattr(cfg, "use_compile", False)) and on_tpu
+                    if probe_anchor_policies is None:
+                        anchor_pols: list[Any] = []
+                        if opponent_pool is not None and opponent_pool._anchors:
+                            for idx, anchor_runner in enumerate(opponent_pool._anchors):
+                                anchor_pols.append(
+                                    MarvelCheckpointPolicy(
+                                        name = f"anchor{idx}",
+                                        agent = anchor_runner.base_agent,
+                                        device = runtime.device,
+                                        action_temp = 0.0,
+                                        amp_dtype = "none",
+                                        use_compile = use_probe_compile,
+                                    )
+                                )
+                        else:
+                            for idx, raw_ckpt in enumerate(opp_pool_ckpts):
+                                ckpt_str = str(raw_ckpt).strip()
+                                if not ckpt_str:
+                                    continue
+                                anchor_pols.append(
+                                    MarvelCheckpointPolicy(
+                                        name = f"anchor{idx}",
+                                        checkpoint = ckpt_str,
+                                        device = runtime.device,
+                                        action_temp = 0.0,
+                                        amp_dtype = "none",
+                                        use_compile = use_probe_compile,
+                                    )
+                                )
+                        probe_anchor_policies = anchor_pols
+
+                    if not probe_anchor_policies:
+                        return probe_metrics
+
+                    if probe_learner_policy is None:
+                        probe_learner_policy = MarvelCheckpointPolicy(
+                            name = "learner_ema",
+                            agent = agent_model_merged,
+                            device = runtime.device,
+                            action_temp = 0.0,
+                            amp_dtype = "none",
+                            use_compile = use_probe_compile,
+                        )
+                    else:
+                        agent_model_merged.eval()
+
+                    eff_batch = min(probe_batch_size, probe_deals)
+                    for idx, anchor_pol in enumerate(probe_anchor_policies):
+                        res = evaluate_head_to_head(
+                            left_policy = probe_learner_policy,
+                            right_policy = anchor_pol,
+                            game_name = cfg.game_name,
+                            num_deals = probe_deals,
+                            batch_size = eff_batch,
+                            seed = probe_seed,
+                        )
+                        probe_metrics[f"probe/anchor{idx}_wp"] = float(res.role_avg_win_rate.mean)
+                        probe_metrics[f"probe/anchor{idx}_adp"] = float(res.role_avg_avg_gain.mean)
+                        probe_metrics[f"probe/anchor{idx}_ll_wp"] = float(res.as_landlord_win_rate.mean)
+                        probe_metrics[f"probe/anchor{idx}_pe_wp"] = float(res.as_peasants_win_rate.mean)
+                        print(
+                            f"[Probe iter={cur_iter}] anchor{idx}: "
+                            f"WP={res.role_avg_win_rate.mean:.4f}±{res.role_avg_win_rate.ci95:.4f} "
+                            f"ADP={res.role_avg_avg_gain.mean:+.4f}±{res.role_avg_avg_gain.ci95:.4f} "
+                            f"LL={res.as_landlord_win_rate.mean:.4f} PE={res.as_peasants_win_rate.mean:.4f} "
+                            f"({res.elapsed_sec:.1f}s)",
+                            flush = True,
+                        )
+                finally:
+                    if probe_learner_policy is not None:
+                        probe_learner_policy.close()
+                    if probe_anchor_policies:
+                        for ap in probe_anchor_policies:
+                            ap.close()
+                    if hasattr(agent_model_merged, "clear_action_vocab_cache"):
+                        agent_model_merged.clear_action_vocab_cache()
+                    agent_model_merged.train(was_merged_training)
+                    target_prec = (
+                        str(getattr(cfg, "tpu_matmul_precision", "") or "").strip().lower()
+                        if on_tpu
+                        else ""
+                    )
+                    restore_prec = (
+                        target_prec if target_prec in {"medium", "high", "highest"} else prev_matmul_prec
+                    )
+                    if restore_prec in {"medium", "high", "highest"}:
+                        torch.set_float32_matmul_precision(restore_prec)
+                return probe_metrics
 
             compile_step = (
                 bool(getattr(cfg, "use_compile", False))
                 and bool(getattr(cfg, "compile_train_step", True))
-                and on_tpu
+                and (on_tpu or on_cuda)
             )
             agent_params = list(agent_model_base.parameters())
             critic_params = list(critic_model_base.parameters())
@@ -89,19 +254,47 @@ class VRPOTrainer(AlgorithmTrainer):
                 nn.utils.clip_grad_norm_(critic_params, cfg.optimizer.grad_max_norm)
                 critic_optimizer.step()
 
-            def _policy_post_fwd(mb_rollout, mb_qvalues, mb_avail_probs_new, clip_t, reg_t):
+            def _policy_post_fwd(
+                mb_rollout,
+                mb_qvalues,
+                mb_avail_probs_new,
+                clip_t,
+                reg_t,
+                seat_mask = None,
+                adv_norm_mean = None,
+                adv_norm_std = None,
+            ):
+                gae_rewards = (
+                    mix_doudizhu_win_rewards(mb_rollout["rewards"], win_reward_weight)
+                    if win_reward_weight > 0.0
+                    else None
+                )
+                avail_probs_for_v = (
+                    torch.where(
+                        seat_mask.unsqueeze(-1),
+                        mb_avail_probs_new.detach(),
+                        mb_rollout["avail_probs"].to(dtype = mb_avail_probs_new.dtype),
+                    )
+                    if seat_mask is not None
+                    else mb_avail_probs_new.detach()
+                )
                 mb_gae = compute_gae_from_qvalue(
                     mb_rollout,
                     mb_qvalues.detach(),
-                    avail_probs_new = mb_avail_probs_new.detach(),
+                    avail_probs_new = avail_probs_for_v,
                     discount_gamma = cfg.discount_gamma,
                     gae_lambda = cfg.ppo.gae_lambda,
+                    rewards_override = gae_rewards,
                 )
                 pg_loss = compute_clipped_pg_loss(
                     mb_rollout,
                     clip_coef = clip_t,
                     avail_probs_new = mb_avail_probs_new,
                     player_advantage = mb_gae.player_advantage.detach(),
+                    role_balanced_advantage = role_balanced_adv,
+                    seat_mask = seat_mask,
+                    adv_norm_mean = adv_norm_mean,
+                    adv_norm_std = adv_norm_std,
                 )
                 total_loss = pg_loss.pg_loss_mean + reg_t * pg_loss.kl_unif_mean
                 return (
@@ -114,13 +307,48 @@ class VRPOTrainer(AlgorithmTrainer):
                     pg_loss.adv_std.detach(),
                 )
 
+            def _chunk_adv_moments(chunk_rollout, chunk_qvalues, chunk_seat_mask = None):
+                gae_rewards = (
+                    mix_doudizhu_win_rewards(chunk_rollout["rewards"], win_reward_weight)
+                    if win_reward_weight > 0.0
+                    else None
+                )
+                chunk_gae = compute_gae_from_qvalue(
+                    chunk_rollout,
+                    chunk_qvalues.detach(),
+                    avail_probs_new = chunk_rollout["avail_probs"].to(dtype = chunk_qvalues.dtype),
+                    discount_gamma = cfg.discount_gamma,
+                    gae_lambda = cfg.ppo.gae_lambda,
+                    rewards_override = gae_rewards,
+                )
+                player_ids = chunk_rollout["player_ids"]
+                num_steps = chunk_rollout["num_steps"]
+                T_c = player_ids.shape[1]
+                time_range = torch.arange(T_c, device = player_ids.device).unsqueeze(0)
+                player_mask = (time_range < num_steps.unsqueeze(1)) & (player_ids >= 0)
+                if chunk_seat_mask is not None:
+                    player_mask = player_mask & chunk_seat_mask.to(dtype = torch.bool, device = player_ids.device)
+                mask_f = player_mask.to(dtype = torch.float32)
+                adv_f = chunk_gae.player_advantage.to(dtype = torch.float32)
+                c_cnt = mask_f.sum()
+                c_mean = (adv_f * mask_f).sum() / c_cnt.clamp(min = 1.0)
+                c_cent = (adv_f - c_mean) * mask_f
+                c_m2 = (c_cent * c_cent).sum()
+                return c_cnt, c_mean, c_m2
+
             def _critic_post_fwd(mb_rollout, mb_taken_qvalues, mb_state_value_pi):
+                gae_rewards = (
+                    mix_doudizhu_win_rewards(mb_rollout["rewards"], win_reward_weight)
+                    if win_reward_weight > 0.0
+                    else None
+                )
                 mb_gae = compute_gae_from_value_and_qpred(
                     mb_rollout,
                     value = mb_state_value_pi.detach(),
                     qvalue_pred = mb_taken_qvalues.detach(),
                     discount_gamma = cfg.discount_gamma,
                     gae_lambda = cfg.vrpo.gae_lambda,
+                    rewards_override = gae_rewards,
                 )
                 qvalue_loss = compute_qvalue_loss_from_pred(
                     mb_rollout,
@@ -133,20 +361,33 @@ class VRPOTrainer(AlgorithmTrainer):
                     qvalue_loss.qv_td1_loss_mean.detach(),
                 )
 
-            if compile_step:
+            if compile_step and on_tpu:
                 agent_clip_and_step = torch.compile(_agent_clip_and_step, backend = "tpu", dynamic = False)
                 critic_clip_and_step = torch.compile(_critic_clip_and_step, backend = "tpu", dynamic = False)
                 policy_post_fwd_fn = torch.compile(_policy_post_fwd, backend = "tpu", dynamic = False)
+                chunk_adv_moments_fn = torch.compile(_chunk_adv_moments, backend = "tpu", dynamic = False)
                 critic_post_fwd_fn = torch.compile(_critic_post_fwd, backend = "tpu", dynamic = False)
+            elif compile_step and on_cuda:
+                # Keep optimizer clip+step eager on CUDA (AdamW uses fused=True; Muon batches GEMMs by shape)
+                # while fusing elementwise GAE/PPO/Huber kernels via Inductor.
+                cuda_dyn = not bool(seq_buckets)
+                agent_clip_and_step = _agent_clip_and_step
+                critic_clip_and_step = _critic_clip_and_step
+                policy_post_fwd_fn = torch.compile(_policy_post_fwd, backend = "inductor", dynamic = cuda_dyn)
+                chunk_adv_moments_fn = torch.compile(_chunk_adv_moments, backend = "inductor", dynamic = cuda_dyn)
+                critic_post_fwd_fn = torch.compile(_critic_post_fwd, backend = "inductor", dynamic = cuda_dyn)
             else:
                 agent_clip_and_step = _agent_clip_and_step
                 critic_clip_and_step = _critic_clip_and_step
                 policy_post_fwd_fn = _policy_post_fwd
+                chunk_adv_moments_fn = _chunk_adv_moments
                 critic_post_fwd_fn = _critic_post_fwd
 
             # 0D device tensors avoid recompilations when clip/reg schedules decay after stable_iterations.
             clip_coef_t = torch.tensor(float(cfg.ppo.base_clip_coef), dtype = torch.float32, device = runtime.device)
             reg_coef_t = torch.tensor(float(cfg.ppo.base_reg_coef), dtype = torch.float32, device = runtime.device)
+            batch_adv_mean_t = torch.zeros((), dtype = torch.float32, device = runtime.device)
+            batch_adv_std_t = torch.ones((), dtype = torch.float32, device = runtime.device)
 
             policy_epochs = cfg.ppo.agent_epoch
             aux_phase_epochs = cfg.vrpo.aux_epoch
@@ -193,10 +434,20 @@ class VRPOTrainer(AlgorithmTrainer):
                 batch = replay_buffer.sample(batch_n, keys = replay_keys, cast_to_long = False)
                 if seq_buckets:
                     batch = slice_rollout_to_bucket(batch, horizon = T_horizon, bucket_lens = seq_buckets)
+                elif cuda_dynamic_slice:
+                    batch = slice_rollout_dynamic(
+                        batch,
+                        horizon = T_horizon,
+                        align = dynamic_slice_align,
+                        min_len = 16,
+                    )
                 return batch
 
             def _to_train_device(host_batch):
-                dev_batch = host_batch.to(runtime.device)
+                if on_cuda and host_batch.device.type == "cpu":
+                    dev_batch = host_batch.pin_memory().to(runtime.device, non_blocking = True)
+                else:
+                    dev_batch = host_batch.to(runtime.device)
                 if not on_tpu and compact_replay:
                     dev_batch = TrajectoryBuffer.restore_long_dtypes(dev_batch)
                 return dev_batch
@@ -212,34 +463,117 @@ class VRPOTrainer(AlgorithmTrainer):
                         clip_coef_t.fill_(float(sched.clip_coef))
                         reg_coef_t.fill_(float(sched.reg_coef))
 
-                        rollout = runtime.collect_trajectories(agent_model = agent_model)
-                        runtime.log_rollouts(rollout = rollout)
+                        in_critic_warmup = (iteration - runtime.start_iteration) < critic_warmup_iters
+                        use_pool_iter = False
+                        opp_spec: tuple[bool, int] | None = None
+                        if use_opp_pool and opponent_pool is not None:
+                            if runtime.is_primary:
+                                use_pool_iter = (
+                                    opponent_pool.size > 0
+                                    and len(replay_buffer) >= local_collect_batch_size
+                                    and not in_critic_warmup
+                                    and opp_pool_rng is not None
+                                    and float(torch.rand((), generator = opp_pool_rng).item()) < opp_pool_prob
+                                )
+                                if use_pool_iter and runtime.distributed.enabled:
+                                    opp_spec = opponent_pool.sample_opponent_spec()
+                            if runtime.distributed.enabled:
+                                decision = runtime.broadcast_object((use_pool_iter, opp_spec), src = 0)
+                                use_pool_iter = bool(decision[0])
+                                opp_spec = decision[1]
+                        opp_pool_stats: dict[str, object] | None = None
+                        if use_pool_iter:
+                            assert opponent_pool is not None
+                            rollout, _pool_cpu, opp_pool_stats = opponent_pool.collect(
+                                agent_model = agent_model,
+                                collect_batch_size = local_collect_batch_size,
+                                opponent_spec = opp_spec,
+                            )
+                            rollout_seat_mask: torch.Tensor | None = rollout["trainable_seat_mask"]
+                            rollout_behavior_probs: torch.Tensor | None = rollout["avail_probs"]
+                            # Keep rollout TensorDict keys identical to self-play batches for compiled models.
+                            rollout_model_keys = tuple(k for k in rollout.keys() if k != "trainable_seat_mask")
+                            rollout = rollout.select(*rollout_model_keys)
+                        else:
+                            rollout = runtime.collect_trajectories(agent_model = agent_model)
+                            runtime.log_rollouts(rollout = rollout)
+                            rollout_seat_mask = (
+                                torch.ones_like(rollout["player_ids"], dtype = torch.bool)
+                                if use_opp_pool
+                                else None
+                            )
+                            rollout_behavior_probs = None
+
                         collect_batch_size = int(rollout["num_steps"].shape[0])
+                        rollout_T = int(rollout["player_ids"].shape[1])
+                        rollout_num_steps_cpu = (
+                            (
+                                runtime.last_rollout_cpu["num_steps"]
+                                if (
+                                    not use_pool_iter
+                                    and runtime.last_rollout_cpu is not None
+                                    and runtime.last_rollout_cpu["num_steps"].device.type == "cpu"
+                                )
+                                else rollout["num_steps"].detach().cpu()
+                            )
+                            if cuda_dynamic_slice
+                            else None
+                        )
                         mini_batch_size = max(1, math.ceil(collect_batch_size / cfg.mini_batches))
                         micro_batch_size = max(1, math.ceil(mini_batch_size / grad_accum_steps))
 
-                        with torch.no_grad():
-                            if chunked_critic and collect_batch_size > micro_batch_size:
-                                q_chunks = []
-                                for start in range(0, collect_batch_size, micro_batch_size):
-                                    end = min(start + micro_batch_size, collect_batch_size)
-                                    chunk_rollout = rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end]
+                        roll_qvalues: torch.Tensor | None = None
+                        if not in_critic_warmup:
+                            with torch.no_grad():
+                                if chunked_critic and collect_batch_size > micro_batch_size:
+                                    if cuda_dynamic_slice and rollout_num_steps_cpu is not None:
+                                        roll_qvalues = None
+                                        for start in range(0, collect_batch_size, micro_batch_size):
+                                            end = min(start + micro_batch_size, collect_batch_size)
+                                            chunk_rollout = rollout[start:end]
+                                            t_chunk = select_dynamic_seq_len(
+                                                rollout_num_steps_cpu[start:end],
+                                                horizon = rollout_T,
+                                                align = dynamic_slice_align,
+                                                min_len = 16,
+                                            )
+                                            if t_chunk < rollout_T:
+                                                chunk_rollout = slice_rollout_to_len(
+                                                    chunk_rollout,
+                                                    target_t = t_chunk,
+                                                    horizon = rollout_T,
+                                                )
+                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                q_out = critic_infer_model(rollout = chunk_rollout).qvalues.detach().float()
+                                            if roll_qvalues is None:
+                                                roll_qvalues = torch.zeros(
+                                                    (collect_batch_size, rollout_T, q_out.shape[2], q_out.shape[3]),
+                                                    dtype = torch.float32,
+                                                    device = runtime.device,
+                                                )
+                                            roll_qvalues[start:end, :t_chunk] = q_out
+                                    else:
+                                        q_chunks = []
+                                        for start in range(0, collect_batch_size, micro_batch_size):
+                                            end = min(start + micro_batch_size, collect_batch_size)
+                                            chunk_rollout = rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end]
+                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                q_out = critic_infer_model(rollout = chunk_rollout)
+                                            q_chunks.append(q_out.qvalues.detach().float())
+                                        roll_qvalues = torch.cat(q_chunks, dim = 0)
+                                else:
                                     with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                        q_out = critic_model(rollout = chunk_rollout)
-                                    q_chunks.append(q_out.qvalues.detach().float())
-                                roll_qvalues = torch.cat(q_chunks, dim = 0)
-                            else:
-                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                    roll_critic_output = critic_model(rollout = rollout)
-                                roll_qvalues = roll_critic_output.qvalues.detach().float()
+                                        roll_critic_output = critic_infer_model(rollout = rollout)
+                                    roll_qvalues = roll_critic_output.qvalues.detach().float()
 
-                        # Add directly from host CPU copy when available (eliminates redundant TPU->CPU D2H copy).
-                        replay_source = (
-                            runtime.last_rollout_cpu
-                            if (runtime.last_rollout_cpu is not None and rollout_buffer_device.type == "cpu")
-                            else rollout
-                        )
-                        replay_buffer.add(replay_source)
+                        # Add pure self-play rollouts to replay buffer (avoid mixing frozen opponent seats into replay).
+                        if not use_pool_iter:
+                            replay_source = (
+                                runtime.last_rollout_cpu
+                                if (runtime.last_rollout_cpu is not None and rollout_buffer_device.type == "cpu")
+                                else rollout
+                            )
+                            replay_buffer.add(replay_source)
 
                         # Prefetch first replay batch early so CPU random-gather + T-slicing overlaps the entire policy phase!
                         next_replay_future: Future | None = None
@@ -248,83 +582,219 @@ class VRPOTrainer(AlgorithmTrainer):
 
                         log_param_stats = runtime.param_stats_due()
 
-                        # Policy updates (defer metric .item() host syncs until end of phase!)
+                        # Policy updates (skipped during critic_warmup_iterations so Q-values calibrate first).
                         deferred_policy_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
-                        for epoch in range(policy_epochs):
-                            indices = torch.randperm(collect_batch_size, device = runtime.device)
-
-                            for start in range(0, collect_batch_size, mini_batch_size):
-                                end = min(start + mini_batch_size, collect_batch_size)
-                                if end <= start:
-                                    continue
-
-                                is_first = (epoch == 0 and start == 0)
-                                is_last = (epoch == policy_epochs - 1 and end >= collect_batch_size)
-
-                                agent_optimizer.zero_grad(set_to_none = True)
-                                num_micro = max(1, math.ceil((end - start) / micro_batch_size))
-                                inv_micro = 1.0 / float(num_micro)
-                                last_pg_metrics: tuple[torch.Tensor, ...] | None = None
-                                for m_start in range(start, end, micro_batch_size):
-                                    m_end = min(m_start + micro_batch_size, end)
-                                    # Index directly so every minibatch tensor has storage_offset == 0 (required by TorchTPU compile).
-                                    mb_idx = indices[m_start:m_end]
-                                    mb_rollout = rollout[mb_idx]
-                                    mb_qvalues = roll_qvalues[mb_idx]
-
-                                    with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                        mb_agent_output = agent_model(rollout = mb_rollout)
-
-                                    mb_avail_probs_new = mb_agent_output.avail_probs.float()
-                                    (
-                                        agent_loss_mean,
-                                        pg_loss_m,
-                                        kl_unif_m,
-                                        kl_ref_m,
-                                        clip_frac_m,
-                                        adv_mean_m,
-                                        adv_std_m,
-                                    ) = policy_post_fwd_fn(
-                                        mb_rollout,
-                                        mb_qvalues,
-                                        mb_avail_probs_new,
-                                        clip_coef_t,
-                                        reg_coef_t,
+                        if not in_critic_warmup:
+                            assert roll_qvalues is not None
+                            if not role_balanced_adv:
+                                # Compute whole-batch (collect_batch_size) advantage mean/std once in
+                                # static micro_batch_size chunks (zero extra model forwards, avoids VMEM spill).
+                                with torch.no_grad():
+                                    cnt_chunks: list[torch.Tensor] = []
+                                    mean_chunks: list[torch.Tensor] = []
+                                    m2_chunks: list[torch.Tensor] = []
+                                    adv_rollout = rollout.select(
+                                        "num_steps",
+                                        "player_ids",
+                                        "action_taken",
+                                        "rewards",
+                                        "avail_probs",
                                     )
-                                    scaled_loss = agent_loss_mean if num_micro == 1 else (agent_loss_mean * inv_micro)
-                                    scaled_loss.backward()
-                                    last_pg_metrics = (
-                                        pg_loss_m,
-                                        kl_unif_m,
-                                        kl_ref_m,
-                                        clip_frac_m,
-                                        adv_mean_m,
-                                        adv_std_m,
-                                    )
-
-                                if is_first and log_param_stats:
-                                    nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm)
-                                    runtime.capture_param_stats(agent_model_base, "agent_stats")
-                                    agent_optimizer.step()
-                                else:
-                                    agent_clip_and_step()
-
-                                if (is_first or is_last) and last_pg_metrics is not None:
-                                    tag = "agent_initial" if is_first else "agent"
-                                    pg_loss_m, kl_unif_m, kl_ref_m, clip_frac_m, adv_mean_m, adv_std_m = last_pg_metrics
-                                    deferred_policy_metrics.append(
-                                        (
-                                            tag,
-                                            {
-                                                "pg_loss": pg_loss_m,
-                                                "kl_unif": kl_unif_m,
-                                                "kl_ref": kl_ref_m,
-                                                "clip_frac": clip_frac_m,
-                                                "adv_mean": adv_mean_m,
-                                                "adv_std": adv_std_m,
-                                            },
+                                    for c_start in range(0, collect_batch_size, micro_batch_size):
+                                        c_end = min(c_start + micro_batch_size, collect_batch_size)
+                                        chunk_rollout = (
+                                            adv_rollout[c_start:c_end].clone()
+                                            if (on_tpu and c_start > 0)
+                                            else adv_rollout[c_start:c_end]
                                         )
+                                        chunk_qvalues = (
+                                            roll_qvalues[c_start:c_end].clone()
+                                            if (on_tpu and c_start > 0)
+                                            else roll_qvalues[c_start:c_end]
+                                        )
+                                        if rollout_seat_mask is not None:
+                                            chunk_seat_mask = (
+                                                rollout_seat_mask[c_start:c_end].clone()
+                                                if (on_tpu and c_start > 0)
+                                                else rollout_seat_mask[c_start:c_end]
+                                            )
+                                            c_cnt, c_mean, c_m2 = chunk_adv_moments_fn(
+                                                chunk_rollout,
+                                                chunk_qvalues,
+                                                chunk_seat_mask,
+                                            )
+                                        else:
+                                            c_cnt, c_mean, c_m2 = chunk_adv_moments_fn(
+                                                chunk_rollout,
+                                                chunk_qvalues,
+                                            )
+                                        cnt_chunks.append(c_cnt)
+                                        mean_chunks.append(c_mean)
+                                        m2_chunks.append(c_m2)
+                                    cnts = torch.stack(cnt_chunks)
+                                    means = torch.stack(mean_chunks)
+                                    m2s = torch.stack(m2_chunks)
+                                    tot_cnt = cnts.sum()
+                                    tot_mean = (cnts * means).sum() / tot_cnt.clamp(min = 1.0)
+                                    tot_m2 = (m2s + cnts * (means - tot_mean).pow(2)).sum()
+                                    if runtime.distributed.enabled:
+                                        local_stats = torch.stack([
+                                            tot_cnt.to(dtype = torch.float64),
+                                            tot_mean.to(dtype = torch.float64),
+                                            tot_m2.to(dtype = torch.float64),
+                                        ])
+                                        gathered_stats = [torch.empty_like(local_stats) for _ in range(runtime.world_size)]
+                                        dist.all_gather(gathered_stats, local_stats)
+                                        all_stats = torch.stack(gathered_stats, dim = 0)
+                                        g_cnts = all_stats[:, 0]
+                                        g_means = all_stats[:, 1]
+                                        g_m2s = all_stats[:, 2]
+                                        g_tot_cnt = g_cnts.sum()
+                                        g_tot_mean = (g_cnts * g_means).sum() / g_tot_cnt.clamp(min = 1.0)
+                                        g_tot_m2 = (g_m2s + g_cnts * (g_means - g_tot_mean).pow(2)).sum()
+                                        tot_cnt = g_tot_cnt.to(dtype = torch.float32)
+                                        tot_mean = g_tot_mean.to(dtype = torch.float32)
+                                        tot_m2 = g_tot_m2.to(dtype = torch.float32)
+                                    tot_std = torch.sqrt(
+                                        (tot_m2 / (tot_cnt - 1.0).clamp(min = 1.0)).clamp(min = 0.0)
                                     )
+                                    batch_adv_mean_t.copy_(tot_mean)
+                                    batch_adv_std_t.copy_(tot_std)
+
+                            for epoch in range(policy_epochs):
+                                if cuda_dynamic_slice and rollout_num_steps_cpu is not None:
+                                    indices_cpu = torch.randperm(collect_batch_size)
+                                    indices = indices_cpu.to(runtime.device, non_blocking = True)
+                                else:
+                                    indices_cpu = None
+                                    indices = torch.randperm(collect_batch_size, device = runtime.device)
+
+                                for start in range(0, collect_batch_size, mini_batch_size):
+                                    end = min(start + mini_batch_size, collect_batch_size)
+                                    if end <= start:
+                                        continue
+
+                                    is_first = (epoch == 0 and start == 0)
+                                    is_last = (epoch == policy_epochs - 1 and end >= collect_batch_size)
+
+                                    agent_optimizer.zero_grad(set_to_none = True)
+                                    num_micro = max(1, math.ceil((end - start) / micro_batch_size))
+                                    inv_micro = 1.0 / float(num_micro)
+                                    last_pg_metrics: tuple[torch.Tensor, ...] | None = None
+                                    for m_idx, m_start in enumerate(range(start, end, micro_batch_size)):
+                                        m_end = min(m_start + micro_batch_size, end)
+                                        is_last_micro = (m_idx == num_micro - 1)
+                                        # Index directly so every minibatch tensor has storage_offset == 0 (required by TorchTPU compile).
+                                        mb_idx = indices[m_start:m_end]
+                                        mb_rollout = rollout[mb_idx]
+                                        mb_qvalues = roll_qvalues[mb_idx]
+                                        mb_seat_mask = rollout_seat_mask[mb_idx] if rollout_seat_mask is not None else None
+                                        if cuda_dynamic_slice and rollout_num_steps_cpu is not None and indices_cpu is not None:
+                                            t_mb = select_dynamic_seq_len(
+                                                rollout_num_steps_cpu[indices_cpu[m_start:m_end]],
+                                                horizon = rollout_T,
+                                                align = dynamic_slice_align,
+                                                min_len = 16,
+                                            )
+                                            if t_mb < rollout_T:
+                                                mb_rollout = slice_rollout_to_len(
+                                                    mb_rollout,
+                                                    target_t = t_mb,
+                                                    horizon = rollout_T,
+                                                )
+                                                mb_qvalues = mb_qvalues[:, :t_mb].contiguous()
+                                                if mb_seat_mask is not None:
+                                                    mb_seat_mask = mb_seat_mask[:, :t_mb].contiguous()
+
+                                        with _ddp_sync_context(agent_model, should_sync = is_last_micro):
+                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                mb_agent_output = agent_model(rollout = mb_rollout)
+
+                                            mb_avail_probs_new = mb_agent_output.avail_probs.float()
+                                            if mb_seat_mask is not None:
+                                                if not role_balanced_adv:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                        mb_seat_mask,
+                                                        batch_adv_mean_t,
+                                                        batch_adv_std_t,
+                                                    )
+                                                else:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                        mb_seat_mask,
+                                                    )
+                                            else:
+                                                if not role_balanced_adv:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                        None,
+                                                        batch_adv_mean_t,
+                                                        batch_adv_std_t,
+                                                    )
+                                                else:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                    )
+                                            (
+                                                agent_loss_mean,
+                                                pg_loss_m,
+                                                kl_unif_m,
+                                                kl_ref_m,
+                                                clip_frac_m,
+                                                adv_mean_m,
+                                                adv_std_m,
+                                            ) = policy_out
+                                            scaled_loss = agent_loss_mean if num_micro == 1 else (agent_loss_mean * inv_micro)
+                                            scaled_loss.backward()
+                                        last_pg_metrics = (
+                                            pg_loss_m,
+                                            kl_unif_m,
+                                            kl_ref_m,
+                                            clip_frac_m,
+                                            adv_mean_m,
+                                            adv_std_m,
+                                        )
+
+                                    if is_first and log_param_stats:
+                                        nn.utils.clip_grad_norm_(agent_params, cfg.optimizer.grad_max_norm)
+                                        runtime.capture_param_stats(agent_model_base, "agent_stats")
+                                        agent_optimizer.step()
+                                    else:
+                                        agent_clip_and_step()
+
+                                    if (is_first or is_last) and last_pg_metrics is not None:
+                                        tag = "agent_initial" if is_first else "agent"
+                                        pg_loss_m, kl_unif_m, kl_ref_m, clip_frac_m, adv_mean_m, adv_std_m = last_pg_metrics
+                                        deferred_policy_metrics.append(
+                                            (
+                                                tag,
+                                                {
+                                                    "pg_loss": pg_loss_m,
+                                                    "kl_unif": kl_unif_m,
+                                                    "kl_ref": kl_ref_m,
+                                                    "clip_frac": clip_frac_m,
+                                                    "adv_mean": adv_mean_m,
+                                                    "adv_std": adv_std_m,
+                                                },
+                                            )
+                                        )
 
                         for tag, mdict in deferred_policy_metrics:
                             runtime.capture_metrics(
@@ -336,6 +806,7 @@ class VRPOTrainer(AlgorithmTrainer):
                         collect_batch = rollout.select(*replay_keys)
                         if collect_batch.device != runtime.device:
                             collect_batch = collect_batch.to(runtime.device)
+                        collect_num_steps_cpu = rollout_num_steps_cpu
                         deferred_critic_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
                         refresh_vocab = getattr(agent_model_base, "refresh_action_vocab_cache", None)
                         clear_vocab = getattr(agent_model_base, "clear_action_vocab_cache", None)
@@ -352,8 +823,16 @@ class VRPOTrainer(AlgorithmTrainer):
                                 total_trajectories = int(collect_batch.batch_size[0])
                                 if total_trajectories == 0:
                                     continue
+                                collect_T = int(collect_batch["player_ids"].shape[1])
 
-                                perm = torch.randperm(total_trajectories, device = runtime.device)
+                                if cuda_dynamic_slice:
+                                    if collect_num_steps_cpu is None or int(collect_num_steps_cpu.shape[0]) != total_trajectories:
+                                        collect_num_steps_cpu = collect_batch["num_steps"].detach().cpu()
+                                    perm_cpu = torch.randperm(total_trajectories)
+                                    perm = perm_cpu.to(runtime.device, non_blocking = True)
+                                else:
+                                    perm_cpu = None
+                                    perm = torch.randperm(total_trajectories, device = runtime.device)
 
                                 for start in range(0, total_trajectories, mini_batch_size):
                                     end = min(start + mini_batch_size, total_trajectories)
@@ -367,34 +846,63 @@ class VRPOTrainer(AlgorithmTrainer):
                                     num_micro = max(1, math.ceil((end - start) / micro_batch_size))
                                     inv_micro = 1.0 / float(num_micro)
                                     last_qv_metrics: tuple[torch.Tensor, torch.Tensor] | None = None
-                                    for m_start in range(start, end, micro_batch_size):
+                                    for m_idx, m_start in enumerate(range(start, end, micro_batch_size)):
                                         m_end = min(m_start + micro_batch_size, end)
-                                        mb_rollout = collect_batch[perm[m_start:m_end]]
+                                        is_last_micro = (m_idx == num_micro - 1)
+                                        mb_perm = perm[m_start:m_end]
+                                        mb_rollout = collect_batch[mb_perm]
+                                        t_mb = collect_T
+                                        if cuda_dynamic_slice and collect_num_steps_cpu is not None and perm_cpu is not None:
+                                            t_mb = select_dynamic_seq_len(
+                                                collect_num_steps_cpu[perm_cpu[m_start:m_end]],
+                                                horizon = collect_T,
+                                                align = dynamic_slice_align,
+                                                min_len = 16,
+                                            )
+                                            if t_mb < collect_T:
+                                                mb_rollout = slice_rollout_to_len(
+                                                    mb_rollout,
+                                                    target_t = t_mb,
+                                                    horizon = collect_T,
+                                                )
 
                                         with torch.no_grad():
                                             with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                                mb_agent_output = agent_model(rollout = mb_rollout)
+                                                mb_agent_output = agent_infer_model(rollout = mb_rollout)
                                             mb_avail_probs_new = mb_agent_output.avail_probs.float()
+                                            if (
+                                                use_pool_iter
+                                                and aux_ep == 0
+                                                and rollout_seat_mask is not None
+                                                and rollout_behavior_probs is not None
+                                            ):
+                                                mb_sm = rollout_seat_mask[mb_perm]
+                                                mb_bp = rollout_behavior_probs[mb_perm].float()
+                                                if t_mb < collect_T:
+                                                    mb_sm = mb_sm[:, :t_mb]
+                                                    mb_bp = mb_bp[:, :t_mb]
+                                                mb_avail_probs_new = torch.where(mb_sm.unsqueeze(-1), mb_avail_probs_new, mb_bp)
 
-                                        with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                            mb_critic_out = critic_model(
-                                                rollout = mb_rollout,
-                                                avail_probs_for_value = mb_avail_probs_new,
+                                        with _ddp_sync_context(critic_model, should_sync = is_last_micro):
+                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                mb_critic_out = critic_model(
+                                                    rollout = mb_rollout,
+                                                    avail_probs_for_value = mb_avail_probs_new,
+                                                )
+                                            mb_taken_qvalues = mb_critic_out.taken_qvalues.float()
+                                            mb_state_value_pi = mb_critic_out.state_values.float()
+
+                                            qv_lbd_loss_mean, qv_td1_loss_mean = critic_post_fwd_fn(
+                                                mb_rollout,
+                                                mb_taken_qvalues,
+                                                mb_state_value_pi,
                                             )
-                                        mb_taken_qvalues = mb_critic_out.taken_qvalues.float()
-                                        mb_state_value_pi = mb_critic_out.state_values.float()
-
-                                        qv_lbd_loss_mean, qv_td1_loss_mean = critic_post_fwd_fn(
-                                            mb_rollout,
-                                            mb_taken_qvalues,
-                                            mb_state_value_pi,
-                                        )
-                                        scaled_qv = (
-                                            qv_lbd_loss_mean
-                                            if num_micro == 1
-                                            else (qv_lbd_loss_mean * inv_micro)
-                                        )
-                                        scaled_qv.backward()
+                                            scaled_qv = (
+                                                qv_lbd_loss_mean
+                                                if num_micro == 1
+                                                else (qv_lbd_loss_mean * inv_micro)
+                                            )
+                                            scaled_qv.backward()
                                         last_qv_metrics = (qv_lbd_loss_mean.detach(), qv_td1_loss_mean)
 
                                     if is_first_critic and log_param_stats:
@@ -422,6 +930,11 @@ class VRPOTrainer(AlgorithmTrainer):
                                         host_replay = next_replay_future.result()
                                     else:
                                         host_replay = _sample_replay_host(collect_batch_size)
+                                    collect_num_steps_cpu = (
+                                        host_replay["num_steps"].detach().cpu()
+                                        if cuda_dynamic_slice
+                                        else None
+                                    )
                                     collect_batch = _to_train_device(host_replay)
                         finally:
                             if callable(clear_vocab):
@@ -432,28 +945,76 @@ class VRPOTrainer(AlgorithmTrainer):
                                 {f"{tag}/{k}": runtime.reduce_mean(v) for k, v in mdict.items()}
                             )
 
-                        if not lazy_zero_beta_ema:
+                        if not lazy_zero_beta_ema and not in_critic_warmup:
                             agent_model_merge_updater.step(iteration = iteration)
 
-                        runtime.capture_metrics(
-                            {
-                                "agent/learning_rate": sched.agent_lr,
-                                "agent/clip_coef": sched.clip_coef,
-                                "agent/reg_coef": sched.reg_coef,
-                                "critic/learning_rate": critic_lr,
-                                "buffer/replay_buffer_size": runtime.reduce_sum(len(replay_buffer)),
-                            }
-                        )
+                        if (
+                            opponent_pool is not None
+                            and opp_pool_snap_interval > 0
+                            and not in_critic_warmup
+                            and (iteration % opp_pool_snap_interval == 0)
+                        ):
+                            snap_src = agent_model_base if lazy_zero_beta_ema else agent_model_merged
+                            opponent_pool.add_snapshot(snap_src, label = f"ema_iter_{iteration}")
+
+                        step_metrics: dict[str, Any] = {
+                            "agent/learning_rate": sched.agent_lr,
+                            "agent/clip_coef": sched.clip_coef,
+                            "agent/reg_coef": sched.reg_coef,
+                            "critic/learning_rate": critic_lr,
+                            "buffer/replay_buffer_size": runtime.reduce_sum(len(replay_buffer)),
+                            "train/critic_warmup": 1.0 if in_critic_warmup else 0.0,
+                        }
+                        if use_opp_pool:
+                            step_metrics["opponent_pool/active"] = 1.0 if use_pool_iter else 0.0
+                            if opp_pool_stats is not None:
+                                r_wp = runtime.reduce_mean(float(opp_pool_stats["role_avg_wp"]))
+                                r_adp = runtime.reduce_mean(float(opp_pool_stats["role_avg_adp"]))
+                                l_wp = runtime.reduce_mean(float(opp_pool_stats["landlord_wp"]))
+                                p_wp = runtime.reduce_mean(float(opp_pool_stats["peasant_wp"]))
+                                step_metrics["opponent_pool/role_avg_wp"] = r_wp
+                                step_metrics["opponent_pool/role_avg_adp"] = r_adp
+                                step_metrics["opponent_pool/landlord_wp"] = l_wp
+                                step_metrics["opponent_pool/peasant_wp"] = p_wp
+                                if bool(opp_pool_stats.get("opponent_is_anchor", False)):
+                                    step_metrics["opponent_pool/anchor_wp"] = r_wp
+                                    step_metrics["opponent_pool/anchor_adp"] = r_adp
+                                else:
+                                    step_metrics["opponent_pool/rolling_wp"] = r_wp
+                        runtime.capture_metrics(step_metrics)
 
                         rollout = None
                         roll_qvalues = None
                         collect_batch = None
+                        probe_due_any = (
+                            probe_interval > 0
+                            and not in_critic_warmup
+                            and (
+                                (iteration % probe_interval == 0)
+                                or (iteration == runtime.start_iteration + critic_warmup_iters)
+                            )
+                        )
+                        if probe_due_any:
+                            if runtime.is_primary:
+                                if lazy_zero_beta_ema:
+                                    agent_model_merge_updater.sync()
+                                probe_metrics = _run_greedy_anchor_probe(int(iteration))
+                                if probe_metrics:
+                                    runtime.capture_metrics(probe_metrics)
+                            if runtime.distributed.enabled:
+                                runtime.barrier()
                         runtime.log_metrics()
                         runtime.progress_bar_step()
                         need_ckpt = runtime.checkpoint_due()
                         need_eval = runtime.evaluation_due()
                         time_budget_hit = runtime.time_budget_exceeded()
                         should_stop = bool(stop_guard.stop_requested or time_budget_hit)
+                        if runtime.distributed.enabled:
+                            sync_flags = runtime.broadcast_object(
+                                (bool(time_budget_hit), bool(should_stop)),
+                                src = 0,
+                            )
+                            time_budget_hit, should_stop = bool(sync_flags[0]), bool(sync_flags[1])
                         if lazy_zero_beta_ema and (need_ckpt or need_eval or should_stop):
                             agent_model_merge_updater.sync()
                         if need_ckpt:

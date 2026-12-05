@@ -71,9 +71,9 @@ class ModuleCompiler:
         if not hasattr(torch, "compile"):
             raise RuntimeError("torch.compile unavailable; disable --use-compile or install torch>=2.0.")
 
-        compile_kwargs = {"backend": self.settings.backend}
-        if "dynamic" in inspect.signature(torch.compile).parameters and not self.settings.dynamic_shapes:
-            compile_kwargs["dynamic"] = False
+        compile_kwargs: dict[str, object] = {"backend": self.settings.backend}
+        if "dynamic" in inspect.signature(torch.compile).parameters:
+            compile_kwargs["dynamic"] = bool(self.settings.dynamic_shapes)
         compiled = torch.compile(module, **compile_kwargs)
         self._log_enabled_once()
         return compiled

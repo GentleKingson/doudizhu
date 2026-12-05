@@ -127,13 +127,20 @@ class MarvelCheckpointPolicy:
         action_temp: float = 0.0,
         amp_dtype: str | torch.dtype | None = None,
         use_compile: bool | None = None,
-        checkpoint_state_key: str = "agent_state_dict",
+        checkpoint_state_key: str = "agent_state_key_unset",
+        tpu_matmul_precision: str | None = None,
     ) -> None:
+        if checkpoint_state_key == "agent_state_key_unset":
+            checkpoint_state_key = "agent_state_dict"
         self.name = str(name)
         self.device = resolve_device(device, allow_fallback = True)
         self.action_temp = float(action_temp)
         self.amp_dtype = amp_dtype
         self._use_compile = is_tpu_device(self.device) if use_compile is None else bool(use_compile)
+        if tpu_matmul_precision is not None:
+            self.tpu_matmul_precision = str(tpu_matmul_precision).strip().lower()
+        else:
+            self.tpu_matmul_precision = "high" if parse_amp_dtype(amp_dtype) is None else "medium"
 
         if agent is not None:
             self.agent = agent.to(self.device).eval()
@@ -158,6 +165,7 @@ class MarvelCheckpointPolicy:
         self._batch_size: int = 0
         self._num_players: int = 3
         self._ones_steps: torch.Tensor | None = None
+        self.last_top1_probs: np.ndarray | None = None
 
     def prepare(self, *, batch_size: int, game: Any) -> None:
         self._batch_size = int(batch_size)
@@ -169,7 +177,8 @@ class MarvelCheckpointPolicy:
             else None
         )
         if is_tpu_device(self.device):
-            torch.set_float32_matmul_precision("medium")
+            if self.tpu_matmul_precision:
+                torch.set_float32_matmul_precision(self.tpu_matmul_precision)
             if self._use_compile and not self._compiled_once:
                 self._call_agent = torch.compile(self.agent, backend = "tpu", dynamic = False)
                 self._compiled_once = True
@@ -229,9 +238,10 @@ class MarvelCheckpointPolicy:
         probs = out.avail_probs.squeeze(1).float().detach().cpu().numpy()
         weights = parsed_step["avail_weights"].detach().cpu().numpy()
         legal_mask = weights > 0
+        masked_probs = np.where(legal_mask, probs, -1.0)
+        self.last_top1_probs = np.maximum(np.max(masked_probs, axis = 1), 0.0).astype(np.float64)
 
         if self.action_temp <= 0.0:
-            masked_probs = np.where(legal_mask, probs, -1.0)
             return np.argmax(masked_probs, axis = 1).astype(np.int64)
 
         log_p = np.log(np.clip(probs, 1e-9, 1.0))

@@ -83,7 +83,13 @@ class TrainableModule(nn.Module):
         self._wd_param_names = tuple(wd_names)
         sample_param = wd_params[0] if wd_params else (no_wd_params[0] if no_wd_params else None)
         use_tensor_lr = sample_param is not None and is_tpu_device(sample_param.device)
-        adamw_kwargs = {"capturable": True} if use_tensor_lr else {}
+        on_cuda = sample_param is not None and sample_param.device.type == "cuda"
+        use_fused = bool(getattr(optimizer, "fused_adamw", True)) and on_cuda and not use_tensor_lr
+        adamw_kwargs: dict[str, object] = {}
+        if use_tensor_lr:
+            adamw_kwargs["capturable"] = True
+        elif use_fused:
+            adamw_kwargs["fused"] = True
 
         def _make_lr() -> float | torch.Tensor:
             if use_tensor_lr and sample_param is not None:
