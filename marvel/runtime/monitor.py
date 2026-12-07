@@ -16,6 +16,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import subprocess
 import time
 from typing import Any, Mapping, Sequence
 
@@ -114,7 +116,7 @@ YOMI_METRIC_SPECS: tuple[dict[str, str], ...] = (
         "title": "每步决策根数 (Root Count)",
         "unit": "roots",
         "color": "#fb7185",
-        "desc": "每迭代采集用于信念训练的决策节点数（反映 TPU 微批填充率）",
+        "desc": "每迭代采集用于信念训练的决策节点数（反映微批填充率）",
     },
 )
 
@@ -129,6 +131,11 @@ _AUX_SUMMARY_KEYS: tuple[str, ...] = (
     "agent/pg_loss",
     "critic/qv_td1_loss",
     "buffer/replay_buffer_size",
+    "probe/anchor0_wp",
+    "probe/anchor0_adp",
+    "probe/anchor1_wp",
+    "probe/anchor1_adp",
+    "opponent_pool/role_avg_wp",
 )
 
 _YOMI_AUX_SUMMARY_KEYS: tuple[str, ...] = (
@@ -407,6 +414,148 @@ def _latest_checkpoint_info(exp_dir: Path, manifest: Mapping[str, Any]) -> dict[
     }
 
 
+def _shorten_gpu_name(raw_name: str) -> str:
+    name = str(raw_name).strip()
+    for prefix in ("NVIDIA GeForce ", "NVIDIA ", "GeForce "):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name or "GPU"
+
+
+def _query_nvidia_gpus() -> list[dict[str, Any]]:
+    """Query live NVIDIA GPU telemetry via nvidia-smi (best-effort, fast, read-only)."""
+    if shutil.which("nvidia-smi") is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output = True,
+            text = True,
+            timeout = 2.0,
+            check = False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+
+    gpus: list[dict[str, Any]] = []
+    for line in proc.stdout.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 8:
+            continue
+        idx_f = _safe_float(parts[0])
+        util_f = _safe_float(parts[2])
+        mem_used_f = _safe_float(parts[3])
+        mem_tot_f = _safe_float(parts[4])
+        temp_f = _safe_float(parts[5])
+        pwr_f = _safe_float(parts[6])
+        pwr_lim_f = _safe_float(parts[7])
+        raw_name = parts[1]
+        gpus.append({
+            "index": int(idx_f) if idx_f is not None else len(gpus),
+            "name": raw_name,
+            "short_name": _shorten_gpu_name(raw_name),
+            "util_pct": round(util_f, 1) if util_f is not None else None,
+            "vram_used_mib": round(mem_used_f, 1) if mem_used_f is not None else None,
+            "vram_total_mib": round(mem_tot_f, 1) if mem_tot_f is not None else None,
+            "temp_c": round(temp_f, 1) if temp_f is not None else None,
+            "power_w": round(pwr_f, 1) if pwr_f is not None else None,
+            "power_limit_w": round(pwr_lim_f, 1) if pwr_lim_f is not None else None,
+        })
+    return gpus
+
+
+def _discover_live_process_for_exp(exp_dir: Path) -> dict[str, Any] | None:
+    """Detect a live local training process writing to *exp_dir* via Linux /proc."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return None
+    try:
+        resolved_target = str(exp_dir.resolve())
+    except OSError:
+        resolved_target = str(exp_dir)
+    raw_target = str(exp_dir)
+
+    launcher_argv: list[str] | None = None
+    worker_argv: list[str] | None = None
+    worker_pids: list[int] = []
+    started_candidates: list[float] = []
+
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        cmdline_path = entry / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [tok for tok in raw.decode("utf-8", errors = "replace").split("\x00") if tok]
+        if not argv:
+            continue
+        joined = " ".join(argv)
+        if "marvel.train" not in joined and "yomi.train" not in joined:
+            continue
+        log_dir = _parse_arg_value(argv, "--logging-dir")
+        if not log_dir:
+            continue
+        try:
+            log_resolved = str(Path(log_dir).resolve())
+        except OSError:
+            log_resolved = log_dir
+        if log_resolved != resolved_target and log_dir.rstrip("/") != raw_target.rstrip("/"):
+            continue
+        try:
+            started_candidates.append(float(entry.stat().st_ctime))
+        except OSError:
+            pass
+        if any("torchrun" in tok for tok in argv[:3]):
+            launcher_argv = argv
+        else:
+            worker_pids.append(int(entry.name))
+            if worker_argv is None:
+                worker_argv = argv
+
+    chosen_argv = launcher_argv or worker_argv
+    if chosen_argv is None:
+        return None
+
+    nproc_raw = _parse_arg_value(chosen_argv, "--nproc_per_node") or _parse_arg_value(chosen_argv, "--nproc-per-node")
+    nproc = int(nproc_raw) if (nproc_raw and nproc_raw.isdigit()) else 0
+    world_size = max(nproc, len(worker_pids), 1)
+    return {
+        "argv": chosen_argv,
+        "world_size": world_size,
+        "started_at_unix": min(started_candidates) if started_candidates else None,
+    }
+
+
+def _format_precision_label(amp_dtype: str, rollout_amp_dtype: str | None = None) -> str:
+    norm = str(amp_dtype or "").strip().lower()
+    if norm in {"none", "fp32", "float32", ""}:
+        base = "FP32"
+    elif norm in {"bf16", "bfloat16"}:
+        base = "BF16"
+    elif norm in {"fp16", "float16"}:
+        base = "FP16"
+    else:
+        base = norm.upper()
+
+    r_norm = str(rollout_amp_dtype or "").strip().lower()
+    if r_norm and r_norm not in {"auto", norm}:
+        if r_norm in {"bf16", "bfloat16"} and base == "FP32":
+            return "FP32 / BF16-Rollout"
+        if r_norm in {"fp16", "float16"} and base == "FP32":
+            return "FP32 / FP16-Rollout"
+    return base
+
+
 def _find_metrics_csv(exp_dir: Path) -> Path:
     for candidate in (exp_dir / "logs" / "metrics.csv", exp_dir / "metrics.csv"):
         if candidate.is_file():
@@ -418,6 +567,21 @@ def _find_train_log(exp_dir: Path) -> Path:
     for candidate in (exp_dir / "logs" / "train.log", exp_dir / "train.log"):
         if candidate.is_file():
             return candidate
+    # Fallback for direct launcher logs placed in runs/ (e.g. runs/p2b_vrpo.log)
+    parent = exp_dir.parent
+    if parent.is_dir():
+        candidates = sorted(parent.glob("*.log"), key = lambda p: p.stat().st_mtime, reverse = True)
+        for log_path in candidates[:8]:
+            try:
+                size = log_path.stat().st_size
+                with log_path.open("rb") as fh:
+                    if size > 131072:
+                        fh.seek(size - 131072)
+                    tail = fh.read().decode("utf-8", errors = "replace")
+            except OSError:
+                continue
+            if exp_dir.name in tail and _TQDM_RATE_RE.search(tail):
+                return log_path
     return exp_dir / "logs" / "train.log"
 
 
@@ -426,6 +590,7 @@ def build_experiment_snapshot(
     *,
     live_state: Mapping[str, Any] | None = None,
     max_points: int = 1500,
+    host_gpus: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a complete self-contained JSON payload for one experiment directory."""
     exp_dir = Path(exp_dir)
@@ -434,10 +599,12 @@ def build_experiment_snapshot(
     manifest = _read_json_if_exists(exp_dir / "manifest.json")
     metrics_csv = _find_metrics_csv(exp_dir)
     train_log = _find_train_log(exp_dir)
+    live_proc = _discover_live_process_for_exp(exp_dir) if live_state is None else None
 
     is_yomi = (
         str(launch_cfg.get("train_module") or "").strip().lower() == "yomi.train"
         or exp_id.lower().startswith("yomi_")
+        or (live_proc is not None and "yomi.train" in " ".join(live_proc["argv"]))
     )
     metric_specs = YOMI_METRIC_SPECS if is_yomi else PRIMARY_METRIC_SPECS
     metric_keys = YOMI_METRIC_KEYS if is_yomi else PRIMARY_METRIC_KEYS
@@ -445,17 +612,62 @@ def build_experiment_snapshot(
 
     parsed = parse_metrics_csv(metrics_csv, tracked_keys = metric_keys, summary_keys = aux_keys)
     raw_train_args = [str(a) for a in launch_cfg.get("train_args", [])] if isinstance(launch_cfg.get("train_args"), list) else []
+    if not raw_train_args and live_proc is not None:
+        raw_train_args = list(live_proc["argv"])
+
+    device_arg = str(_parse_arg_value(raw_train_args, "--device") or launch_cfg.get("device") or "").strip().lower()
+    has_explicit_tpu = bool(launch_cfg.get("tpu_type")) or bool((live_state or {}).get("tpu_type"))
+    exp_lower = exp_id.lower()
+    exp_looks_tpu = any(tok in exp_lower for tok in ("tpu", "v5e", "v6e"))
+    exp_looks_cuda = any(tok in exp_lower for tok in ("4090", "3090", "5090", "rtx", "cuda", "a100", "h100", "gpu"))
+
+    gpus = list(host_gpus) if host_gpus is not None else _query_nvidia_gpus()
+    if device_arg.startswith("cuda") or exp_looks_cuda:
+        device_backend = "cuda"
+    elif has_explicit_tpu or exp_looks_tpu or "tpu" in device_arg:
+        device_backend = "tpu"
+    elif gpus:
+        device_backend = "cuda"
+    else:
+        device_backend = "tpu"
 
     if is_yomi:
         collect_batch_size = int(_parse_arg_value(raw_train_args, "--rollout-batch-size") or 128)
         algo_name = "yomi"
     else:
-        collect_batch_size = int(_parse_arg_value(raw_train_args, "--collect-batch-size") or 1024)
+        parsed_cbs = _parse_arg_value(raw_train_args, "--collect-batch-size")
+        if parsed_cbs is not None:
+            collect_batch_size = int(parsed_cbs)
+        else:
+            collect_batch_size = 4096 if (device_backend == "cuda" and "4x" in exp_lower) else 1024
         algo_name = str(_parse_arg_value(raw_train_args, "--algo-name") or "vrpo")
     total_iterations = int(_parse_arg_value(raw_train_args, "--total-iterations") or 0)
-    amp_dtype = str(_parse_arg_value(raw_train_args, "--amp-dtype") or "bf16")
-    tpu_type = str(launch_cfg.get("tpu_type") or "v5e1")
-    session_name = str(launch_cfg.get("session") or "")
+
+    default_amp = "none" if device_backend == "cuda" else "bf16"
+    amp_dtype = str(_parse_arg_value(raw_train_args, "--amp-dtype") or default_amp)
+    rollout_amp_dtype = _parse_arg_value(raw_train_args, "--rollout-amp-dtype")
+    precision_label = _format_precision_label(amp_dtype, rollout_amp_dtype)
+
+    world_size = int(
+        launch_cfg.get("world_size")
+        or (live_proc["world_size"] if live_proc is not None else 0)
+        or (len(gpus) if device_backend == "cuda" and gpus else 1)
+    )
+
+    if device_backend == "cuda":
+        if gpus:
+            short_gpu = str(gpus[0].get("short_name") or _shorten_gpu_name(str(gpus[0].get("name") or "GPU")))
+            gpu_cnt = max(world_size, len(gpus)) if live_proc is None else world_size
+            accelerator = f"{gpu_cnt}×{short_gpu}" if gpu_cnt > 1 else short_gpu
+        else:
+            accelerator = f"{world_size}×RTX GPU" if world_size > 1 else "RTX GPU"
+        tpu_type = str(launch_cfg.get("accelerator") or accelerator)
+    else:
+        tpu_type = str(launch_cfg.get("tpu_type") or "v5e1")
+        accelerator = f"TPU {tpu_type}"
+
+    host_name = str(launch_cfg.get("host") or (socket.gethostname() if device_backend == "cuda" else ""))
+    session_name = str(launch_cfg.get("session") or (host_name if device_backend == "cuda" else ""))
     rebuild_index = int(launch_cfg.get("rebuild_index") or 0)
 
     max_train_seconds = float(launch_cfg.get("max_train_seconds") or 0.0)
@@ -494,6 +706,10 @@ def build_experiment_snapshot(
             session_name = str(live_state["session"])
         if live_state.get("tpu_type"):
             tpu_type = str(live_state["tpu_type"])
+            if device_backend == "tpu":
+                accelerator = f"TPU {tpu_type}"
+        if live_state.get("accelerator"):
+            accelerator = str(live_state["accelerator"])
         if live_state.get("rebuild_index") is not None:
             rebuild_index = int(live_state["rebuild_index"])
         if live_state.get("max_train_seconds") is not None:
@@ -514,10 +730,25 @@ def build_experiment_snapshot(
             updated_at_unix = max(updated_at_unix, heartbeat_at_unix)
         if live_state.get("started_at_unix") is not None:
             started_at_unix = float(live_state["started_at_unix"])
+    elif live_proc is not None:
+        status = "RUNNING"
+        heartbeat_at_unix = now_unix
+        if started_at_unix is None and live_proc.get("started_at_unix") is not None:
+            started_at_unix = float(live_proc["started_at_unix"])
+        if max_train_seconds > 0.0 and started_at_unix is not None:
+            remaining_budget_sec = max(0.0, max_train_seconds - max(0.0, now_unix - started_at_unix))
 
     current_step = int(parsed["max_step"])
+    if iter_sec is None and started_at_unix is not None and current_step > 1:
+        elapsed_run = max(0.0, updated_at_unix - started_at_unix)
+        if elapsed_run > 0.0:
+            iter_sec = elapsed_run / float(current_step)
+            games_per_sec = float(collect_batch_size) / iter_sec
+
     total_games = current_step * collect_batch_size
     env_steps_total = int(parsed["latest"].get("statistics/env_steps_total", 0.0))
+
+    gpu_telemetry = [dict(g) for g in gpus] if (device_backend == "cuda" and gpus) else []
 
     charts: dict[str, dict[str, Any]] = {}
     for spec in metric_specs:
@@ -543,6 +774,11 @@ def build_experiment_snapshot(
         "status": status,
         "algo_name": algo_name,
         "amp_dtype": amp_dtype,
+        "precision_label": precision_label,
+        "device_backend": device_backend,
+        "accelerator": accelerator,
+        "world_size": world_size,
+        "host": host_name,
         "tpu_type": tpu_type,
         "session": session_name,
         "rebuild_index": rebuild_index,
@@ -559,6 +795,7 @@ def build_experiment_snapshot(
         "updated_at_unix": updated_at_unix,
         "heartbeat_at_unix": heartbeat_at_unix,
         "nonfinite_count": int(parsed["nonfinite_count"]),
+        "gpu_telemetry": gpu_telemetry,
         "checkpoints": {
             **ckpt_info,
             "local_max_keep": local_max_ckpts,
@@ -611,6 +848,7 @@ def build_monitor_site(
     ensure_static_frontend(out_path, static_dir = static_dir)
 
     live_map = dict(live_states or {})
+    host_gpus = _query_nvidia_gpus()
     summaries: list[dict[str, Any]] = []
 
     if runs_path.is_dir():
@@ -629,6 +867,7 @@ def build_monitor_site(
                 child,
                 live_state = live_map.get(child.name),
                 max_points = max_points,
+                host_gpus = host_gpus,
             )
             atomic_write_json(exp_json_dir / f"{child.name}.json", snap)
             summaries.append(snap["summary"])

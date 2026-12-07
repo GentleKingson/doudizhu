@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>DouDiZhu TPU v5e-1 实时训练监控</title>
+<title>DouDiZhu 实时训练监控</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -117,10 +117,23 @@
   select:hover, button:hover {
     border-color: var(--accent);
   }
+  button:active {
+    transform: translateY(1px);
+  }
   button.active {
     border-color: var(--green);
     color: #34d399;
     background: rgba(16, 185, 129, 0.12);
+  }
+  button.zoomed {
+    border-color: var(--accent);
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    font-weight: 600;
+  }
+  button.flash {
+    border-color: #38bdf8;
+    background: rgba(56, 189, 248, 0.20);
   }
   .slider-group {
     display: inline-flex;
@@ -206,6 +219,90 @@
   .kpi-sub.good { color: #34d399; }
   .kpi-sub.warn { color: #fbbf24; }
 
+  /* RTX GPU Telemetry Strip */
+  .gpu-panel {
+    display: none;
+    margin-bottom: 14px;
+  }
+  .gpu-panel.show { display: block; }
+  .gpu-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 1100px) { .gpu-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .gpu-grid { grid-template-columns: 1fr; } }
+  .gpu-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .gpu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .gpu-name { font-weight: 700; color: var(--text); }
+  .gpu-thermals { color: var(--muted); font-size: 11.5px; }
+  .gpu-thermals.warm { color: #fbbf24; }
+  .gpu-thermals.hot { color: #fb7185; }
+  .gpu-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .gpu-bar-label { min-width: 30px; }
+  .gpu-bar-track {
+    flex: 1;
+    height: 6px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .gpu-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .gpu-bar-val { min-width: 82px; text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+
+  /* Probe Strip */
+  .probe-strip {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-size: 12px;
+    font-family: var(--mono);
+    color: var(--muted);
+  }
+  .probe-strip.show { display: flex; }
+  .probe-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .probe-pill strong { color: #34d399; }
+
   /* Chart Grid */
   .chart-toolbar {
     display: flex;
@@ -263,6 +360,7 @@
     width: 100%;
     height: 100%;
     cursor: crosshair;
+    touch-action: pan-y;
   }
   .tooltip {
     position: fixed;
@@ -295,7 +393,7 @@
     <div class="brand">
       <div>
         <div style="display:flex;align-items:center;gap:10px;">
-          <span class="brand-title">DouDiZhu TorchTPU 实时训练监控</span>
+          <span id="brandTitle" class="brand-title">DouDiZhu 实时训练监控</span>
           <span id="statusBadge" class="status-badge status-COMPLETED"><span class="dot"></span><span id="statusText">LOADING</span></span>
         </div>
         <div id="metaLine" class="brand-sub">等待加载快照...</div>
@@ -308,9 +406,9 @@
         <input id="smoothSlider" type="range" min="0" max="0.95" step="0.05" value="0.60" />
         <span id="smoothVal" class="slider-val">0.60</span>
       </div>
-      <button id="resetZoomBtn" title="双击任意图表也可重置缩放">重置缩放</button>
-      <button id="autoBtn" class="active" title="每 15 秒自动拉取最新快照">自动刷新 15s</button>
-      <button id="refreshBtn">立即刷新</button>
+      <button id="resetZoomBtn" type="button" title="重置图表横轴缩放（双击图表或按 Esc 也可重置）">重置缩放</button>
+      <button id="autoBtn" type="button" class="active" title="每 15 秒自动拉取最新快照">自动刷新 15s</button>
+      <button id="refreshBtn" type="button">立即刷新</button>
       <span id="freshness" class="freshness">--</span>
     </div>
   </header>
@@ -339,20 +437,26 @@
       <div id="kpiBudgetSub" class="kpi-sub">--</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Colab TPU 实例</div>
+      <div id="kpiSessionLabel" class="kpi-label">计算节点 / 硬件</div>
       <div id="kpiSession" class="kpi-value">--</div>
       <div id="kpiSessionSub" class="kpi-sub">--</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Checkpoint &amp; Drive 保留</div>
+      <div id="kpiCkptLabel" class="kpi-label">Checkpoint 保留</div>
       <div id="kpiCkpt" class="kpi-value">--</div>
       <div id="kpiCkptSub" class="kpi-sub">--</div>
     </div>
   </section>
 
+  <section id="gpuPanel" class="gpu-panel">
+    <div id="gpuGrid" class="gpu-grid"></div>
+  </section>
+
+  <div id="probeStrip" class="probe-strip"></div>
+
   <div class="chart-toolbar">
-    <span>核心收敛曲线（横向拖拽框选缩放 · 双击重置 · 悬停查看精确数值）</span>
-    <span id="zoomHint" style="font-family:var(--mono);color:#38bdf8;"></span>
+    <span>核心收敛曲线（横向拖拽框选或 Shift+滚轮缩放 · 双击/Esc 重置 · 悬停查看精确数值）</span>
+    <span id="zoomHint" style="font-family:var(--mono);color:#38bdf8;cursor:pointer;"></span>
   </div>
 
   <section id="chartGrid" class="chart-grid"></section>
@@ -374,6 +478,9 @@
     smoothing: 0.60,
     autoRefresh: true,
     zoomDomain: null, // [minStep, maxStep] shared across all 6 charts
+    zoomNotice: "",
+    zoomNoticeTimer: null,
+    activeDrag: null, // { view, startX, curX }
     lastFetchAt: null,
     countdownBaseMs: null,
     countdownRemainingSec: null,
@@ -381,6 +488,7 @@
   };
 
   const els = {
+    brandTitle: document.getElementById("brandTitle"),
     expSelect: document.getElementById("expSelect"),
     statusBadge: document.getElementById("statusBadge"),
     statusText: document.getElementById("statusText"),
@@ -400,10 +508,15 @@
     kpiSamplesSub: document.getElementById("kpiSamplesSub"),
     kpiBudget: document.getElementById("kpiBudget"),
     kpiBudgetSub: document.getElementById("kpiBudgetSub"),
+    kpiSessionLabel: document.getElementById("kpiSessionLabel"),
     kpiSession: document.getElementById("kpiSession"),
     kpiSessionSub: document.getElementById("kpiSessionSub"),
+    kpiCkptLabel: document.getElementById("kpiCkptLabel"),
     kpiCkpt: document.getElementById("kpiCkpt"),
     kpiCkptSub: document.getElementById("kpiCkptSub"),
+    gpuPanel: document.getElementById("gpuPanel"),
+    gpuGrid: document.getElementById("gpuGrid"),
+    probeStrip: document.getElementById("probeStrip"),
     chartGrid: document.getElementById("chartGrid"),
     zoomHint: document.getElementById("zoomHint"),
     tooltip: document.getElementById("tooltip"),
@@ -512,15 +625,106 @@
     els.expSelect.value = state.selectedExpId;
   }
 
+  function fmtPrecision(summary) {
+    if (summary.precision_label) return summary.precision_label;
+    const raw = String(summary.amp_dtype || "").toLowerCase();
+    if (raw === "none" || raw === "fp32" || raw === "float32") return "FP32";
+    if (raw === "bf16" || raw === "bfloat16") return "BF16";
+    if (raw === "fp16" || raw === "float16") return "FP16";
+    return raw ? raw.toUpperCase() : "FP32";
+  }
+
+  function renderGpuTelemetry(gpus) {
+    if (!Array.isArray(gpus) || !gpus.length) {
+      els.gpuPanel.classList.remove("show");
+      els.gpuGrid.innerHTML = "";
+      return;
+    }
+    els.gpuPanel.classList.add("show");
+    els.gpuGrid.innerHTML = "";
+    for (const g of gpus) {
+      const card = document.createElement("div");
+      card.className = "gpu-card";
+
+      const util = Number.isFinite(g.util_pct) ? Math.max(0, Math.min(100, g.util_pct)) : 0;
+      const usedGib = Number.isFinite(g.vram_used_mib) ? g.vram_used_mib / 1024 : 0;
+      const totGib = Number.isFinite(g.vram_total_mib) && g.vram_total_mib > 0 ? g.vram_total_mib / 1024 : 24;
+      const vramPct = Math.max(0, Math.min(100, (usedGib / totGib) * 100));
+      const temp = Number.isFinite(g.temp_c) ? Math.round(g.temp_c) : null;
+      const pwr = Number.isFinite(g.power_w) ? Math.round(g.power_w) : null;
+      const pLim = Number.isFinite(g.power_limit_w) ? Math.round(g.power_limit_w) : null;
+
+      const thermCls = temp !== null ? (temp >= 83 ? "hot" : temp >= 76 ? "warm" : "") : "";
+      const thermText = [
+        temp !== null ? `${temp}°C` : null,
+        pwr !== null ? (pLim ? `${pwr}/${pLim}W` : `${pwr}W`) : null,
+      ].filter(Boolean).join(" · ") || "--";
+
+      const vramColor = vramPct >= 90 ? "#f43f5e" : vramPct >= 78 ? "#f59e0b" : "#38bdf8";
+      const utilColor = util >= 80 ? "#10b981" : util >= 30 ? "#38bdf8" : "#64748b";
+
+      card.innerHTML =
+        `<div class="gpu-head">` +
+          `<span class="gpu-name">GPU ${g.index} · ${g.short_name || g.name || "RTX"}</span>` +
+          `<span class="gpu-thermals ${thermCls}">${thermText}</span>` +
+        `</div>` +
+        `<div class="gpu-bar-row">` +
+          `<span class="gpu-bar-label">算力</span>` +
+          `<div class="gpu-bar-track"><div class="gpu-bar-fill" style="width:${util.toFixed(0)}%;background:${utilColor};"></div></div>` +
+          `<span class="gpu-bar-val">${util.toFixed(0)}%</span>` +
+        `</div>` +
+        `<div class="gpu-bar-row">` +
+          `<span class="gpu-bar-label">显存</span>` +
+          `<div class="gpu-bar-track"><div class="gpu-bar-fill" style="width:${vramPct.toFixed(1)}%;background:${vramColor};"></div></div>` +
+          `<span class="gpu-bar-val">${usedGib.toFixed(1)}/${totGib.toFixed(0)}G</span>` +
+        `</div>`;
+      els.gpuGrid.appendChild(card);
+    }
+  }
+
+  function renderProbeStrip(latestMetrics) {
+    const m = latestMetrics || {};
+    const pills = [];
+    if (m["probe/anchor0_wp"] !== undefined) {
+      const adp0 = m["probe/anchor0_adp"];
+      const adpStr = adp0 !== undefined ? ` / ADP ${adp0 >= 0 ? "+" : ""}${adp0.toFixed(4)}` : "";
+      pills.push(`<span class="probe-pill">vs Anchor0 (BASE) <strong>${(m["probe/anchor0_wp"] * 100).toFixed(2)}%</strong>${adpStr}</span>`);
+    }
+    if (m["probe/anchor1_wp"] !== undefined) {
+      const adp1 = m["probe/anchor1_adp"];
+      const adpStr = adp1 !== undefined ? ` / ADP ${adp1 >= 0 ? "+" : ""}${adp1.toFixed(4)}` : "";
+      pills.push(`<span class="probe-pill">vs Anchor1 (CHAMP) <strong>${(m["probe/anchor1_wp"] * 100).toFixed(2)}%</strong>${adpStr}</span>`);
+    }
+    if (m["opponent_pool/role_avg_wp"] !== undefined) {
+      pills.push(`<span class="probe-pill">对手池均胜率 <strong>${(m["opponent_pool/role_avg_wp"] * 100).toFixed(2)}%</strong></span>`);
+    }
+    if (!pills.length) {
+      els.probeStrip.classList.remove("show");
+      els.probeStrip.innerHTML = "";
+      return;
+    }
+    els.probeStrip.classList.add("show");
+    els.probeStrip.innerHTML = `<span>训中贪心探针</span>${pills.join("")}`;
+  }
+
   function renderKPIs(summary) {
     const st = (summary.status || "COMPLETED").toUpperCase();
+    const isCuda = (summary.device_backend || "").toLowerCase() === "cuda";
+    const accel = summary.accelerator || summary.tpu_type || (isCuda ? "RTX GPU" : "TPU v5e1");
+
+    els.brandTitle.textContent = isCuda
+      ? `DouDiZhu ${accel} 实时训练监控`
+      : "DouDiZhu TorchTPU 实时训练监控";
+    document.title = els.brandTitle.textContent;
+
     els.statusBadge.className = `status-badge status-${st}`;
     els.statusText.textContent = st;
 
     const lrA = summary.latest_metrics && (summary.latest_metrics["agent/learning_rate"] ?? summary.latest_metrics["belief_train/learning_rate"]);
     const lrStr = lrA !== undefined ? ` · lr=${lrA.toExponential(1)}` : "";
+    const ddpStr = isCuda && summary.world_size > 1 ? ` · ${summary.world_size}×GPU DDP` : "";
     els.metaLine.textContent =
-      `${summary.experiment_id} · ${(summary.algo_name || "vrpo").toUpperCase()} · ${summary.amp_dtype || "bf16"} · C=${summary.collect_batch_size}${lrStr}`;
+      `${summary.experiment_id} · ${(summary.algo_name || "vrpo").toUpperCase()} · ${fmtPrecision(summary)}${ddpStr} · C=${summary.collect_batch_size}${lrStr}`;
 
     // 1. Step / progress
     const cur = summary.current_step || 0;
@@ -566,16 +770,47 @@
       els.kpiBudgetSub.textContent = elapsed !== null ? "累计运行耗时" : "按轮次控制";
     }
 
-    // 5. Session
-    els.kpiSession.textContent = summary.session || summary.tpu_type || "--";
+    // 5. Compute Node / Hardware (RTX CUDA vs Colab TPU)
+    const gpus = summary.gpu_telemetry || [];
     const hb = summary.heartbeat_at_unix ? `心跳 ${fmtAgo(summary.heartbeat_at_unix)}` : `更新 ${fmtAgo(summary.updated_at_unix)}`;
-    els.kpiSessionSub.textContent = `${summary.tpu_type || "v5e1"} · 重建 ${summary.rebuild_index || 0} 次 · ${hb}`;
+    if (isCuda) {
+      els.kpiSessionLabel.textContent = "RTX GPU 计算节点";
+      els.kpiSession.textContent = accel;
+      if (gpus.length) {
+        const avgUtil = gpus.reduce((a, g) => a + (g.util_pct || 0), 0) / gpus.length;
+        const maxVramGib = Math.max(...gpus.map((g) => (g.vram_used_mib || 0) / 1024));
+        const totVramGib = (gpus[0].vram_total_mib || 24576) / 1024;
+        const maxTemp = Math.max(...gpus.map((g) => g.temp_c || 0));
+        const sumPwr = gpus.reduce((a, g) => a + (g.power_w || 0), 0);
+        els.kpiSessionSub.textContent = `算力 ${avgUtil.toFixed(0)}% · ${maxVramGib.toFixed(1)}/${totVramGib.toFixed(0)}G · ${Math.round(maxTemp)}°C · ${Math.round(sumPwr)}W`;
+        els.kpiSessionSub.className = "kpi-sub" + (maxTemp >= 82 ? " warn" : avgUtil >= 75 ? " good" : "");
+      } else {
+        els.kpiSessionSub.textContent = `${summary.host || "CUDA"} · DDP×${summary.world_size || 1} · ${hb}`;
+        els.kpiSessionSub.className = "kpi-sub";
+      }
+    } else {
+      els.kpiSessionLabel.textContent = "Colab TPU 实例";
+      els.kpiSession.textContent = summary.session || summary.tpu_type || "--";
+      els.kpiSessionSub.textContent = `${summary.tpu_type || "v5e1"} · 重建 ${summary.rebuild_index || 0} 次 · ${hb}`;
+      els.kpiSessionSub.className = "kpi-sub";
+    }
 
-    // 6. Checkpoints
+    // 6. Checkpoints (local retention for RTX server vs Drive sync for Colab TPU)
     const ck = summary.checkpoints || {};
     els.kpiCkpt.textContent = ck.latest_name ? ck.latest_name.replace(".pt", "") : "暂无";
-    const dMax = ck.drive_max_keep > 0 ? String(ck.drive_max_keep) : "不限";
-    els.kpiCkptSub.textContent = `Drive ${ck.drive_synced_count || 0} / ${dMax} · 已清理 ${ck.drive_pruned_count || 0}`;
+    const hasDrive = Boolean(ck.drive_folder_id) || (ck.drive_synced_count || 0) > 0 || (ck.drive_pruned_count || 0) > 0;
+    if (isCuda && !hasDrive) {
+      els.kpiCkptLabel.textContent = "本地 Checkpoint 保留";
+      const lMax = ck.local_max_keep > 0 ? String(ck.local_max_keep) : "不限";
+      els.kpiCkptSub.textContent = `本地 ${ck.local_count || 0} / ${lMax} · 更新 ${fmtAgo(summary.updated_at_unix)}`;
+    } else {
+      els.kpiCkptLabel.textContent = "Checkpoint & Drive 保留";
+      const dMax = ck.drive_max_keep > 0 ? String(ck.drive_max_keep) : "不限";
+      els.kpiCkptSub.textContent = `Drive ${ck.drive_synced_count || 0} / ${dMax} · 已清理 ${ck.drive_pruned_count || 0}`;
+    }
+
+    renderGpuTelemetry(gpus);
+    renderProbeStrip(summary.latest_metrics);
 
     // Non-finite warning banner
     if (summary.nonfinite_count > 0) {
@@ -625,6 +860,10 @@
       const [zMin, zMax] = state.zoomDomain;
       while (loIdx < hiIdx && allSteps[loIdx] < zMin) loIdx++;
       while (hiIdx > loIdx && allSteps[hiIdx] > zMax) hiIdx--;
+      if (loIdx === hiIdx && allSteps.length > 1) {
+        if (loIdx > 0) loIdx--;
+        else if (hiIdx < allSteps.length - 1) hiIdx++;
+      }
     }
     const steps = allSteps.slice(loIdx, hiIdx + 1);
     const raw = allRaw.slice(loIdx, hiIdx + 1);
@@ -740,6 +979,14 @@
       ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 1;
       ctx.strokeRect(sx, pad.t, ex - sx, ph);
+      const ds1 = Math.round(xMin + ((sx - pad.l) / Math.max(pw, 1)) * (xMax - xMin));
+      const ds2 = Math.round(xMin + ((ex - pad.l) / Math.max(pw, 1)) * (xMax - xMin));
+      if (ex - sx > 44) {
+        ctx.fillStyle = "#38bdf8";
+        ctx.font = "10.5px ui-monospace, Menlo, Consolas, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(`${ds1}–${ds2}`, (sx + ex) / 2, pad.t + 14);
+      }
     }
 
     // Hover crosshair
@@ -768,11 +1015,67 @@
     view.renderMeta = { pad, pw, ph, xMin, xMax, steps, raw, sm };
   }
 
+  function syncZoomUI() {
+    const isZoomed = Boolean(state.zoomDomain);
+    els.resetZoomBtn.classList.toggle("zoomed", isZoomed);
+    els.resetZoomBtn.textContent = isZoomed ? "重置缩放 ↺" : "重置缩放";
+    if (isZoomed) {
+      els.zoomHint.textContent = `已缩放: step ${Math.round(state.zoomDomain[0])} – ${Math.round(state.zoomDomain[1])}（点击重置）`;
+      els.zoomHint.style.color = "#38bdf8";
+    } else if (state.zoomNotice) {
+      els.zoomHint.textContent = state.zoomNotice;
+      els.zoomHint.style.color = "#94a3b8";
+    } else {
+      els.zoomHint.textContent = "";
+    }
+  }
+
+  function flashZoomNotice(msg, ms = 2400) {
+    state.zoomNotice = msg;
+    if (state.zoomNoticeTimer) clearTimeout(state.zoomNoticeTimer);
+    state.zoomNoticeTimer = setTimeout(() => {
+      state.zoomNotice = "";
+      state.zoomNoticeTimer = null;
+      syncZoomUI();
+    }, ms);
+    syncZoomUI();
+  }
+
   function redrawAllCharts() {
-    els.zoomHint.textContent = state.zoomDomain
-      ? `已缩放: step ${Math.round(state.zoomDomain[0])} – ${Math.round(state.zoomDomain[1])}`
-      : "";
+    syncZoomUI();
     for (const v of state.chartViews) drawChart(v);
+  }
+
+  function resetZoom(withFeedback = false) {
+    const wasZoomed = Boolean(state.zoomDomain);
+    state.zoomDomain = null;
+    state.activeDrag = null;
+    els.tooltip.style.display = "none";
+    for (const v of state.chartViews) {
+      v.drag = null;
+      v.hoverIdx = null;
+    }
+    redrawAllCharts();
+    if (withFeedback) {
+      els.resetZoomBtn.classList.add("flash");
+      setTimeout(() => els.resetZoomBtn.classList.remove("flash"), 220);
+      flashZoomNotice(
+        wasZoomed ? "已重置为全局视图" : "当前已是全局视图（横向拖拽图表或 Shift+滚轮可缩放）",
+        wasZoomed ? 2000 : 2800
+      );
+    }
+  }
+
+  function getGlobalStepBounds() {
+    let minS = Infinity, maxS = -Infinity;
+    for (const v of state.chartViews) {
+      const st = v.chart && v.chart.steps;
+      if (st && st.length) {
+        if (st[0] < minS) minS = st[0];
+        if (st[st.length - 1] > maxS) maxS = st[st.length - 1];
+      }
+    }
+    return Number.isFinite(minS) && Number.isFinite(maxS) ? [minS, maxS] : null;
   }
 
   function attachChartInteractions(view) {
@@ -794,23 +1097,29 @@
       return lo;
     }
 
-    canvas.addEventListener("mousedown", (e) => {
-      if (!view.renderMeta) return;
+    canvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || !view.renderMeta) return;
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       view.drag = { startX: x, curX: x };
+      state.activeDrag = view;
+      els.tooltip.style.display = "none";
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+      }
     });
 
-    canvas.addEventListener("mousemove", (e) => {
+    canvas.addEventListener("pointermove", (e) => {
       if (!view.renderMeta) return;
       const rect = canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      if (view.drag) {
+      if (state.activeDrag === view && view.drag) {
         view.drag.curX = x;
         drawChart(view);
         return;
       }
+      if (state.activeDrag) return;
       const meta = view.renderMeta;
       if (x < meta.pad.l || x > meta.pad.l + meta.pw || y < meta.pad.t || y > meta.pad.t + meta.ph) {
         view.hoverIdx = null;
@@ -837,38 +1146,83 @@
       els.tooltip.style.top = ty + "px";
     });
 
-    window.addEventListener("mouseup", () => {
-      if (!view.drag || !view.renderMeta) return;
-      const { startX, curX } = view.drag;
-      view.drag = null;
-      if (Math.abs(curX - startX) > 10) {
-        const meta = view.renderMeta;
-        const f1 = Math.max(0, Math.min(1, (Math.min(startX, curX) - meta.pad.l) / Math.max(meta.pw, 1)));
-        const f2 = Math.max(0, Math.min(1, (Math.max(startX, curX) - meta.pad.l) / Math.max(meta.pw, 1)));
-        const s1 = meta.xMin + f1 * (meta.xMax - meta.xMin);
-        const s2 = meta.xMin + f2 * (meta.xMax - meta.xMin);
-        if (s2 - s1 >= 1) {
-          state.zoomDomain = [s1, s2];
-        }
+    canvas.addEventListener("wheel", (e) => {
+      if (!e.shiftKey || !view.renderMeta) return;
+      e.preventDefault();
+      const bounds = getGlobalStepBounds();
+      if (!bounds) return;
+      const [gMin, gMax] = bounds;
+      const meta = view.renderMeta;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const frac = Math.max(0, Math.min(1, (x - meta.pad.l) / Math.max(meta.pw, 1)));
+      const anchor = meta.xMin + frac * (meta.xMax - meta.xMin);
+      const curSpan = Math.max(meta.xMax - meta.xMin, 1);
+      const fullSpan = Math.max(gMax - gMin, 1);
+      const factor = e.deltaY < 0 ? 0.72 : 1.38;
+      const nextSpan = Math.max(2, Math.min(fullSpan, curSpan * factor));
+      if (nextSpan >= fullSpan * 0.98) {
+        resetZoom(false);
+        return;
       }
+      let nMin = anchor - frac * nextSpan;
+      let nMax = anchor + (1 - frac) * nextSpan;
+      if (nMin < gMin) { nMax += (gMin - nMin); nMin = gMin; }
+      if (nMax > gMax) { nMin -= (nMax - gMax); nMax = gMax; }
+      state.zoomDomain = [Math.max(gMin, nMin), Math.min(gMax, nMax)];
       redrawAllCharts();
-    });
+    }, { passive: false });
 
-    canvas.addEventListener("mouseleave", () => {
+    canvas.addEventListener("pointerleave", () => {
+      if (state.activeDrag === view) return;
       view.hoverIdx = null;
       els.tooltip.style.display = "none";
       drawChart(view);
     });
 
-    canvas.addEventListener("dblclick", () => {
-      state.zoomDomain = null;
-      redrawAllCharts();
-    });
+    canvas.addEventListener("dblclick", () => resetZoom(true));
   }
+
+  function finishActiveDrag(commit = true) {
+    const view = state.activeDrag;
+    if (!view) return;
+    state.activeDrag = null;
+    const drag = view.drag;
+    view.drag = null;
+    if (commit && drag && view.renderMeta && Math.abs(drag.curX - drag.startX) > 10) {
+      const meta = view.renderMeta;
+      const f1 = Math.max(0, Math.min(1, (Math.min(drag.startX, drag.curX) - meta.pad.l) / Math.max(meta.pw, 1)));
+      const f2 = Math.max(0, Math.min(1, (Math.max(drag.startX, drag.curX) - meta.pad.l) / Math.max(meta.pw, 1)));
+      const s1 = meta.xMin + f1 * (meta.xMax - meta.xMin);
+      const s2 = meta.xMin + f2 * (meta.xMax - meta.xMin);
+      if (s2 - s1 >= 1) {
+        state.zoomDomain = [s1, s2];
+      }
+    }
+    redrawAllCharts();
+  }
+
+  window.addEventListener("pointermove", (e) => {
+    const view = state.activeDrag;
+    if (!view || !view.drag || !view.renderMeta) return;
+    const rect = view.canvas.getBoundingClientRect();
+    view.drag.curX = e.clientX - rect.left;
+    drawChart(view);
+  });
+
+  window.addEventListener("pointerup", () => finishActiveDrag(true));
+  window.addEventListener("pointercancel", () => finishActiveDrag(false));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.activeDrag) finishActiveDrag(false);
+      else if (state.zoomDomain) resetZoom(true);
+    }
+  });
 
   function renderCharts(snapshot) {
     const order = snapshot.metric_order || Object.keys(snapshot.charts || {});
     const charts = snapshot.charts || {};
+    state.activeDrag = null;
     els.chartGrid.innerHTML = "";
     state.chartViews = [];
 
@@ -913,9 +1267,9 @@
     redrawAllCharts();
   }
 
-  async function loadSelectedExperiment(resetZoom = false) {
+  async function loadSelectedExperiment(shouldResetZoom = false) {
     if (!state.selectedExpId) return;
-    if (resetZoom) state.zoomDomain = null;
+    if (shouldResetZoom) state.zoomDomain = null;
     try {
       const snap = await fetchJson(`data/experiments/${encodeURIComponent(state.selectedExpId)}.json`);
       state.snapshot = snap;
@@ -956,9 +1310,9 @@
     redrawAllCharts();
   });
 
-  els.resetZoomBtn.addEventListener("click", () => {
-    state.zoomDomain = null;
-    redrawAllCharts();
+  els.resetZoomBtn.addEventListener("click", () => resetZoom(true));
+  els.zoomHint.addEventListener("click", () => {
+    if (state.zoomDomain) resetZoom(true);
   });
 
   els.autoBtn.addEventListener("click", () => {
@@ -991,7 +1345,7 @@
 
   // 15-second background polling
   setInterval(() => {
-    if (state.autoRefresh && !document.hidden) refreshAll();
+    if (state.autoRefresh && !document.hidden && !state.activeDrag) refreshAll();
   }, REFRESH_MS);
 
   refreshAll();
