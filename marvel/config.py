@@ -33,6 +33,7 @@ from marvel.game_identity import (
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MISSING = object()
 _SUPPORTED_MODEL_ARCHITECTURES = frozenset({"v1", "v1.1", "v1.2", "v1.3"})
+_SUPPORTED_DISCARD_CHANNEL_MASK_MODES = frozenset({"none", "all", "below_2", "below_j"})
 _LEGACY_MODEL_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     "history_dim": ("history_embd",),
     "feature_dim": ("feature_embd",),
@@ -92,6 +93,22 @@ class ModelConfig:
     state_layers: int = 3
     action_layers: int = 2
     fuse_layers: int = 2
+    attention_window: int = 0
+    discard_channel_mask_mode: str = "none"
+
+    def __post_init__(self) -> None:
+        self.attention_window = int(self.attention_window)
+        if self.attention_window < 0:
+            raise ValueError(
+                f"model.attention_window must be non-negative; got {self.attention_window}."
+            )
+        mode = str(self.discard_channel_mask_mode or "none").strip().lower()
+        if mode not in _SUPPORTED_DISCARD_CHANNEL_MASK_MODES:
+            raise ValueError(
+                f"Unsupported model.discard_channel_mask_mode '{self.discard_channel_mask_mode}'. "
+                f"Expected one of: {', '.join(sorted(_SUPPORTED_DISCARD_CHANNEL_MASK_MODES))}."
+            )
+        self.discard_channel_mask_mode = mode
 
 
 def _canonical_key(key: object) -> str:

@@ -142,22 +142,42 @@ class Agent(BaseMarvelModule):
                 # Pure causal attention is exact because flat_time_mask is strictly left-aligned and
                 # subsequent cached steps only attend to positions < seq_lens.
                 cache_position = torch.arange(T, device = device)
+                if self.attention_window > 0:
+                    prefill_mask = self._build_local_causal_mask(
+                        T,
+                        self.attention_window,
+                        dtype = self._attn_mask_dtype(token_embeds),
+                        device = device,
+                    )
+                    prefill_pure_causal = False
+                else:
+                    prefill_mask = None
+                    prefill_pure_causal = True
                 self.decoder(
                     inputs_embeds = token_embeds,
-                    attention_mask = None,
+                    attention_mask = prefill_mask,
                     position_ids = position_ids,
                     cache_position = cache_position,
                     use_cache = True,
                     past_key_values = past_key_values,
-                    pure_causal = True,
+                    pure_causal = prefill_pure_causal,
                     return_dict = True,
                 )
                 past_key_values.set_lengths(flat_num_steps)
             else:
                 temp_cache = DynamicCache()
+                if self.attention_window > 0 and T > 1:
+                    prefill_mask = self._build_local_causal_mask(
+                        T,
+                        self.attention_window,
+                        dtype = self._attn_mask_dtype(token_embeds),
+                        device = device,
+                    )
+                else:
+                    prefill_mask = flat_time_mask.long()
                 self.decoder(
                     inputs_embeds = token_embeds,
-                    attention_mask = flat_time_mask.long(),
+                    attention_mask = prefill_mask,
                     position_ids = position_ids,
                     use_cache = True,
                     past_key_values = temp_cache,

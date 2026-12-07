@@ -239,6 +239,25 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             persistent = False,
         )
 
+        self.attention_window = int(getattr(self.model_cfg, "attention_window", 0) or 0)
+        if self.attention_window < 0:
+            raise ValueError(
+                f"model.attention_window must be non-negative; got {self.attention_window}."
+            )
+        self.discard_channel_mask_mode = str(
+            getattr(self.model_cfg, "discard_channel_mask_mode", "none") or "none"
+        ).strip().lower()
+        if self.discard_channel_mask_mode not in {"none", "all", "below_2", "below_j"}:
+            raise ValueError(
+                f"Unsupported discard_channel_mask_mode '{self.discard_channel_mask_mode}'. "
+                "Expected one of: none, all, below_2, below_j."
+            )
+        channel_keep_mask = self._build_discard_channel_keep_mask(
+            num_channels = self.num_channels,
+            mode = self.discard_channel_mask_mode,
+        )
+        self.register_buffer("_channel_keep_mask", channel_keep_mask, persistent = False)
+
         self.state_input_dim = self.history_dim + self.num_channels
         self.mlp_expansion_ratio = int(getattr(self.model_cfg, "ffn_ratio", 2))
         # v1.3: hard-coded FFN ratios — ResMLP=1, Transformer=2.
@@ -604,6 +623,60 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             return bits.reshape(*obs_channels.shape[:-1], self.num_channels).to(dtype = dtype)
         return obs_channels.to(dtype = dtype)
 
+    @staticmethod
+    def _build_discard_channel_keep_mask(
+        *,
+        num_channels: int,
+        mode: str,
+    ) -> torch.Tensor | None:
+        if mode == "none":
+            return None
+        if int(num_channels) != 288:
+            raise ValueError(
+                f"discard_channel_mask_mode='{mode}' requires DouDiZhu 288-channel layout; got {num_channels}."
+            )
+        keep = torch.ones(288, dtype = torch.float32)
+        if mode == "all":
+            keep[108:270] = 0.0
+        elif mode == "below_2":
+            for player in range(3):
+                base = 108 + player * 54
+                keep[base : base + 48] = 0.0
+        elif mode == "below_j":
+            for player in range(3):
+                base = 108 + player * 54
+                keep[base : base + 32] = 0.0
+        else:
+            raise ValueError(f"Unsupported discard_channel_mask_mode '{mode}'.")
+        return keep
+
+    @staticmethod
+    def _attn_mask_dtype(inputs_embeds: torch.Tensor) -> torch.dtype:
+        dev_type = inputs_embeds.device.type
+        if dev_type in {"cuda", "cpu"} and torch.is_autocast_enabled(dev_type):
+            return torch.get_autocast_dtype(dev_type)
+        return inputs_embeds.dtype
+
+    @staticmethod
+    def _build_local_causal_mask(
+        seq_len: int,
+        window: int,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Build 4D additive local causal mask [1, 1, T, T] keeping only 0 <= q - k < window."""
+        idx = torch.arange(seq_len, device = device)
+        diff = idx.unsqueeze(1) - idx.unsqueeze(0)
+        allowed = (diff >= 0) & (diff < int(window))
+        mask = torch.full(
+            (1, 1, seq_len, seq_len),
+            fill_value = torch.finfo(dtype).min,
+            dtype = dtype,
+            device = device,
+        )
+        return mask.masked_fill(allowed.view(1, 1, seq_len, seq_len), 0.0)
+
     def _encode_channels(
         self,
         obs_channels: torch.Tensor,
@@ -633,6 +706,11 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             dtype = out_dtype,
         )
         self._shape(channel_input, (B, T, self.num_channels), "obs_channels")
+        if self._channel_keep_mask is not None:
+            channel_input = channel_input * self._channel_keep_mask.to(
+                device = channel_input.device,
+                dtype = channel_input.dtype,
+            )
         feats = (
             channel_input
             if self.channel_encoder is None
@@ -670,9 +748,18 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             # Static KV caches report a fixed max length via get_seq_length() for shape stability,
             # so cached decoder calls must pass the real sequence position explicitly.
             cache_position = pos.max(dim = 0).values
+            full_attn_mask = past_key_values.get_full_attention_mask(new_mask)
+            if self.attention_window > 0:
+                write_len = (
+                    past_key_values.seq_lens.to(device = full_attn_mask.device)
+                    + new_mask.reshape(-1).to(device = full_attn_mask.device, dtype = torch.long)
+                ).clamp(max = full_attn_mask.shape[-1])
+                positions = torch.arange(full_attn_mask.shape[-1], device = full_attn_mask.device).view(1, -1)
+                win_start = (write_len - self.attention_window).clamp(min = 0).unsqueeze(-1)
+                full_attn_mask = full_attn_mask * (positions >= win_start).to(dtype = full_attn_mask.dtype)
             outputs = self.decoder(
                 inputs_embeds = inputs_embeds,
-                attention_mask = past_key_values.get_full_attention_mask(new_mask),
+                attention_mask = full_attn_mask,
                 position_ids = pos,
                 cache_position = cache_position,
                 use_cache = True,
@@ -685,19 +772,35 @@ class BaseMarvelModule(CheckpointableModule, TrainableModule):
             pos = position_ids
             if pos is None:
                 pos = torch.arange(T, device = inputs_embeds.device).unsqueeze(0).expand(B, T)
-            # `attention_mask` here is built from `_build_time_mask(num_steps, T)` which is strictly
-            # left-aligned (1s for t < num_steps, 0s for t >= num_steps). For causal self-attention,
-            # every valid query i < num_steps only attends to keys j <= i < num_steps (all valid),
-            # and padded queries i >= num_steps are masked out immediately below. Thus pure causal
-            # attention is mathematically identical while eliminating the 4D [BP, 1, T, T] mask!
-            decoded = self.decoder(
-                inputs_embeds = inputs_embeds,
-                attention_mask = None,
-                position_ids = pos,
-                use_cache = False,
-                pure_causal = True,
-                return_dict = True,
-            ).last_hidden_state
+            if self.attention_window > 0:
+                mask_4d = self._build_local_causal_mask(
+                    T,
+                    self.attention_window,
+                    dtype = self._attn_mask_dtype(inputs_embeds),
+                    device = inputs_embeds.device,
+                )
+                decoded = self.decoder(
+                    inputs_embeds = inputs_embeds,
+                    attention_mask = mask_4d,
+                    position_ids = pos,
+                    use_cache = False,
+                    pure_causal = False,
+                    return_dict = True,
+                ).last_hidden_state
+            else:
+                # `attention_mask` here is built from `_build_time_mask(num_steps, T)` which is strictly
+                # left-aligned (1s for t < num_steps, 0s for t >= num_steps). For causal self-attention,
+                # every valid query i < num_steps only attends to keys j <= i < num_steps (all valid),
+                # and padded queries i >= num_steps are masked out immediately below. Thus pure causal
+                # attention is mathematically identical while eliminating the 4D [BP, 1, T, T] mask!
+                decoded = self.decoder(
+                    inputs_embeds = inputs_embeds,
+                    attention_mask = None,
+                    position_ids = pos,
+                    use_cache = False,
+                    pure_causal = True,
+                    return_dict = True,
+                ).last_hidden_state
         return self._apply_mask(decoded, attention_mask)
 
     def _encode_history(
