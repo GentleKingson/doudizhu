@@ -1331,3 +1331,96 @@ def test_orchestrator_multi_anchor_opponent_checkpoints_and_probe_config(
         with pytest.raises(ValueError):
             TrainConfig(game_name = "doudizhu_tiny", device = "cpu", **bad)
 
+
+def test_packed_h2d_roundtrip_and_slice_storage_offset_zero() -> None:
+    from marvel.buffer import (
+        pack_tensordict_for_h2d,
+        slice_rollout_to_len,
+        unpack_tensordict_from_h2d,
+    )
+
+    rollout = _collect_tiny_rollout(batch_size = 8, seed = 77)
+    rollout["dummy_bool"] = (rollout["player_ids"] >= 0)
+    flat_u8, manifest, bs = pack_tensordict_for_h2d(rollout)
+    assert flat_u8.dtype == torch.uint8 and flat_u8.dim() == 1
+    unpacked = unpack_tensordict_from_h2d(flat_u8, manifest, bs, torch.device("cpu"))
+    assert list(unpacked.batch_size) == [8]
+    for k in rollout.keys():
+        assert unpacked[k].storage_offset() == 0, f"{k} has non-zero storage_offset"
+        assert torch.equal(unpacked[k], rollout[k]), f"Bit mismatch on key {k}"
+
+    # Verify slice_rollout_to_len produces storage_offset == 0 even when given a non-zero-offset batch slice (including 1D num_steps)
+    T = int(rollout["player_ids"].shape[1])
+    sub = rollout[2:6]
+    assert sub["num_steps"].storage_offset() != 0
+    sliced = slice_rollout_to_len(sub, target_t = max(4, T // 2), horizon = T)
+    for k in sliced.keys():
+        assert sliced[k].storage_offset() == 0, f"Sliced key {k} kept non-zero storage_offset"
+        if rollout[k].dim() >= 2 and int(rollout[k].shape[1]) == T:
+            assert int(sliced[k].shape[1]) == max(4, T // 2)
+            assert torch.equal(sliced[k], rollout[k][2:6, : max(4, T // 2)])
+        else:
+            assert torch.equal(sliced[k], rollout[k][2:6])
+
+
+def test_valid_step_weighted_length_sorted_ga_and_opp_pool_sampling() -> None:
+    from types import SimpleNamespace
+    from marvel.runtime.opponent_pool import HistoricalOpponentPool
+    from marvel.training.vrpo import _compute_game_valid_counts_cpu, _select_static_bucket_for_len
+
+    # 1. Exact per-game valid step counts
+    num_steps = torch.tensor([3, 5, 2], dtype = torch.long)
+    player_ids = torch.tensor(
+        [
+            [-1, 0, 1, 2, 0],
+            [0, 1, 2, 0, 1],
+            [-1, -1, 0, 1, 2],
+        ],
+        dtype = torch.long,
+    )
+    seat_mask = torch.tensor(
+        [
+            [False, True, False, True, True],
+            [True, False, True, False, True],
+            [False, False, True, True, True],
+        ],
+        dtype = torch.bool,
+    )
+    crit_cnt = _compute_game_valid_counts_cpu(num_steps, player_ids, min_pid = -1)
+    pol_cnt = _compute_game_valid_counts_cpu(num_steps, player_ids, min_pid = 0)
+    pol_sm_cnt = _compute_game_valid_counts_cpu(num_steps, player_ids, seat_mask_cpu = seat_mask, min_pid = 0)
+    assert torch.equal(crit_cnt, torch.tensor([3, 5, 2], dtype = torch.long))
+    assert torch.equal(pol_cnt, torch.tensor([2, 5, 0], dtype = torch.long))
+    assert torch.equal(pol_sm_cnt, torch.tensor([1, 3, 0], dtype = torch.long))
+    assert _select_static_bucket_for_len(48, (48, 64, 80, 112), 112) == 48
+    assert _select_static_bucket_for_len(65, (48, 64, 80, 112), 112) == 80
+    assert _select_static_bucket_for_len(113, (48, 64, 80, 112), 177) == 177
+
+    # 2. Vectorized opponent-pool mixed sampling (exact one-hot at temp=0.0, valid probs at temp=1.0)
+    learner_p = torch.tensor([[0.1, 0.7, 0.2], [0.6, 0.4, 0.0]], dtype = torch.float32)
+    opp_p = torch.tensor([[0.2, 0.3, 0.5], [0.1, 0.9, 0.0]], dtype = torch.float32)
+    parsed_stub = {
+        "player_ids": torch.tensor([0, 1], dtype = torch.long),
+        "avail_weights": torch.tensor([[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]], dtype = torch.float32),
+    }
+    learner_is_ll = torch.tensor([True, True], dtype = torch.bool)
+
+    pool_t0 = SimpleNamespace(_opponent_temperature = 0.0, _A = 3, _torch_rng = torch.Generator().manual_seed(123))
+    act0, bp0, sm0 = HistoricalOpponentPool._sample_mixed_vectorized(
+        pool_t0, learner_p, opp_p, parsed_stub, learner_is_ll
+    )
+    assert torch.equal(sm0, torch.tensor([True, False], dtype = torch.bool))
+    assert int(act0[1].item()) == 1
+    assert torch.allclose(bp0[1], torch.tensor([0.0, 1.0, 0.0]))
+    assert torch.allclose(bp0[0], learner_p[0])
+
+    pool_t1 = SimpleNamespace(_opponent_temperature = 1.0, _A = 3, _torch_rng = torch.Generator().manual_seed(123))
+    act1, bp1, sm1 = HistoricalOpponentPool._sample_mixed_vectorized(
+        pool_t1, learner_p, opp_p, parsed_stub, learner_is_ll
+    )
+    assert torch.equal(sm1, torch.tensor([True, False], dtype = torch.bool))
+    assert torch.allclose(bp1[0], learner_p[0])
+    assert torch.allclose(bp1[1], opp_p[1])
+    assert int(act1[1].item()) in {0, 1}
+
+

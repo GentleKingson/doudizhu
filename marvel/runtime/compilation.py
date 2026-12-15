@@ -71,6 +71,14 @@ class ModuleCompiler:
         if not hasattr(torch, "compile"):
             raise RuntimeError("torch.compile unavailable; disable --use-compile or install torch>=2.0.")
 
+        if self.settings.backend == "tpu":
+            dynamo_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+            if dynamo_cfg is not None:
+                if hasattr(dynamo_cfg, "cache_size_limit") and int(dynamo_cfg.cache_size_limit) < 64:
+                    dynamo_cfg.cache_size_limit = 64
+                if hasattr(dynamo_cfg, "accumulated_cache_size_limit") and int(dynamo_cfg.accumulated_cache_size_limit) < 128:
+                    dynamo_cfg.accumulated_cache_size_limit = 128
+
         compile_kwargs: dict[str, object] = {"backend": self.settings.backend}
         if "dynamic" in inspect.signature(torch.compile).parameters:
             compile_kwargs["dynamic"] = bool(self.settings.dynamic_shapes)

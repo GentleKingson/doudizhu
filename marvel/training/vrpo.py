@@ -13,12 +13,15 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from marvel.buffer import (
     BufferConfig,
     TrajectoryBuffer,
+    pack_tensordict_for_h2d,
     select_dynamic_seq_len,
+    select_seq_bucket,
     slice_rollout_dynamic,
     slice_rollout_to_bucket,
     slice_rollout_to_len,
     supports_bitpacked_channels,
     trajectory_field_specs,
+    unpack_tensordict_from_h2d,
 )
 from marvel.config import TrainConfig
 from marvel.device import autocast_context, is_tpu_device, resolve_device
@@ -51,6 +54,42 @@ def _unwrap_ddp_only(model: torch.nn.Module) -> torch.nn.Module:
     return model.module if isinstance(model, DDP) else model
 
 
+def _compute_game_valid_counts_cpu(
+    num_steps_cpu: torch.Tensor,
+    player_ids_cpu: torch.Tensor,
+    seat_mask_cpu: torch.Tensor | None = None,
+    *,
+    min_pid: int = 0,
+) -> torch.Tensor:
+    """Compute exact per-game valid timestep counts on CPU for valid-step-weighted grad accumulation."""
+    ns = num_steps_cpu.to(dtype = torch.long, device = "cpu")
+    pids = player_ids_cpu.to(device = "cpu")
+    T_src = int(pids.shape[1])
+    t_range = torch.arange(T_src, dtype = torch.long).unsqueeze(0)
+    mask = (t_range < ns.unsqueeze(1)) & (pids >= int(min_pid))
+    if seat_mask_cpu is not None:
+        sm = seat_mask_cpu.to(dtype = torch.bool, device = "cpu")
+        if int(sm.shape[1]) > T_src:
+            sm = sm[:, :T_src]
+        mask = mask & sm
+    return mask.sum(dim = 1).to(dtype = torch.float32)
+
+
+def _select_static_bucket_for_len(
+    max_len: int,
+    seq_buckets: tuple[int, ...],
+    max_t: int,
+) -> int:
+    """Return the smallest bucket in *seq_buckets* >= *max_len*, capped by *max_t*."""
+    cap = int(max_t)
+    ml = int(max_len)
+    for b in seq_buckets:
+        bi = int(b)
+        if bi >= ml:
+            return min(bi, cap)
+    return cap
+
+
 class VRPOTrainer(AlgorithmTrainer):
     def run(self) -> None:
         cfg = self.cfg
@@ -65,7 +104,9 @@ class VRPOTrainer(AlgorithmTrainer):
         on_cuda = runtime.device.type == "cuda"
         T_horizon = int(get_game_attr(game, "max_game_horizon"))
         use_cuda_static_buckets = on_cuda and bool(getattr(cfg, "use_compile", False)) and (not bool(getattr(cfg, "compile_dynamic_shapes", False)))
-        seq_buckets = tuple(getattr(cfg, "tpu_seq_buckets", (128,))) if (on_tpu or use_cuda_static_buckets) else ()
+        seq_buckets = tuple(sorted({int(b) for b in getattr(cfg, "tpu_seq_buckets", (128,)) if int(b) > 0})) if (on_tpu or use_cuda_static_buckets) else ()
+        use_tpu_len_buckets_critic = on_tpu and len(seq_buckets) > 1
+        use_tpu_len_buckets_policy = use_tpu_len_buckets_critic and (not bool(getattr(cfg, "role_balanced_advantage", False)))
         cuda_dynamic_slice = bool(getattr(cfg, "cuda_dynamic_seq_slice", True)) and on_cuda and (not seq_buckets)
         dynamic_slice_align = 8
         local_collect_batch_size = max(1, int(cfg.collect_batch_size) // max(int(runtime.world_size), 1))
@@ -263,6 +304,7 @@ class VRPOTrainer(AlgorithmTrainer):
                 seat_mask = None,
                 adv_norm_mean = None,
                 adv_norm_std = None,
+                mb_valid_total = None,
             ):
                 gae_rewards = (
                     mix_doudizhu_win_rewards(mb_rollout["rewards"], win_reward_weight)
@@ -297,6 +339,15 @@ class VRPOTrainer(AlgorithmTrainer):
                     adv_norm_std = adv_norm_std,
                 )
                 total_loss = pg_loss.pg_loss_mean + reg_t * pg_loss.kl_unif_mean
+                if mb_valid_total is not None:
+                    p_ids = mb_rollout["player_ids"]
+                    n_st = mb_rollout["num_steps"]
+                    t_r = torch.arange(p_ids.shape[1], device = p_ids.device).unsqueeze(0)
+                    pm = (t_r < n_st.unsqueeze(1)) & (p_ids >= 0)
+                    if seat_mask is not None:
+                        pm = pm & seat_mask.to(dtype = torch.bool, device = p_ids.device)
+                    local_valid = pm.to(dtype = total_loss.dtype).sum()
+                    total_loss = total_loss * (local_valid / mb_valid_total.clamp(min = 1.0))
                 return (
                     total_loss,
                     pg_loss.pg_loss_mean.detach(),
@@ -336,7 +387,7 @@ class VRPOTrainer(AlgorithmTrainer):
                 c_m2 = (c_cent * c_cent).sum()
                 return c_cnt, c_mean, c_m2
 
-            def _critic_post_fwd(mb_rollout, mb_taken_qvalues, mb_state_value_pi):
+            def _critic_post_fwd(mb_rollout, mb_taken_qvalues, mb_state_value_pi, mb_valid_total = None):
                 gae_rewards = (
                     mix_doudizhu_win_rewards(mb_rollout["rewards"], win_reward_weight)
                     if win_reward_weight > 0.0
@@ -356,8 +407,17 @@ class VRPOTrainer(AlgorithmTrainer):
                     qvalue_lbd_true = mb_gae.qvalue_lbd_true.detach(),
                     qvalue_td1_true = mb_gae.qvalue_td1_true.detach(),
                 )
+                qv_lbd = qvalue_loss.qv_lbd_loss_mean
+                if mb_valid_total is not None:
+                    p_ids = mb_rollout["player_ids"]
+                    n_st = mb_rollout["num_steps"]
+                    t_r = torch.arange(p_ids.shape[1], device = p_ids.device).unsqueeze(0)
+                    tm = (t_r < n_st.unsqueeze(1)) & (p_ids >= -1)
+                    local_valid = tm.to(dtype = qv_lbd.dtype).sum()
+                    qv_lbd = qv_lbd * (local_valid / mb_valid_total.clamp(min = 1.0))
                 return (
-                    qvalue_loss.qv_lbd_loss_mean,
+                    qv_lbd,
+                    qvalue_loss.qv_lbd_loss_mean.detach(),
                     qvalue_loss.qv_td1_loss_mean.detach(),
                 )
 
@@ -388,6 +448,7 @@ class VRPOTrainer(AlgorithmTrainer):
             reg_coef_t = torch.tensor(float(cfg.ppo.base_reg_coef), dtype = torch.float32, device = runtime.device)
             batch_adv_mean_t = torch.zeros((), dtype = torch.float32, device = runtime.device)
             batch_adv_std_t = torch.ones((), dtype = torch.float32, device = runtime.device)
+            mb_valid_total_t = torch.ones((), dtype = torch.float32, device = runtime.device)
 
             policy_epochs = cfg.ppo.agent_epoch
             aux_phase_epochs = cfg.vrpo.aux_epoch
@@ -441,9 +502,22 @@ class VRPOTrainer(AlgorithmTrainer):
                         align = dynamic_slice_align,
                         min_len = 16,
                     )
+                if on_tpu and batch.device.type == "cpu":
+                    ns_cpu = batch["num_steps"].detach().cpu().to(dtype = torch.long)
+                    crit_valid_cpu = (
+                        _compute_game_valid_counts_cpu(ns_cpu, batch["player_ids"], min_pid = -1)
+                        if use_tpu_len_buckets_critic
+                        else None
+                    )
+                    packed = pack_tensordict_for_h2d(batch)
+                    return ("tpu_packed", packed, ns_cpu, crit_valid_cpu)
                 return batch
 
             def _to_train_device(host_batch):
+                if isinstance(host_batch, tuple) and len(host_batch) == 4 and host_batch[0] == "tpu_packed":
+                    _, (flat_cpu, manifest, batch_size), _ns_cpu, _crit_valid_cpu = host_batch
+                    flat_dev = flat_cpu.to(runtime.device)
+                    return unpack_tensordict_from_h2d(flat_dev, manifest, batch_size, runtime.device)
                 if on_cuda and host_batch.device.type == "cpu":
                     dev_batch = host_batch.pin_memory().to(runtime.device, non_blocking = True)
                 else:
@@ -482,9 +556,10 @@ class VRPOTrainer(AlgorithmTrainer):
                                 use_pool_iter = bool(decision[0])
                                 opp_spec = decision[1]
                         opp_pool_stats: dict[str, object] | None = None
+                        pool_cpu_batch = None
                         if use_pool_iter:
                             assert opponent_pool is not None
-                            rollout, _pool_cpu, opp_pool_stats = opponent_pool.collect(
+                            rollout, pool_cpu_batch, opp_pool_stats = opponent_pool.collect(
                                 agent_model = agent_model,
                                 collect_batch_size = local_collect_batch_size,
                                 opponent_spec = opp_spec,
@@ -506,65 +581,153 @@ class VRPOTrainer(AlgorithmTrainer):
 
                         collect_batch_size = int(rollout["num_steps"].shape[0])
                         rollout_T = int(rollout["player_ids"].shape[1])
-                        rollout_num_steps_cpu = (
-                            (
-                                runtime.last_rollout_cpu["num_steps"]
+                        need_rollout_cpu_meta = cuda_dynamic_slice or use_tpu_len_buckets_critic
+                        rollout_cpu_src = (
+                            pool_cpu_batch
+                            if (use_pool_iter and pool_cpu_batch is not None)
+                            else (
+                                runtime.last_rollout_cpu
                                 if (
                                     not use_pool_iter
                                     and runtime.last_rollout_cpu is not None
                                     and runtime.last_rollout_cpu["num_steps"].device.type == "cpu"
                                 )
-                                else rollout["num_steps"].detach().cpu()
+                                else None
                             )
-                            if cuda_dynamic_slice
+                        )
+                        rollout_num_steps_cpu = (
+                            (
+                                rollout_cpu_src["num_steps"].detach().cpu().to(dtype = torch.long)
+                                if rollout_cpu_src is not None
+                                else rollout["num_steps"].detach().cpu().to(dtype = torch.long)
+                            )
+                            if need_rollout_cpu_meta
                             else None
                         )
+                        rollout_valid_pol_cpu: torch.Tensor | None = None
+                        rollout_valid_crit_cpu: torch.Tensor | None = None
+                        if use_tpu_len_buckets_critic and rollout_num_steps_cpu is not None:
+                            pids_cpu = (
+                                rollout_cpu_src["player_ids"]
+                                if rollout_cpu_src is not None
+                                else rollout["player_ids"].detach().cpu()
+                            )
+                            sm_cpu = (
+                                pool_cpu_batch["trainable_seat_mask"]
+                                if (use_pool_iter and pool_cpu_batch is not None and "trainable_seat_mask" in pool_cpu_batch.keys())
+                                else None
+                            )
+                            rollout_valid_crit_cpu = _compute_game_valid_counts_cpu(
+                                rollout_num_steps_cpu,
+                                pids_cpu,
+                                min_pid = -1,
+                            )
+                            if use_tpu_len_buckets_policy:
+                                rollout_valid_pol_cpu = _compute_game_valid_counts_cpu(
+                                    rollout_num_steps_cpu,
+                                    pids_cpu,
+                                    seat_mask_cpu = sm_cpu,
+                                    min_pid = 0,
+                                )
+
+                        # Length-sort rollout once on TPU when multi-bucket slicing is enabled so
+                        # critic_eval_rollout and _chunk_adv_moments run tightest static buckets with zero scatter.
+                        if use_tpu_len_buckets_critic and rollout_num_steps_cpu is not None:
+                            len_order_cpu = torch.argsort(rollout_num_steps_cpu, stable = True)
+                            len_order_dev = len_order_cpu.to(runtime.device)
+                            rollout = rollout[len_order_dev]
+                            if rollout_seat_mask is not None:
+                                rollout_seat_mask = rollout_seat_mask[len_order_dev]
+                            if rollout_behavior_probs is not None:
+                                rollout_behavior_probs = rollout_behavior_probs[len_order_dev]
+                            rollout_num_steps_cpu = rollout_num_steps_cpu[len_order_cpu]
+                            if rollout_valid_crit_cpu is not None:
+                                rollout_valid_crit_cpu = rollout_valid_crit_cpu[len_order_cpu]
+                            if rollout_valid_pol_cpu is not None:
+                                rollout_valid_pol_cpu = rollout_valid_pol_cpu[len_order_cpu]
+
                         mini_batch_size = max(1, math.ceil(collect_batch_size / cfg.mini_batches))
                         micro_batch_size = max(1, math.ceil(mini_batch_size / grad_accum_steps))
 
                         roll_qvalues: torch.Tensor | None = None
                         if not in_critic_warmup:
-                            with torch.no_grad():
-                                if chunked_critic and collect_batch_size > micro_batch_size:
-                                    if cuda_dynamic_slice and rollout_num_steps_cpu is not None:
-                                        roll_qvalues = None
-                                        for start in range(0, collect_batch_size, micro_batch_size):
-                                            end = min(start + micro_batch_size, collect_batch_size)
-                                            chunk_rollout = rollout[start:end]
-                                            t_chunk = select_dynamic_seq_len(
-                                                rollout_num_steps_cpu[start:end],
-                                                horizon = rollout_T,
-                                                align = dynamic_slice_align,
-                                                min_len = 16,
-                                            )
-                                            if t_chunk < rollout_T:
-                                                chunk_rollout = slice_rollout_to_len(
-                                                    chunk_rollout,
-                                                    target_t = t_chunk,
+                            refresh_critic_vocab = getattr(critic_model_base, "refresh_action_vocab_cache", None)
+                            clear_critic_vocab = getattr(critic_model_base, "clear_action_vocab_cache", None)
+                            if callable(refresh_critic_vocab):
+                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                    refresh_critic_vocab()
+                            try:
+                                with torch.no_grad():
+                                    if chunked_critic and collect_batch_size > micro_batch_size:
+                                        if cuda_dynamic_slice and rollout_num_steps_cpu is not None:
+                                            roll_qvalues = None
+                                            for start in range(0, collect_batch_size, micro_batch_size):
+                                                end = min(start + micro_batch_size, collect_batch_size)
+                                                chunk_rollout = rollout[start:end]
+                                                t_chunk = select_dynamic_seq_len(
+                                                    rollout_num_steps_cpu[start:end],
                                                     horizon = rollout_T,
+                                                    align = dynamic_slice_align,
+                                                    min_len = 16,
                                                 )
-                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                                q_out = critic_infer_model(rollout = chunk_rollout).qvalues.detach().float()
-                                            if roll_qvalues is None:
-                                                roll_qvalues = torch.zeros(
-                                                    (collect_batch_size, rollout_T, q_out.shape[2], q_out.shape[3]),
-                                                    dtype = torch.float32,
-                                                    device = runtime.device,
+                                                if t_chunk < rollout_T:
+                                                    chunk_rollout = slice_rollout_to_len(
+                                                        chunk_rollout,
+                                                        target_t = t_chunk,
+                                                        horizon = rollout_T,
+                                                    )
+                                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                    q_out = critic_infer_model(rollout = chunk_rollout).qvalues.detach().float()
+                                                if roll_qvalues is None:
+                                                    roll_qvalues = torch.zeros(
+                                                        (collect_batch_size, rollout_T, q_out.shape[2], q_out.shape[3]),
+                                                        dtype = torch.float32,
+                                                        device = runtime.device,
+                                                    )
+                                                roll_qvalues[start:end, :t_chunk] = q_out
+                                        elif use_tpu_len_buckets_critic and rollout_num_steps_cpu is not None:
+                                            q_chunks = []
+                                            for start in range(0, collect_batch_size, micro_batch_size):
+                                                end = min(start + micro_batch_size, collect_batch_size)
+                                                t_chunk = _select_static_bucket_for_len(
+                                                    int(rollout_num_steps_cpu[end - 1].item()),
+                                                    seq_buckets,
+                                                    rollout_T,
                                                 )
-                                            roll_qvalues[start:end, :t_chunk] = q_out
+                                                chunk_rollout = rollout[start:end]
+                                                if t_chunk < rollout_T:
+                                                    chunk_rollout = slice_rollout_to_len(
+                                                        chunk_rollout,
+                                                        target_t = t_chunk,
+                                                        horizon = rollout_T,
+                                                    )
+                                                elif on_tpu and start > 0:
+                                                    chunk_rollout = chunk_rollout.clone()
+                                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                    q_out = critic_infer_model(rollout = chunk_rollout).qvalues.detach().float()
+                                                if t_chunk < rollout_T:
+                                                    q_out = torch.nn.functional.pad(
+                                                        q_out,
+                                                        (0, 0, 0, 0, 0, rollout_T - t_chunk),
+                                                    )
+                                                q_chunks.append(q_out)
+                                            roll_qvalues = torch.cat(q_chunks, dim = 0)
+                                        else:
+                                            q_chunks = []
+                                            for start in range(0, collect_batch_size, micro_batch_size):
+                                                end = min(start + micro_batch_size, collect_batch_size)
+                                                chunk_rollout = rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end]
+                                                with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                                    q_out = critic_infer_model(rollout = chunk_rollout)
+                                                q_chunks.append(q_out.qvalues.detach().float())
+                                            roll_qvalues = torch.cat(q_chunks, dim = 0)
                                     else:
-                                        q_chunks = []
-                                        for start in range(0, collect_batch_size, micro_batch_size):
-                                            end = min(start + micro_batch_size, collect_batch_size)
-                                            chunk_rollout = rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end]
-                                            with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                                q_out = critic_infer_model(rollout = chunk_rollout)
-                                            q_chunks.append(q_out.qvalues.detach().float())
-                                        roll_qvalues = torch.cat(q_chunks, dim = 0)
-                                else:
-                                    with autocast_context(runtime.device, amp_dtype = amp_dtype):
-                                        roll_critic_output = critic_infer_model(rollout = rollout)
-                                    roll_qvalues = roll_critic_output.qvalues.detach().float()
+                                        with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                            roll_critic_output = critic_infer_model(rollout = rollout)
+                                        roll_qvalues = roll_critic_output.qvalues.detach().float()
+                            finally:
+                                if callable(clear_critic_vocab):
+                                    clear_critic_vocab()
 
                         # Add pure self-play rollouts to replay buffer (avoid mixing frozen opponent seats into replay).
                         if not use_pool_iter:
@@ -661,15 +824,55 @@ class VRPOTrainer(AlgorithmTrainer):
                                     batch_adv_mean_t.copy_(tot_mean)
                                     batch_adv_std_t.copy_(tot_std)
 
+                            # Pre-slice compact uint8 rollout bucket views once (~157 MiB total) to avoid
+                            # per-microbatch eager slicing, while slicing the large float32 roll_qvalues
+                            # per micro-batch to save ~1.6-2.6 GiB of TPU HBM!
+                            pol_rollout_views: dict[int, Any] = {rollout_T: rollout}
+                            pol_sm_views: dict[int, torch.Tensor | None] = {rollout_T: rollout_seat_mask}
+                            if use_tpu_len_buckets_policy and rollout_num_steps_cpu is not None:
+                                for b_len in seq_buckets:
+                                    if 0 < b_len < rollout_T:
+                                        pol_rollout_views[b_len] = slice_rollout_to_len(
+                                            rollout,
+                                            target_t = b_len,
+                                            horizon = rollout_T,
+                                        )
+                                        pol_sm_views[b_len] = (
+                                            rollout_seat_mask[:, :b_len].contiguous()
+                                            if rollout_seat_mask is not None
+                                            else None
+                                        )
+
                             for epoch in range(policy_epochs):
-                                if cuda_dynamic_slice and rollout_num_steps_cpu is not None:
+                                use_mb_bucket_pol_ep = (
+                                    use_tpu_len_buckets_policy
+                                    and rollout_num_steps_cpu is not None
+                                    and rollout_valid_pol_cpu is not None
+                                )
+                                if use_mb_bucket_pol_ep:
+                                    assert rollout_num_steps_cpu is not None and rollout_valid_pol_cpu is not None
+                                    raw_perm = torch.randperm(collect_batch_size)
+                                    # Pre-sort each mini-batch by length on CPU and transfer perm ONCE per epoch!
+                                    sorted_parts = []
+                                    mb_totals_pol: list[float] = []
+                                    for s0 in range(0, collect_batch_size, mini_batch_size):
+                                        e0 = min(s0 + mini_batch_size, collect_batch_size)
+                                        sub_p = raw_perm[s0:e0]
+                                        sub_p = sub_p[torch.argsort(rollout_num_steps_cpu[sub_p], stable = True)]
+                                        sorted_parts.append(sub_p)
+                                        mb_totals_pol.append(float(rollout_valid_pol_cpu[sub_p].sum().item()))
+                                    indices_cpu = torch.cat(sorted_parts, dim = 0)
+                                    indices = indices_cpu.to(runtime.device)
+                                elif cuda_dynamic_slice and rollout_num_steps_cpu is not None:
                                     indices_cpu = torch.randperm(collect_batch_size)
                                     indices = indices_cpu.to(runtime.device, non_blocking = True)
+                                    mb_totals_pol = []
                                 else:
                                     indices_cpu = None
                                     indices = torch.randperm(collect_batch_size, device = runtime.device)
+                                    mb_totals_pol = []
 
-                                for start in range(0, collect_batch_size, mini_batch_size):
+                                for mb_i, start in enumerate(range(0, collect_batch_size, mini_batch_size)):
                                     end = min(start + mini_batch_size, collect_batch_size)
                                     if end <= start:
                                         continue
@@ -680,38 +883,66 @@ class VRPOTrainer(AlgorithmTrainer):
                                     agent_optimizer.zero_grad(set_to_none = True)
                                     num_micro = max(1, math.ceil((end - start) / micro_batch_size))
                                     inv_micro = 1.0 / float(num_micro)
+                                    if use_mb_bucket_pol_ep:
+                                        mb_valid_total_t.fill_(max(mb_totals_pol[mb_i], 1.0))
+
                                     last_pg_metrics: tuple[torch.Tensor, ...] | None = None
                                     for m_idx, m_start in enumerate(range(start, end, micro_batch_size)):
                                         m_end = min(m_start + micro_batch_size, end)
                                         is_last_micro = (m_idx == num_micro - 1)
-                                        # Index directly so every minibatch tensor has storage_offset == 0 (required by TorchTPU compile).
                                         mb_idx = indices[m_start:m_end]
-                                        mb_rollout = rollout[mb_idx]
-                                        mb_qvalues = roll_qvalues[mb_idx]
-                                        mb_seat_mask = rollout_seat_mask[mb_idx] if rollout_seat_mask is not None else None
-                                        if cuda_dynamic_slice and rollout_num_steps_cpu is not None and indices_cpu is not None:
-                                            t_mb = select_dynamic_seq_len(
-                                                rollout_num_steps_cpu[indices_cpu[m_start:m_end]],
-                                                horizon = rollout_T,
-                                                align = dynamic_slice_align,
-                                                min_len = 16,
+                                        if use_mb_bucket_pol_ep and indices_cpu is not None and rollout_num_steps_cpu is not None:
+                                            t_mb = _select_static_bucket_for_len(
+                                                int(rollout_num_steps_cpu[indices_cpu[m_end - 1]].item()),
+                                                seq_buckets,
+                                                rollout_T,
                                             )
+                                            mb_rollout = pol_rollout_views[t_mb][mb_idx]
+                                            mb_qvalues = roll_qvalues[mb_idx]
                                             if t_mb < rollout_T:
-                                                mb_rollout = slice_rollout_to_len(
-                                                    mb_rollout,
-                                                    target_t = t_mb,
-                                                    horizon = rollout_T,
-                                                )
                                                 mb_qvalues = mb_qvalues[:, :t_mb].contiguous()
-                                                if mb_seat_mask is not None:
-                                                    mb_seat_mask = mb_seat_mask[:, :t_mb].contiguous()
+                                            sm_view = pol_sm_views[t_mb]
+                                            mb_seat_mask = sm_view[mb_idx] if sm_view is not None else None
+                                        else:
+                                            # Index directly so every minibatch tensor has storage_offset == 0 (required by TorchTPU compile).
+                                            mb_rollout = rollout[mb_idx]
+                                            mb_qvalues = roll_qvalues[mb_idx]
+                                            mb_seat_mask = rollout_seat_mask[mb_idx] if rollout_seat_mask is not None else None
+                                            if cuda_dynamic_slice and rollout_num_steps_cpu is not None and indices_cpu is not None:
+                                                t_mb = select_dynamic_seq_len(
+                                                    rollout_num_steps_cpu[indices_cpu[m_start:m_end]],
+                                                    horizon = rollout_T,
+                                                    align = dynamic_slice_align,
+                                                    min_len = 16,
+                                                )
+                                                if t_mb < rollout_T:
+                                                    mb_rollout = slice_rollout_to_len(
+                                                        mb_rollout,
+                                                        target_t = t_mb,
+                                                        horizon = rollout_T,
+                                                    )
+                                                    mb_qvalues = mb_qvalues[:, :t_mb].contiguous()
+                                                    if mb_seat_mask is not None:
+                                                        mb_seat_mask = mb_seat_mask[:, :t_mb].contiguous()
 
                                         with _ddp_sync_context(agent_model, should_sync = is_last_micro):
                                             with autocast_context(runtime.device, amp_dtype = amp_dtype):
                                                 mb_agent_output = agent_model(rollout = mb_rollout)
 
                                             mb_avail_probs_new = mb_agent_output.avail_probs.float()
-                                            if mb_seat_mask is not None:
+                                            if use_mb_bucket_pol_ep:
+                                                policy_out = policy_post_fwd_fn(
+                                                    mb_rollout,
+                                                    mb_qvalues,
+                                                    mb_avail_probs_new,
+                                                    clip_coef_t,
+                                                    reg_coef_t,
+                                                    mb_seat_mask,
+                                                    batch_adv_mean_t,
+                                                    batch_adv_std_t,
+                                                    mb_valid_total_t,
+                                                )
+                                            elif mb_seat_mask is not None:
                                                 if not role_balanced_adv:
                                                     policy_out = policy_post_fwd_fn(
                                                         mb_rollout,
@@ -761,7 +992,10 @@ class VRPOTrainer(AlgorithmTrainer):
                                                 adv_mean_m,
                                                 adv_std_m,
                                             ) = policy_out
-                                            scaled_loss = agent_loss_mean if num_micro == 1 else (agent_loss_mean * inv_micro)
+                                            if use_mb_bucket_pol_ep:
+                                                scaled_loss = agent_loss_mean
+                                            else:
+                                                scaled_loss = agent_loss_mean if num_micro == 1 else (agent_loss_mean * inv_micro)
                                             scaled_loss.backward()
                                         last_pg_metrics = (
                                             pg_loss_m,
@@ -796,6 +1030,12 @@ class VRPOTrainer(AlgorithmTrainer):
                                             )
                                         )
 
+                            pol_rollout_views.clear()
+                            pol_sm_views.clear()
+
+                        # Free large [C, T, A, P] Q-value tensor (~1 GiB) before critic updates.
+                        roll_qvalues = None
+
                         for tag, mdict in deferred_policy_metrics:
                             runtime.capture_metrics(
                                 {f"{tag}/{k}": runtime.reduce_mean(v) for k, v in mdict.items()}
@@ -807,6 +1047,7 @@ class VRPOTrainer(AlgorithmTrainer):
                         if collect_batch.device != runtime.device:
                             collect_batch = collect_batch.to(runtime.device)
                         collect_num_steps_cpu = rollout_num_steps_cpu
+                        collect_valid_crit_cpu = rollout_valid_crit_cpu
                         deferred_critic_metrics: list[tuple[str, dict[str, torch.Tensor]]] = []
                         refresh_vocab = getattr(agent_model_base, "refresh_action_vocab_cache", None)
                         clear_vocab = getattr(agent_model_base, "clear_action_vocab_cache", None)
@@ -825,16 +1066,48 @@ class VRPOTrainer(AlgorithmTrainer):
                                     continue
                                 collect_T = int(collect_batch["player_ids"].shape[1])
 
-                                if cuda_dynamic_slice:
+                                crit_batch_views: dict[int, Any] = {collect_T: collect_batch}
+                                use_mb_bucket_crit_ep = False
+                                if use_tpu_len_buckets_critic:
                                     if collect_num_steps_cpu is None or int(collect_num_steps_cpu.shape[0]) != total_trajectories:
-                                        collect_num_steps_cpu = collect_batch["num_steps"].detach().cpu()
+                                        collect_num_steps_cpu = collect_batch["num_steps"].detach().cpu().to(dtype = torch.long)
+                                    if collect_valid_crit_cpu is None or int(collect_valid_crit_cpu.shape[0]) != total_trajectories:
+                                        collect_valid_crit_cpu = _compute_game_valid_counts_cpu(
+                                            collect_num_steps_cpu,
+                                            collect_batch["player_ids"].detach().cpu(),
+                                            min_pid = -1,
+                                        )
+                                    use_mb_bucket_crit_ep = True
+                                    for b_len in seq_buckets:
+                                        if 0 < b_len < collect_T:
+                                            crit_batch_views[b_len] = slice_rollout_to_len(
+                                                collect_batch,
+                                                target_t = b_len,
+                                                horizon = collect_T,
+                                            )
+                                    raw_cperm = torch.randperm(total_trajectories)
+                                    c_parts = []
+                                    mb_totals_crit: list[float] = []
+                                    for s0 in range(0, total_trajectories, mini_batch_size):
+                                        e0 = min(s0 + mini_batch_size, total_trajectories)
+                                        sub_p = raw_cperm[s0:e0]
+                                        sub_p = sub_p[torch.argsort(collect_num_steps_cpu[sub_p], stable = True)]
+                                        c_parts.append(sub_p)
+                                        mb_totals_crit.append(float(collect_valid_crit_cpu[sub_p].sum().item()))
+                                    perm_cpu = torch.cat(c_parts, dim = 0)
+                                    perm = perm_cpu.to(runtime.device)
+                                elif cuda_dynamic_slice:
+                                    if collect_num_steps_cpu is None or int(collect_num_steps_cpu.shape[0]) != total_trajectories:
+                                        collect_num_steps_cpu = collect_batch["num_steps"].detach().cpu().to(dtype = torch.long)
                                     perm_cpu = torch.randperm(total_trajectories)
                                     perm = perm_cpu.to(runtime.device, non_blocking = True)
+                                    mb_totals_crit = []
                                 else:
                                     perm_cpu = None
                                     perm = torch.randperm(total_trajectories, device = runtime.device)
+                                    mb_totals_crit = []
 
-                                for start in range(0, total_trajectories, mini_batch_size):
+                                for mb_i, start in enumerate(range(0, total_trajectories, mini_batch_size)):
                                     end = min(start + mini_batch_size, total_trajectories)
                                     if end <= start:
                                         continue
@@ -845,26 +1118,37 @@ class VRPOTrainer(AlgorithmTrainer):
                                     critic_optimizer.zero_grad(set_to_none = True)
                                     num_micro = max(1, math.ceil((end - start) / micro_batch_size))
                                     inv_micro = 1.0 / float(num_micro)
+                                    if use_mb_bucket_crit_ep:
+                                        mb_valid_total_t.fill_(max(mb_totals_crit[mb_i], 1.0))
+
                                     last_qv_metrics: tuple[torch.Tensor, torch.Tensor] | None = None
                                     for m_idx, m_start in enumerate(range(start, end, micro_batch_size)):
                                         m_end = min(m_start + micro_batch_size, end)
                                         is_last_micro = (m_idx == num_micro - 1)
                                         mb_perm = perm[m_start:m_end]
-                                        mb_rollout = collect_batch[mb_perm]
-                                        t_mb = collect_T
-                                        if cuda_dynamic_slice and collect_num_steps_cpu is not None and perm_cpu is not None:
-                                            t_mb = select_dynamic_seq_len(
-                                                collect_num_steps_cpu[perm_cpu[m_start:m_end]],
-                                                horizon = collect_T,
-                                                align = dynamic_slice_align,
-                                                min_len = 16,
+                                        if use_mb_bucket_crit_ep and perm_cpu is not None and collect_num_steps_cpu is not None:
+                                            t_mb = _select_static_bucket_for_len(
+                                                int(collect_num_steps_cpu[perm_cpu[m_end - 1]].item()),
+                                                seq_buckets,
+                                                collect_T,
                                             )
-                                            if t_mb < collect_T:
-                                                mb_rollout = slice_rollout_to_len(
-                                                    mb_rollout,
-                                                    target_t = t_mb,
+                                            mb_rollout = crit_batch_views[t_mb][mb_perm]
+                                        else:
+                                            mb_rollout = collect_batch[mb_perm]
+                                            t_mb = collect_T
+                                            if cuda_dynamic_slice and collect_num_steps_cpu is not None and perm_cpu is not None:
+                                                t_mb = select_dynamic_seq_len(
+                                                    collect_num_steps_cpu[perm_cpu[m_start:m_end]],
                                                     horizon = collect_T,
+                                                    align = dynamic_slice_align,
+                                                    min_len = 16,
                                                 )
+                                                if t_mb < collect_T:
+                                                    mb_rollout = slice_rollout_to_len(
+                                                        mb_rollout,
+                                                        target_t = t_mb,
+                                                        horizon = collect_T,
+                                                    )
 
                                         with torch.no_grad():
                                             with autocast_context(runtime.device, amp_dtype = amp_dtype):
@@ -879,8 +1163,8 @@ class VRPOTrainer(AlgorithmTrainer):
                                                 mb_sm = rollout_seat_mask[mb_perm]
                                                 mb_bp = rollout_behavior_probs[mb_perm].float()
                                                 if t_mb < collect_T:
-                                                    mb_sm = mb_sm[:, :t_mb]
-                                                    mb_bp = mb_bp[:, :t_mb]
+                                                    mb_sm = mb_sm[:, :t_mb].contiguous()
+                                                    mb_bp = mb_bp[:, :t_mb].contiguous()
                                                 mb_avail_probs_new = torch.where(mb_sm.unsqueeze(-1), mb_avail_probs_new, mb_bp)
 
                                         with _ddp_sync_context(critic_model, should_sync = is_last_micro):
@@ -892,18 +1176,27 @@ class VRPOTrainer(AlgorithmTrainer):
                                             mb_taken_qvalues = mb_critic_out.taken_qvalues.float()
                                             mb_state_value_pi = mb_critic_out.state_values.float()
 
-                                            qv_lbd_loss_mean, qv_td1_loss_mean = critic_post_fwd_fn(
-                                                mb_rollout,
-                                                mb_taken_qvalues,
-                                                mb_state_value_pi,
-                                            )
-                                            scaled_qv = (
-                                                qv_lbd_loss_mean
-                                                if num_micro == 1
-                                                else (qv_lbd_loss_mean * inv_micro)
-                                            )
+                                            if use_mb_bucket_crit_ep:
+                                                qv_lbd_scaled, qv_lbd_log, qv_td1_loss_mean = critic_post_fwd_fn(
+                                                    mb_rollout,
+                                                    mb_taken_qvalues,
+                                                    mb_state_value_pi,
+                                                    mb_valid_total_t,
+                                                )
+                                                scaled_qv = qv_lbd_scaled
+                                            else:
+                                                qv_lbd_loss_mean, qv_lbd_log, qv_td1_loss_mean = critic_post_fwd_fn(
+                                                    mb_rollout,
+                                                    mb_taken_qvalues,
+                                                    mb_state_value_pi,
+                                                )
+                                                scaled_qv = (
+                                                    qv_lbd_loss_mean
+                                                    if num_micro == 1
+                                                    else (qv_lbd_loss_mean * inv_micro)
+                                                )
                                             scaled_qv.backward()
-                                        last_qv_metrics = (qv_lbd_loss_mean.detach(), qv_td1_loss_mean)
+                                        last_qv_metrics = (qv_lbd_log, qv_td1_loss_mean)
 
                                     if is_first_critic and log_param_stats:
                                         nn.utils.clip_grad_norm_(critic_params, cfg.optimizer.grad_max_norm)
@@ -923,18 +1216,27 @@ class VRPOTrainer(AlgorithmTrainer):
                                                 },
                                             )
                                         )
-
+                                crit_batch_views.clear()
                                 # Sample replay for next epoch (transfer compact bit-packed T-bucketed batch over PCIe!).
+                                if aux_ep == 0:
+                                    rollout = None
+                                    rollout_seat_mask = None
+                                    rollout_behavior_probs = None
                                 if aux_ep + 1 < aux_phase_epochs:
                                     if next_replay_future is not None:
                                         host_replay = next_replay_future.result()
                                     else:
                                         host_replay = _sample_replay_host(collect_batch_size)
-                                    collect_num_steps_cpu = (
-                                        host_replay["num_steps"].detach().cpu()
-                                        if cuda_dynamic_slice
-                                        else None
-                                    )
+                                    if isinstance(host_replay, tuple) and len(host_replay) == 4 and host_replay[0] == "tpu_packed":
+                                        collect_num_steps_cpu = host_replay[2]
+                                        collect_valid_crit_cpu = host_replay[3]
+                                    else:
+                                        collect_num_steps_cpu = (
+                                            host_replay["num_steps"].detach().cpu().to(dtype = torch.long)
+                                            if (cuda_dynamic_slice or use_tpu_len_buckets_critic)
+                                            else None
+                                        )
+                                        collect_valid_crit_cpu = None
                                     collect_batch = _to_train_device(host_replay)
                         finally:
                             if callable(clear_vocab):
@@ -1045,6 +1347,8 @@ class VRPOTrainer(AlgorithmTrainer):
                                 )
                             break
             finally:
+                if opponent_pool is not None:
+                    opponent_pool.close()
                 if prefetch_pool is not None:
                     prefetch_pool.shutdown(wait = True)
 

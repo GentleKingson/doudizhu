@@ -169,6 +169,9 @@ class KVCache(Cache):
             self.value_head_dim,
         )
 
+        self._layer_key_shape = layer_key_shape
+        self._layer_value_shape = layer_value_shape
+
         # Allocate independent per-layer 4D tensors (not slice views of a 5D buffer) so XLA
         # buffer donation updates each layer in-place without copying all layers (13x faster on TPU).
         self.key_cache = [
@@ -183,6 +186,24 @@ class KVCache(Cache):
         # Newer versions of transformers expect `Cache` objects to expose a `layers`
         # collection. We don't use it internally, but define it for compatibility.
         self.layers = [None] * self.n_layers
+
+    def release_buffers(self) -> None:
+        """Free per-layer KV tensor storage while preserving KVCache object identity for torch.compile."""
+        self.key_cache.clear()
+        self.value_cache.clear()
+
+    def ensure_buffers(self) -> None:
+        """Re-allocate per-layer KV tensor storage in-place if previously released."""
+        if len(self.key_cache) != self.n_layers:
+            self.key_cache[:] = [
+                torch.zeros(self._layer_key_shape, dtype = self.dtype, device = self.device)
+                for _ in range(self.n_layers)
+            ]
+        if len(self.value_cache) != self.n_layers:
+            self.value_cache[:] = [
+                torch.zeros(self._layer_value_shape, dtype = self.dtype, device = self.device)
+                for _ in range(self.n_layers)
+            ]
 
     @property
     def keys(self) -> torch.Tensor:
@@ -219,6 +240,33 @@ class KVCache(Cache):
         if new_mask.size(-1) != 1:
             raise ValueError("new_mask must have a trailing singleton dimension")
         self._step_mask.copy_(new_mask.squeeze(-1).to(device = self.device, dtype = torch.long))
+
+    def copy_from_indexed(self, src: "KVCache", src_indices: torch.Tensor) -> None:
+        """Copy indexed batch rows from ``src`` into the leading rows of this cache.
+
+        When ``src_indices.numel() == self.batch`` (recommended on TPU), copies into the
+        full static-shape buffer with zero dynamic slicing and zero XLA recompilations.
+        """
+        if src.n_layers != self.n_layers:
+            raise ValueError(f"Layer count mismatch: src={src.n_layers} dst={self.n_layers}")
+        idx = src_indices.to(device = self.device, dtype = torch.long)
+        n = int(idx.numel())
+        if n > self.batch:
+            raise ValueError(f"Indexed copy size {n} exceeds destination cache batch {self.batch}.")
+        if n == 0:
+            return
+        if n == self.batch:
+            for layer_idx in range(self.n_layers):
+                self.key_cache[layer_idx].copy_(src.key_cache[layer_idx].index_select(0, idx))
+                self.value_cache[layer_idx].copy_(src.value_cache[layer_idx].index_select(0, idx))
+            self._seq_lens.copy_(src._seq_lens.index_select(0, idx))
+            self._position_ids.copy_(src._position_ids.index_select(0, idx))
+        else:
+            for layer_idx in range(self.n_layers):
+                self.key_cache[layer_idx][:n].copy_(src.key_cache[layer_idx].index_select(0, idx))
+                self.value_cache[layer_idx][:n].copy_(src.value_cache[layer_idx].index_select(0, idx))
+            self._seq_lens[:n].copy_(src._seq_lens.index_select(0, idx))
+            self._position_ids[:n].copy_(src._position_ids.index_select(0, idx))
 
     def next_position_ids(self, new_mask: torch.Tensor) -> torch.Tensor:
         new_mask = self._ensure_column(new_mask)

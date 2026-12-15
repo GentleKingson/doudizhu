@@ -19,6 +19,7 @@ from marvel.buffer import (
     slice_rollout_to_bucket,
     supports_bitpacked_channels,
     trajectory_field_specs,
+    transfer_tensordict_packed,
 )
 from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype
 from marvel.env_batch import EnvStepBatch
@@ -103,6 +104,11 @@ class Sampler:
             raise AttributeError(f"Game module missing expected attribute '{name}'/'{upper_name}'.")
 
         self.T = game_attr("max_game_horizon")
+        self._kv_ctx_len = (
+            int(max(self._seq_buckets))
+            if (self._on_tpu and self._seq_buckets and 0 < int(max(self._seq_buckets)) < self.T)
+            else self.T
+        )
         self.P = game_attr("num_players")
         self.A = game_attr("max_available_actions")
         self.L_obs = game_attr("max_observation_tokens")
@@ -294,6 +300,7 @@ class Sampler:
 
         self.agent_kv: KVCache | None = None
         self._reset_mask_full: torch.Tensor | None = None
+        self._rebuild_chunk_kv: KVCache | None = None
         self._micro_buffer_range = torch.arange(
             self.rollout_batch_size,
             dtype = torch.long,
@@ -331,8 +338,19 @@ class Sampler:
             return agent_model.module
         return agent_model
 
+    def _maybe_grow_kv_ctx_len(self, agent_model: Any, s_idx: int) -> None:
+        """Losslessly expand KVCache to full horizon T if any active episode approaches _kv_ctx_len."""
+        if self._kv_ctx_len >= self.T:
+            return
+        buf = self._stream_buffers[s_idx]
+        if int(buf["num_steps"].max().item()) >= self._kv_ctx_len - 1:
+            self._kv_ctx_len = self.T
+            self._ensure_agent_cache(agent_model)
+            self._rebuild_agent_cache(agent_model)
+
     def _tpu_decode_stream(self, agent_model: Any, s_idx: int) -> torch.Tensor:
         """Run single-transfer packed T=1 decode on TPU/CUDA for stream *s_idx* and return host avail_probs."""
+        self._maybe_grow_kv_ctx_len(agent_model, s_idx)
         parsed = self._stream_steps[s_idx]
         kv_cache = self._stream_kvs[s_idx]
         pending_reset = self._stream_pending_kv_reset[s_idx]
@@ -553,6 +571,12 @@ class Sampler:
         finally:
             if callable(clear_vocab):
                 clear_vocab()
+            if self._on_tpu:
+                for kv in self._stream_kvs:
+                    if kv is not None:
+                        kv.release_buffers()
+                if self._rebuild_chunk_kv is not None:
+                    self._rebuild_chunk_kv.release_buffers()
 
         collect_batch = self._take_from_commit_ring(self.collect_batch_size)
         if collect_batch.device != self.device:
@@ -586,6 +610,8 @@ class Sampler:
                 )
             if self._on_cuda and host_transfer.device.type == "cpu":
                 collect_batch = host_transfer.pin_memory().to(self.device, non_blocking = True)
+            elif self._on_tpu and host_transfer.device.type == "cpu":
+                collect_batch = transfer_tensordict_packed(host_transfer, self.device)
             else:
                 collect_batch = host_transfer.to(self.device)
             if self._buffer_config.compact and not self._on_tpu:
@@ -620,7 +646,7 @@ class Sampler:
         kv = KVCache(
             agent_model.decoder_n_layers,
             player_batch_size,
-            max_ctx_len = self.T,
+            max_ctx_len = self._kv_ctx_len,
             num_heads = kv_heads,
             head_dim = head_dim,
             value_heads = kv_heads,
@@ -654,11 +680,12 @@ class Sampler:
             if (
                 kv is not None
                 and kv.batch_size == expected_batch
-                and kv.max_ctx_len == self.T
+                and kv.max_ctx_len == self._kv_ctx_len
                 and kv.n_layers == expected_layers
                 and kv.num_heads == int(kv_heads)
                 and kv.head_dim == int(head_dim)
             ):
+                kv.ensure_buffers()
                 continue
             # Release any mismatched cache before allocating a new shape to avoid peak HBM doubling.
             self._stream_kvs[s_idx] = None
@@ -686,6 +713,13 @@ class Sampler:
         num_steps = buf["num_steps"]
         if not torch.any(num_steps > 0):
             return
+        if int(num_steps.max().item()) >= self._kv_ctx_len and self._kv_ctx_len < self.T:
+            self._kv_ctx_len = self.T
+            self._ensure_agent_cache(agent_model)
+            kv = self._stream_kvs[s_idx]
+            reset_mask = self._stream_reset_masks_full[s_idx]
+            assert kv is not None and reset_mask is not None
+            kv.reset(reset_mask)
 
         if self._seq_buckets:
             target_t = select_seq_bucket(num_steps, horizon = self.T, bucket_lens = self._seq_buckets)
@@ -709,6 +743,58 @@ class Sampler:
             num_steps_dev = num_steps.to(self.device)
         if not self._on_tpu and obs_tok_rebuild.dtype != torch.long:
             obs_tok_rebuild = obs_tok_rebuild.to(dtype = torch.long)
+        infer_agent = self._unwrap_ddp_only(agent_model)
+        # On TPU, full-sequence prefill for large stream batches (>256 envs, e.g. R=1024)
+        # builds [stream_batch*P, H, T, T] attention scores that spill 16 MiB VMEM.
+        # Chunking prefill into static 128-env slices avoids VMEM spill with exact KV parity.
+        rebuild_chunk_envs = 128
+        if self._on_tpu and self._stream_batch > 256 and (self._stream_batch % rebuild_chunk_envs == 0):
+            base_agent = unwrap_distributed_module(agent_model)
+            chunk_kv = self._rebuild_chunk_kv
+            expected_chunk_batch = rebuild_chunk_envs * self.P
+            if (
+                chunk_kv is None
+                or chunk_kv.batch_size != expected_chunk_batch
+                or chunk_kv.max_ctx_len != self._kv_ctx_len
+                or chunk_kv.n_layers != kv.n_layers
+            ):
+                self._rebuild_chunk_kv = None
+                chunk_kv, _ = self._allocate_kv(base_agent, rebuild_chunk_envs)
+                self._rebuild_chunk_kv = chunk_kv
+            else:
+                chunk_kv.ensure_buffers()
+            n_layers = kv.n_layers
+            k_chunks: list[list[torch.Tensor]] = [[] for _ in range(n_layers)]
+            v_chunks: list[list[torch.Tensor]] = [[] for _ in range(n_layers)]
+            with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
+                for b0 in range(0, self._stream_batch, rebuild_chunk_envs):
+                    b1 = b0 + rebuild_chunk_envs
+                    # Clone slices so storage_offset == 0 (single compiled graph across all chunks).
+                    c_ns = num_steps_dev[b0:b1].clone() if b0 > 0 else num_steps_dev[b0:b1]
+                    c_obs = obs_tok_rebuild[b0:b1].clone() if b0 > 0 else obs_tok_rebuild[b0:b1]
+                    chunk_rollout = TensorDict(
+                        {
+                            "num_steps": c_ns,
+                            "obs_tokens": c_obs,
+                        },
+                        batch_size = [rebuild_chunk_envs],
+                        device = self.device,
+                    )
+                    infer_agent(
+                        rollout = chunk_rollout,
+                        use_cache = True,
+                        past_key_values = chunk_kv,
+                        cache_only = True,
+                    )
+                    for l_idx in range(n_layers):
+                        k_chunks[l_idx].append(chunk_kv.key_cache[l_idx][:, :, :target_t, :].clone())
+                        v_chunks[l_idx].append(chunk_kv.value_cache[l_idx][:, :, :target_t, :].clone())
+            for l_idx in range(n_layers):
+                kv.key_cache[l_idx][:, :, :target_t, :].copy_(torch.cat(k_chunks[l_idx], dim = 0))
+                kv.value_cache[l_idx][:, :, :target_t, :].copy_(torch.cat(v_chunks[l_idx], dim = 0))
+            kv.set_lengths(num_steps_dev.repeat_interleave(self.P))
+            return
+
         rollout = TensorDict(
             {
                 "num_steps": num_steps_dev,
@@ -717,7 +803,6 @@ class Sampler:
             batch_size = [self._stream_batch],
             device = self.device,
         )
-        infer_agent = self._unwrap_ddp_only(agent_model)
         with autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
             infer_agent(
                 rollout = rollout,

@@ -15,6 +15,7 @@ carries a static-shape `[B, T]` boolean `trainable_seat_mask` so:
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from marvel.buffer import (
     slice_rollout_to_bucket,
     supports_bitpacked_channels,
     trajectory_field_specs,
+    transfer_tensordict_packed,
 )
 from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype
 from marvel.env_batch import EnvStepBatch
@@ -54,6 +56,7 @@ class _PooledPolicyRunner:
         amp_dtype: str | torch.dtype | None = None,
         use_compile: bool = False,
         is_anchor: bool = False,
+        compiled_agent: Any | None = None,
     ) -> None:
         self.name = str(name)
         self.is_anchor = bool(is_anchor)
@@ -63,11 +66,18 @@ class _PooledPolicyRunner:
         self.amp_dtype = amp_dtype
         self._resolved_amp = parse_amp_dtype(amp_dtype)
         self._on_tpu = is_tpu_device(self.device)
-        self._call_agent: Any = (
-            torch.compile(self.base_agent, backend = "tpu", dynamic = False)
-            if (use_compile and self._on_tpu)
-            else self.base_agent
-        )
+        if compiled_agent is not None:
+            self._call_agent: Any = compiled_agent
+        elif use_compile and self._on_tpu:
+            dynamo_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+            if dynamo_cfg is not None:
+                if hasattr(dynamo_cfg, "cache_size_limit") and int(dynamo_cfg.cache_size_limit) < 64:
+                    dynamo_cfg.cache_size_limit = 64
+                if hasattr(dynamo_cfg, "accumulated_cache_size_limit") and int(dynamo_cfg.accumulated_cache_size_limit) < 128:
+                    dynamo_cfg.accumulated_cache_size_limit = 128
+            self._call_agent = torch.compile(self.base_agent, backend = "tpu", dynamic = False)
+        else:
+            self._call_agent = self.base_agent
         self._vocab_spec = (
             build_doudizhu_action_vocab(game)
             if callable(getattr(self.base_agent, "_use_action_vocab", None))
@@ -80,35 +90,103 @@ class _PooledPolicyRunner:
         self._kv: KVCache | None = None
         self._batch_size: int = 0
         self._ones_steps: torch.Tensor | None = None
+        self._stream_kvs: list[KVCache | None] = []
+        self._stream_batch_size: int = 0
+        self._stream_kv_ctx_len: int = 0
+
+    def _alloc_kv(self, batch_size: int, max_ctx_len: int) -> KVCache:
+        dec_cfg = self.base_agent.decoder.config
+        kv_heads = (
+            dec_cfg.num_key_value_heads
+            if dec_cfg.num_key_value_heads is not None
+            else dec_cfg.num_attention_heads
+        )
+        head_dim = dec_cfg.hidden_size // dec_cfg.num_attention_heads
+        cache_dtype = self._resolved_amp or next(self.base_agent.parameters()).dtype
+        return KVCache(
+            self.base_agent.decoder_n_layers,
+            int(batch_size) * self._num_players,
+            max_ctx_len = int(max_ctx_len),
+            num_heads = kv_heads,
+            head_dim = head_dim,
+            value_heads = kv_heads,
+            value_head_dim = head_dim,
+            dtype = cache_dtype,
+            device = self.device,
+            sliding_window = False,
+        )
 
     def prepare(self, batch_size: int) -> None:
         batch_size = int(batch_size)
         if self._kv is None or self._batch_size != batch_size:
             self._batch_size = batch_size
-            dec_cfg = self.base_agent.decoder.config
-            kv_heads = (
-                dec_cfg.num_key_value_heads
-                if dec_cfg.num_key_value_heads is not None
-                else dec_cfg.num_attention_heads
-            )
-            head_dim = dec_cfg.hidden_size // dec_cfg.num_attention_heads
-            cache_dtype = self._resolved_amp or next(self.base_agent.parameters()).dtype
-            self._kv = KVCache(
-                self.base_agent.decoder_n_layers,
-                batch_size * self._num_players,
-                max_ctx_len = self._max_horizon,
-                num_heads = kv_heads,
-                head_dim = head_dim,
-                value_heads = kv_heads,
-                value_head_dim = head_dim,
-                dtype = cache_dtype,
-                device = self.device,
-                sliding_window = False,
-            )
+            self._kv = self._alloc_kv(batch_size, self._max_horizon)
             self._ones_steps = torch.ones(batch_size, dtype = torch.long, device = self.device)
         if hasattr(self.base_agent, "refresh_action_vocab_cache"):
             with torch.inference_mode(), autocast_context(self.device, amp_dtype = self.amp_dtype):
                 self.base_agent.refresh_action_vocab_cache()
+
+    def prepare_streams(self, num_streams: int, stream_batch: int, max_ctx_len: int) -> None:
+        num_streams = int(num_streams)
+        stream_batch = int(stream_batch)
+        max_ctx_len = int(max_ctx_len)
+        if (
+            len(self._stream_kvs) != num_streams
+            or self._stream_batch_size != stream_batch
+            or self._stream_kv_ctx_len != max_ctx_len
+        ):
+            self._stream_kvs = [self._alloc_kv(stream_batch, max_ctx_len) for _ in range(num_streams)]
+            self._stream_batch_size = stream_batch
+            self._stream_kv_ctx_len = max_ctx_len
+        full_reset = torch.ones(stream_batch * self._num_players, dtype = torch.bool, device = self.device)
+        for kv in self._stream_kvs:
+            assert kv is not None
+            kv.ensure_buffers()
+            kv.reset(full_reset)
+        if hasattr(self.base_agent, "refresh_action_vocab_cache"):
+            with torch.inference_mode(), autocast_context(self.device, amp_dtype = self.amp_dtype):
+                self.base_agent.refresh_action_vocab_cache()
+
+    def release_streams(self) -> None:
+        """Free idle stream KV tensor buffers (~2 GiB per runner on TPU) while keeping KVCache shells."""
+        for kv in self._stream_kvs:
+            if kv is not None:
+                kv.release_buffers()
+
+    def rebuild_stream_kv(self, s_idx: int, obs_tokens_cpu: torch.Tensor, num_steps_cpu: torch.Tensor) -> None:
+        kv = self._stream_kvs[s_idx]
+        assert kv is not None
+        max_n = int(num_steps_cpu.max().item())
+        if max_n <= 0:
+            return
+        obs_dev = obs_tokens_cpu[:, :max_n].contiguous().to(self.device)
+        ns_dev = num_steps_cpu.to(self.device)
+        roll = TensorDict({"num_steps": ns_dev, "obs_tokens": obs_dev}, batch_size = [int(ns_dev.shape[0])], device = self.device)
+        with torch.inference_mode(), autocast_context(self.device, amp_dtype = self.amp_dtype):
+            self._call_agent(rollout = roll, use_cache = True, past_key_values = kv, cache_only = True)
+
+    def forward_packed_device(
+        self,
+        pkt_dev: torch.Tensor,
+        s_idx: int,
+        *,
+        num_actions: int,
+        obs_tokens: int,
+        channel_dim: int,
+    ) -> torch.Tensor:
+        kv = self._stream_kvs[s_idx]
+        assert kv is not None
+        out = self._call_agent(
+            rollout = None,
+            use_cache = True,
+            past_key_values = kv,
+            packed_step = pkt_dev,
+            packed_num_actions = num_actions,
+            packed_obs_tokens = obs_tokens,
+            packed_channel_dim = channel_dim,
+        )
+        probs = out.avail_probs.squeeze(1)
+        return probs if probs.dtype == torch.float32 else probs.float()
 
     def clear_vocab_cache(self) -> None:
         if hasattr(self.base_agent, "clear_action_vocab_cache"):
@@ -194,10 +272,24 @@ class HistoricalOpponentPool:
         self._num_tokens = int(get_game_attr(game, "num_tokens"))
         self._T = int(get_game_attr(game, "max_game_horizon"))
         self._A = int(get_game_attr(game, "max_available_actions"))
+        self._L_obs = int(get_game_attr(game, "max_observation_tokens"))
+        self._C = int(get_game_attr(game, "num_channels"))
+        self._ch_dim = (self._C // 8) if self._pack_channels_bits else self._C
+        self._pkt_off_reset = self._A * 4 + self._A * 2 + 1
+        self._kv_ctx_len = (
+            int(max(self._seq_buckets))
+            if (self._on_tpu and self._seq_buckets and 0 < int(max(self._seq_buckets)) < self._T)
+            else self._T
+        )
         self._opponent_temperature = float(opponent_temperature)
         self._batch_size = max(1, int(batch_size))
         self._rng = np.random.default_rng(int(seed) + 31337)
+        self._torch_rng = torch.Generator(device = "cpu")
+        self._torch_rng.manual_seed(int(seed) + 51517)
         self._env_seed_cursor = int(seed) + 777123
+        self._cpu_worker: ThreadPoolExecutor | None = None
+        self._packed_stream_envs: list[Any] = []
+        self._packed_stream_batch: int = 0
 
         self._anchors: list[_PooledPolicyRunner] = []
         for idx, raw_path in enumerate(anchor_checkpoints):
@@ -231,6 +323,11 @@ class HistoricalOpponentPool:
         )
         self._rolling_runner: _PooledPolicyRunner | None = None
         self._learner_runner: _PooledPolicyRunner | None = None
+
+    def close(self) -> None:
+        if self._cpu_worker is not None:
+            self._cpu_worker.shutdown(wait = True)
+            self._cpu_worker = None
 
     @property
     def size(self) -> int:
@@ -468,6 +565,269 @@ class HistoricalOpponentPool:
         out_td = commit_buf.storage[: int(num_games)].clone()
         return out_td, np.asarray(wins_list[:num_games], dtype = np.float64), np.asarray(gains_list[:num_games], dtype = np.float64)
 
+    def _configure_packed_envs(self, env_batch: Any) -> None:
+        assert self._action_vocab_spec is not None
+        slot_luts = [t.detach().cpu().to(dtype = torch.int32).tolist() for t in self._action_vocab_spec.slot_luts]
+        strides = [int(s) for s in self._action_vocab_spec.strides]
+        flat_table = self._action_vocab_spec.flat_table.detach().cpu().numpy().astype(np.int16, copy = False)
+        env_batch.set_action_vocab_lut(slot_luts, strides, flat_table, int(self._num_tokens))
+
+    def _sample_mixed_vectorized(
+        self,
+        learner_probs: torch.Tensor,
+        opp_probs: torch.Tensor,
+        parsed: EnvStepBatch,
+        learner_is_ll: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Vectorized CPU action sampling for mixed-seat rollouts (zero Python per-env loop)."""
+        player_ids = parsed["player_ids"]
+        weights = parsed["avail_weights"].float()
+        legal_mask = weights > 0.0
+        chance_mask = player_ids < 0
+        is_learner = (~chance_mask) & torch.where(learner_is_ll, player_ids == 0, player_ids > 0)
+        is_opp = (~chance_mask) & (~is_learner)
+
+        # Normalize legal uniform fallback once
+        legal_f = legal_mask.to(dtype = torch.float32)
+        legal_cnt = legal_f.sum(dim = -1, keepdim = True).clamp(min = 1.0)
+        legal_unif = legal_f / legal_cnt
+
+        def _clean_probs(raw_p: torch.Tensor) -> torch.Tensor:
+            p = raw_p.clamp(min = 0.0) * legal_f
+            p = torch.where(torch.isfinite(p), p, torch.zeros_like(p))
+            s = p.sum(dim = -1, keepdim = True)
+            return torch.where(s > 0.0, p / s.clamp(min = 1e-12), legal_unif)
+
+        p_learn = _clean_probs(learner_probs)
+        p_opp_raw = _clean_probs(opp_probs)
+
+        if self._opponent_temperature <= 0.0:
+            neg_inf = torch.finfo(torch.float32).min
+            opp_best = torch.argmax(p_opp_raw.masked_fill(~legal_mask, neg_inf), dim = -1)
+            p_opp = torch.nn.functional.one_hot(opp_best, num_classes = self._A).to(dtype = torch.float32)
+        elif abs(self._opponent_temperature - 1.0) > 1e-6:
+            neg_inf = torch.finfo(torch.float32).min
+            logits = (p_opp_raw.clamp(min = 1e-12).log() / float(self._opponent_temperature)).masked_fill(~legal_mask, neg_inf)
+            p_opp = torch.softmax(logits, dim = -1) * legal_f
+            p_opp = p_opp / p_opp.sum(dim = -1, keepdim = True).clamp(min = 1e-12)
+        else:
+            p_opp = p_opp_raw
+
+        w_pos = weights.clamp(min = 0.0)
+        w_sum = w_pos.sum(dim = -1, keepdim = True)
+        p_chance = torch.where(w_sum > 0.0, w_pos / w_sum.clamp(min = 1e-12), legal_unif)
+
+        behavior_probs = torch.where(
+            chance_mask.unsqueeze(-1),
+            p_chance,
+            torch.where(is_learner.unsqueeze(-1), p_learn, p_opp),
+        )
+        chosen_idx = torch.multinomial(behavior_probs, 1, generator = self._torch_rng).squeeze(1)
+        if self._opponent_temperature <= 0.0 and bool(is_opp.any().item()):
+            chosen_idx = torch.where(is_opp, opp_best, chosen_idx)
+        return chosen_idx, behavior_probs, is_learner
+
+    def _collect_packed_tpu(
+        self,
+        *,
+        learner: _PooledPolicyRunner,
+        opponent: _PooledPolicyRunner,
+        n_ll: int,
+        n_ps: int,
+        buffer_config: BufferConfig,
+    ) -> tuple[TensorDict, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """TPU-native packed dual-stream ping-pong mixed-seat rollout collector."""
+        total_games = n_ll + n_ps
+        eff_batch = min(self._batch_size, total_games)
+        # Ensure even batch split into 2 streams with even LL/PS split per stream.
+        if eff_batch >= 8:
+            num_streams = 2
+            stream_batch = max(2, (eff_batch // 2) & ~1)
+        else:
+            num_streams = 1
+            stream_batch = max(2, eff_batch & ~1)
+        half_s = stream_batch // 2
+
+        if len(self._packed_stream_envs) != num_streams or self._packed_stream_batch != stream_batch:
+            self._packed_stream_envs = []
+            for _ in range(num_streams):
+                eb = self.game.EnvBatch(stream_batch)
+                self._configure_packed_envs(eb)
+                self._packed_stream_envs.append(eb)
+            self._packed_stream_batch = stream_batch
+
+        if num_streams == 2 and self._cpu_worker is None:
+            self._cpu_worker = ThreadPoolExecutor(max_workers = 1)
+
+        kv_ctx = self._kv_ctx_len
+        learner.prepare_streams(num_streams, stream_batch, kv_ctx)
+        opponent.prepare_streams(num_streams, stream_batch, kv_ctx)
+
+        stream_steps: list[EnvStepBatch] = []
+        stream_bufs: list[TrajectoryBuffer] = []
+        stream_pending_reset: list[np.ndarray] = []
+        for s_idx in range(num_streams):
+            self._env_seed_cursor += 100003
+            packed = self._packed_stream_envs[s_idx].reset_packed(
+                self._env_seed_cursor,
+                pack_channels_bits = self._pack_channels_bits,
+                obs_tokens_u8 = True,
+                include_avail_tokens = False,
+                build_tpu_packet = True,
+            )
+            stream_steps.append(EnvStepBatch.from_packed_dict(packed, torch.device("cpu")))
+            stream_bufs.append(TrajectoryBuffer(stream_batch, buffer_config))
+            stream_pending_reset.append(np.zeros(stream_batch, dtype = np.uint8))
+
+        commit_ll = TrajectoryBuffer(n_ll + stream_batch, buffer_config)
+        commit_ps = TrajectoryBuffer(n_ps + stream_batch, buffer_config)
+        wins_ll: list[float] = []
+        gains_ll: list[float] = []
+        wins_ps: list[float] = []
+        gains_ps: list[float] = []
+        done_ll = 0
+        done_ps = 0
+
+        learner_is_ll = torch.zeros(stream_batch, dtype = torch.bool)
+        learner_is_ll[:half_s] = True
+        stream_range = torch.arange(stream_batch, dtype = torch.long)
+
+        def _decode_both(s_idx: int) -> torch.Tensor:
+            nonlocal kv_ctx
+            # Auto-grow safety guard if an unusually long episode approaches kv_ctx
+            if kv_ctx < self._T and int(stream_bufs[s_idx]["num_steps"].max().item()) >= kv_ctx - 1:
+                kv_ctx = self._T
+                self._kv_ctx_len = self._T
+                learner.prepare_streams(num_streams, stream_batch, kv_ctx)
+                opponent.prepare_streams(num_streams, stream_batch, kv_ctx)
+                for rs in range(num_streams):
+                    learner.rebuild_stream_kv(rs, stream_bufs[rs]["obs_tokens"], stream_bufs[rs]["num_steps"])
+                    opponent.rebuild_stream_kv(rs, stream_bufs[rs]["obs_tokens"], stream_bufs[rs]["num_steps"])
+            parsed = stream_steps[s_idx]
+            pkt = parsed.tpu_packet
+            assert pkt is not None
+            pkt[:, self._pkt_off_reset] = stream_pending_reset[s_idx]
+            stream_pending_reset[s_idx].fill(0)
+            pkt_dev = torch.from_numpy(pkt).to(self.device)
+            with torch.inference_mode(), autocast_context(self.device, amp_dtype = self._rollout_amp_dtype):
+                p_l = learner.forward_packed_device(
+                    pkt_dev,
+                    s_idx,
+                    num_actions = self._A,
+                    obs_tokens = self._L_obs,
+                    channel_dim = self._ch_dim,
+                )
+                p_o = opponent.forward_packed_device(
+                    pkt_dev,
+                    s_idx,
+                    num_actions = self._A,
+                    obs_tokens = self._L_obs,
+                    channel_dim = self._ch_dim,
+                )
+                both = torch.stack((p_l, p_o), dim = 0)
+            return both.cpu()
+
+        def _cpu_step(s_idx: int, both_probs: torch.Tensor) -> None:
+            nonlocal done_ll, done_ps
+            parsed = stream_steps[s_idx]
+            chosen_idx, behavior_probs, trainable_mask = self._sample_mixed_vectorized(
+                both_probs[0],
+                both_probs[1],
+                parsed,
+                learner_is_ll,
+            )
+            act_np = chosen_idx.numpy().astype(np.int32, copy = False)
+            next_packed = self._packed_stream_envs[s_idx].step_packed(
+                act_np,
+                pack_channels_bits = self._pack_channels_bits,
+                obs_tokens_u8 = True,
+                include_avail_tokens = False,
+                build_tpu_packet = True,
+            )
+            next_parsed = EnvStepBatch.from_packed_dict(next_packed, torch.device("cpu"))
+            outcome = next_parsed.outcome
+            step_done = outcome["is_terminal"].to(dtype = torch.bool)
+            rewards = outcome["rewards"].to(dtype = torch.float32)
+
+            step_fields: dict[str, torch.Tensor] = {
+                "obs_tokens": parsed["obs_tokens"],
+                "obs_channels": parsed["obs_channels"],
+                "player_ids": parsed["player_ids"],
+                "avail_action_ids": parsed["avail_action_ids"],
+                "avail_weights": parsed["avail_weights"],
+                "avail_probs": behavior_probs,
+                "action_taken": chosen_idx.to(dtype = torch.int16) if buffer_config.compact else chosen_idx,
+                "rewards": rewards,
+                "trainable_seat_mask": trainable_mask,
+            }
+            buf = stream_bufs[s_idx]
+            buf.add_step(stream_range, TensorDict(step_fields, batch_size = [stream_batch]))
+
+            if bool(step_done.any().item()):
+                done_idx = step_done.nonzero(as_tuple = False).squeeze(-1)
+                done_np = done_idx.numpy()
+                ll_sub = done_idx[done_idx < half_s]
+                ps_sub = done_idx[done_idx >= half_s]
+                if ll_sub.numel() > 0 and done_ll < n_ll:
+                    take = min(int(ll_sub.numel()), n_ll - done_ll)
+                    sel = ll_sub[:take]
+                    commit_ll.add(buf.storage[sel].clone())
+                    sc_np = rewards[sel, 0].numpy()
+                    wins_ll.extend((sc_np > 0).astype(np.float64).tolist())
+                    gains_ll.extend(sc_np.astype(np.float64).tolist())
+                    done_ll += take
+                if ps_sub.numel() > 0 and done_ps < n_ps:
+                    take = min(int(ps_sub.numel()), n_ps - done_ps)
+                    sel = ps_sub[:take]
+                    commit_ps.add(buf.storage[sel].clone())
+                    sc_np = rewards[sel, 0].numpy()
+                    wins_ps.extend((sc_np < 0).astype(np.float64).tolist())
+                    gains_ps.extend((-sc_np).astype(np.float64).tolist())
+                    done_ps += take
+                buf.reset(step_done)
+                stream_pending_reset[s_idx][done_np] = 1
+
+            stream_steps[s_idx] = next_parsed
+
+        try:
+            if num_streams == 2 and self._cpu_worker is not None:
+                b0 = _decode_both(0)
+                f0 = self._cpu_worker.submit(_cpu_step, 0, b0)
+                while True:
+                    b1 = _decode_both(1)
+                    f0.result()
+                    if done_ll >= n_ll and done_ps >= n_ps:
+                        _cpu_step(1, b1)
+                        break
+                    f1 = self._cpu_worker.submit(_cpu_step, 1, b1)
+                    b0 = _decode_both(0)
+                    f1.result()
+                    if done_ll >= n_ll and done_ps >= n_ps:
+                        _cpu_step(0, b0)
+                        break
+                    f0 = self._cpu_worker.submit(_cpu_step, 0, b0)
+            else:
+                while done_ll < n_ll or done_ps < n_ps:
+                    b0 = _decode_both(0)
+                    _cpu_step(0, b0)
+        finally:
+            learner.release_streams()
+            opponent.release_streams()
+
+        td_ll = commit_ll.storage[:n_ll]
+        td_ps = commit_ps.storage[:n_ps]
+        cpu_batch = TensorDict(
+            {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
+            batch_size = [n_ll + n_ps],
+        )
+        return (
+            cpu_batch,
+            np.asarray(wins_ll[:n_ll], dtype = np.float64),
+            np.asarray(gains_ll[:n_ll], dtype = np.float64),
+            np.asarray(wins_ps[:n_ps], dtype = np.float64),
+            np.asarray(gains_ps[:n_ps], dtype = np.float64),
+        )
+
     def collect(
         self,
         *,
@@ -478,6 +838,11 @@ class HistoricalOpponentPool:
         """Collect `collect_batch_size` mixed-seat games (50% Landlord, 50% Peasants) vs one pooled opponent."""
         base_learner = unwrap_distributed_module(agent_model)
         assert base_learner is not None
+        infer_learner = (
+            agent_model.module
+            if isinstance(agent_model, torch.nn.parallel.DistributedDataParallel)
+            else agent_model
+        )
         if self._learner_runner is None or self._learner_runner.base_agent is not base_learner:
             self._learner_runner = _PooledPolicyRunner(
                 name = "learner",
@@ -486,6 +851,7 @@ class HistoricalOpponentPool:
                 game = self.game,
                 amp_dtype = self._rollout_amp_dtype,
                 use_compile = self._use_compile,
+                compiled_agent = infer_learner if (infer_learner is not base_learner) else None,
             )
 
         opponent = (
@@ -497,6 +863,15 @@ class HistoricalOpponentPool:
             self._action_vocab_spec is not None
             and callable(getattr(base_learner, "_use_action_vocab", None))
             and base_learner._use_action_vocab()
+        )
+        use_packed_fast = (
+            self._on_tpu
+            and use_vocab
+            and self._num_tokens <= 255
+            and hasattr(self.game.EnvBatch, "step_packed")
+            and callable(getattr(opponent.base_agent, "_use_action_vocab", None))
+            and opponent.base_agent._use_action_vocab()
+            and int(collect_batch_size) >= 2
         )
         keys = [
             "obs_tokens",
@@ -531,27 +906,37 @@ class HistoricalOpponentPool:
         n_ps = int(collect_batch_size) - n_ll
 
         try:
-            td_ll, w_ll, g_ll = self._collect_role_half(
-                learner = self._learner_runner,
-                opponent = opponent,
-                learner_is_landlord = True,
-                num_games = n_ll,
-                buffer_config = buffer_config,
-            )
-            td_ps, w_ps, g_ps = self._collect_role_half(
-                learner = self._learner_runner,
-                opponent = opponent,
-                learner_is_landlord = False,
-                num_games = n_ps,
-                buffer_config = buffer_config,
-            )
+            if use_packed_fast:
+                cpu_batch, w_ll, g_ll, w_ps, g_ps = self._collect_packed_tpu(
+                    learner = self._learner_runner,
+                    opponent = opponent,
+                    n_ll = n_ll,
+                    n_ps = n_ps,
+                    buffer_config = buffer_config,
+                )
+            else:
+                td_ll, w_ll, g_ll = self._collect_role_half(
+                    learner = self._learner_runner,
+                    opponent = opponent,
+                    learner_is_landlord = True,
+                    num_games = n_ll,
+                    buffer_config = buffer_config,
+                )
+                td_ps, w_ps, g_ps = self._collect_role_half(
+                    learner = self._learner_runner,
+                    opponent = opponent,
+                    learner_is_landlord = False,
+                    num_games = n_ps,
+                    buffer_config = buffer_config,
+                )
+                cpu_batch = TensorDict(
+                    {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
+                    batch_size = [n_ll + n_ps],
+                )
         finally:
             self._learner_runner.clear_vocab_cache()
+            opponent.clear_vocab_cache()
 
-        cpu_batch = TensorDict(
-            {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
-            batch_size = [n_ll + n_ps],
-        )
         host_transfer = cpu_batch
         if self._seq_buckets:
             host_transfer = slice_rollout_to_bucket(
@@ -568,6 +953,8 @@ class HistoricalOpponentPool:
             )
         if self._on_cuda and host_transfer.device.type == "cpu":
             dev_batch = host_transfer.pin_memory().to(self.device, non_blocking = True)
+        elif self._on_tpu and host_transfer.device.type == "cpu":
+            dev_batch = transfer_tensordict_packed(host_transfer, self.device)
         else:
             dev_batch = host_transfer.to(self.device)
         if buffer_config.compact and not self._on_tpu:
