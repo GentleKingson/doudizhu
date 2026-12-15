@@ -2,10 +2,10 @@
 
 Python bindings for the `nanopokerlib` C++ engines.
 
-## API Reference
+## Reference
 
-- Runtime types + endpoint surface: `../docs/nanopokerlib-runtime-api.md`
-- Cross-repo semantic conventions: `../docs/repo-conventions.md`
+- C++ architecture & header conventions: [cpp/README.md](cpp/README.md)
+- DouDiZhu tokens, channels & infoset/history contracts: [cpp/games/doudizhu/README.md](cpp/games/doudizhu/README.md)
 
 ## Development
 

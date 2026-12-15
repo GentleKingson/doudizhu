@@ -1,16 +1,16 @@
 # Dou Dizhu
 
-This repository is a one-commit isolation of the Dou Dizhu training, evaluation, and search stack from `nanogamekits`.
+Training, belief modeling, online search, and evaluation stack for Dou Dizhu (MARVEL, Yomi, Kagami, and `nanopokerlib`), supporting CPU, CUDA (including 4×RTX 4090 DDP), and native TorchTPU (`v5e-1`).
 
-It keeps the pieces needed to train Dou Dizhu MARVEL/Yomi checkpoints and run Dou Dizhu matchups with Kagami search-backed MARVEL agents:
+## Repository Layout
 
-- `evaluations/doudizhu`: scenario planner, host loop, socket agents, runtime protocol, summaries, and tests.
-- `evaluations/core`: shared queue, controller, worker, resource, progress, and W&B orchestration used by the evaluator.
-- `kagami/games/doudizhu`, `kagami/core`, and `kagami/search`: the Dou Dizhu inference engine plus `update-equiv` and `local-subgame` search routines.
-- `marvel`: Dou Dizhu policy training and inference support, with only `ippo` and `vrpo` registered as training algorithms.
-- `yomi`: Dou Dizhu belief-model training and inference support.
-- `nanopokerlib`: the local C++/pybind runtime needed for Dou Dizhu state parsing, reconstruction, and environment stepping.
-- `scripts/setup-perfectdou.sh`, `scripts/install-perfectdou.sh`, and `scripts/install-fpdou.sh`: optional external baseline bootstraps.
+- `marvel/`: policy/critic training (`vrpo`, `ippo`), offline search distillation (`marvel/distill.py`), inference controls (`marvel/policy_controls.py`), and paired duplicate-deal evaluation (`marvel/eval/`).
+- `yomi/`: belief-model training and autoregressive hidden-card sampling.
+- `kagami/`: Dou Dizhu inference engine and search routines (`local-subgame`, `update-equiv`, `rollout-crn`, `critic-lookahead`, `endgame-exact`, `hybrid`).
+- `evaluations/`: multi-agent host loop, socket workers, and baseline runners (`perfectdou`, `douzero`, `fpdou`, `marvel`, `marvel@yomi`).
+- `nanopokerlib/`: C++/pybind11 runtime for environment stepping, bit-packed step outputs, history parsing/reconstruction, belief supervision, and C++ Alpha-Beta endgame solving.
+- `configs/`: hardware-tuned training presets for Colab TPU (`tpu_v5e1_*.json`, `tpu_v6e1_vrpo.json`) and 4×RTX 4090 (`cuda_4x4090_*.json`).
+- `scripts/`: training launchers, autotuning/profiling tools, evaluation suites, and difficulty-tier manifest builders/validators.
 
 ## Setup
 
@@ -22,28 +22,26 @@ python -m pip install -e .[dev]
 python -m pip install -v --no-build-isolation -e nanopokerlib
 ```
 
-Optional W&B support:
+Optional extras:
 
 ```bash
+# W&B logging
 python -m pip install -e .[wandb]
-```
 
-Optional PerfectDou baseline:
-
-```bash
+# PerfectDou external baseline
 bash scripts/setup-perfectdou.sh --name perfectdou37
 ```
 
-## Train
+## Training
 
-MARVEL defaults to `game_name=doudizhu` in this artifact. Only `ippo` and `vrpo` are registered:
+MARVEL (`vrpo` and `ippo`, default `game_name=doudizhu`):
 
 ```bash
 python -m marvel.train --algo-name vrpo --game-name doudizhu
 python -m marvel.train --algo-name ippo --game-name doudizhu
 ```
 
-Yomi trains a Dou Dizhu belief model from a frozen MARVEL policy checkpoint:
+Yomi belief model from a frozen MARVEL policy checkpoint:
 
 ```bash
 python -m yomi.train \
@@ -51,11 +49,17 @@ python -m yomi.train \
   --policy-checkpoint-path /path/to/policy.pt
 ```
 
-Checkpoint locators may be local paths or `wandb:<entity>/<project>/<run_id>[:<iteration>]`; all checkpoint resolution flows through `CheckpointStore.resolve_checkpoint_file_path(...)`.
+Offline search distillation (Expert Iteration):
 
-## Run
+```bash
+python scripts/train_search_distill.py --help
+```
 
-Direct evaluator entrypoint:
+Hardware launchers are under `scripts/` (`launch_tpu_vrpo.sh`, `launch_4x4090_vrpo.sh`, `launch_4x4090_yomi.sh`, `launch_4x4090_search_distill.sh`). Checkpoint locators accept local paths or `wandb:<entity>/<project>/<run_id>[:<iteration>]` via `CheckpointStore.resolve_checkpoint_file_path(...)`.
+
+## Evaluation & Search
+
+Socket-based evaluator:
 
 ```bash
 python -m evaluations.run doudizhu \
@@ -68,31 +72,40 @@ python -m evaluations.run doudizhu \
   --logdir runs/doudizhu
 ```
 
-Search-backed MARVEL agent specs use `marvel@yomi=<policy>@<belief>`:
+Search-backed MARVEL agent (`marvel@yomi=<policy>@<belief>`):
 
 ```bash
 python -m evaluations.run doudizhu \
   perfectdou \
-  'marvel@yomi=/path/to/policy.pt@/path/to/belief.pt?routine=local-subgame&search_budget=512&search_beta=1' \
+  'marvel@yomi=/path/to/policy.pt@/path/to/belief.pt?routine=hybrid&search_beta=2' \
   --num-games 1024 \
   --batch-size 128
 ```
 
-Supported search routines:
+Direct paired duplicate-deal benchmarks:
 
-- `routine=local-subgame`: critic-backed local subgame PCFR with a policy prior.
-- `routine=update-equiv`: rollout-backed update-equivalent search.
+```bash
+python scripts/eval_doudizhu_strength.py <policy_a.pt> <policy_b.pt|heuristic|random> --num-deals 512 --seed 20260401
+python scripts/eval_kagami_vs_marvel.py --help
+```
 
 ## Validation
 
-Useful smoke checks after setup:
-
 ```bash
 python -m compileall evaluations kagami marvel yomi
-python -m pytest evaluations/doudizhu/tests kagami/tests -q
+python -m pytest -q -m "not integration"
 ```
 
-The integration tests that compare against PerfectDou require the optional `external/PerfectDou` checkout and its Python 3.7 environment.
+Integration tests comparing against PerfectDou require the optional `external/PerfectDou` checkout and its Python 3.7 environment.
+
+## Documentation
+
+- [docs/doudizhu.md](docs/doudizhu.md): evaluation surface, search routines, policy controls, and runtime architecture.
+- [docs/tpu_migration.md](docs/tpu_migration.md): native TorchTPU (`v5e-1`) migration, optimizations, and CLI recipes.
+- [docs/difficulty_tiers_p0_p2_report.md](docs/difficulty_tiers_p0_p2_report.md): current 7-tier (`L0–L6`) difficulty release and `tiers_manifest.json` v2 validation.
+- [docs/tpu_v5e1_post_training_results.md](docs/tpu_v5e1_post_training_results.md): TPU `v5e-1` post-training, Yomi 2.0, and online search results.
+- [docs/compshare_4x4090_phase1_gonogo_report.md](docs/compshare_4x4090_phase1_gonogo_report.md), [phase2a](docs/compshare_4x4090_phase2a_perf_tuning_report.md), [phase2b](docs/compshare_4x4090_phase2b_ei_report.md), [release yomi2.1](docs/compshare_4x4090_p2b_release_yomi21_report.md), [legacy 6-tier](docs/compshare_4x4090_p2b_difficulty_tiers_report.md): 4×RTX 4090 scaling, Expert Iteration, Yomi 2.1, and release reports.
+- [nanopokerlib/cpp/games/doudizhu/README.md](nanopokerlib/cpp/games/doudizhu/README.md): C++ token vocabulary, 288 observation channels, and semantic infoset/history contracts.
 
 ## License
 
