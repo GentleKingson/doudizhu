@@ -21,7 +21,7 @@ from kagami.search._sampler_bootstrap import (
     validate_prefilled_rollout_timeline,
 )
 from kagami.search.utility import shape_doudizhu_player_utility
-from marvel.device import is_tpu_device
+from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype
 from marvel.model import KVCache
 from marvel.model.action_vocab import ActionVocabSpec, build_doudizhu_action_vocab, lookup_action_vocab_ids_np
 from marvel.model.tensordict import TensorDict
@@ -29,7 +29,7 @@ from marvel.runtime.rollout_conversion import history_batch_to_rollout
 from marvel.runtime.sampler import Sampler
 
 
-_ROLLOUT_TPU_B_BUCKETS = (64, 128, 256)
+_ROLLOUT_TPU_B_BUCKETS = (32, 64, 128, 256)
 _ROLLOUT_TPU_T_BUCKETS = (48, 96, 177)
 
 
@@ -43,10 +43,19 @@ def _next_bucket(val: int, buckets: tuple[int, ...]) -> int:
 class _BatchedTpuRolloutRunner:
     """Persistent static-bucket compiled TPU rollout executor for SearchRolloutSession."""
 
-    def __init__(self, *, game: Any, agent_model: Any, device: torch.device) -> None:
+    def __init__(
+        self,
+        *,
+        game: Any,
+        agent_model: Any,
+        device: torch.device,
+        amp_dtype: str | torch.dtype | None = None,
+    ) -> None:
         self._game = game
         self._agent = agent_model
         self._device = device
+        self._amp_dtype = amp_dtype
+        self._resolved_amp_dtype = parse_amp_dtype(amp_dtype)
         self._num_players = int(game.NUM_PLAYERS)
         self._num_tokens = int(game.NUM_TOKENS)
         self._max_horizon = int(game.MAX_GAME_HORIZON)
@@ -58,7 +67,7 @@ class _BatchedTpuRolloutRunner:
             else None
         )
         if hasattr(self._agent, "refresh_action_vocab_cache"):
-            with torch.inference_mode():
+            with torch.inference_mode(), autocast_context(self._device, amp_dtype = self._amp_dtype):
                 self._agent.refresh_action_vocab_cache()
         self._compiled_agent = torch.compile(self._agent, backend = "tpu", dynamic = False)
         self._kv_cache_by_bucket: dict[int, KVCache] = {}
@@ -75,7 +84,11 @@ class _BatchedTpuRolloutRunner:
                 else decoder_cfg.num_attention_heads
             )
             head_dim = decoder_cfg.hidden_size // decoder_cfg.num_attention_heads
-            cache_dtype = next(self._agent.parameters()).dtype
+            cache_dtype = (
+                self._resolved_amp_dtype
+                if self._resolved_amp_dtype is not None
+                else next(self._agent.parameters()).dtype
+            )
             kv = KVCache(
                 self._agent.decoder_n_layers,
                 bucket_b * self._num_players,
@@ -130,11 +143,34 @@ class _BatchedTpuRolloutRunner:
         )
         cur_histories = list(state_histories) if track_histories else []
 
-        # Prefill exact 3-player KV cache from full determinized histories
+        # Shared-history deduplication for prefill: when evaluating K actions on U unique particles,
+        # parse & prefill ONLY the U unique histories once, then gather-copy KV slots into bucket_b!
+        uniq_key_to_idx: dict[tuple[str, str], int] = {}
+        uniq_histories: list[str] = []
+        uniq_pends: list[str] = []
+        row_to_uniq: list[int] = []
+        for h_s, p_s in zip(state_histories, pend_list, strict = False):
+            key = (h_s, p_s)
+            u_idx = uniq_key_to_idx.get(key)
+            if u_idx is None:
+                u_idx = len(uniq_histories)
+                uniq_key_to_idx[key] = u_idx
+                uniq_histories.append(h_s)
+                uniq_pends.append(p_s)
+            row_to_uniq.append(u_idx)
+
+        u_count = len(uniq_histories)
+        u_bucket = _next_bucket(u_count, _ROLLOUT_TPU_B_BUCKETS)
+        use_shared_prefill = u_count < n and u_bucket < bucket_b
+        pref_histories = uniq_histories if use_shared_prefill else state_histories
+        pref_pends = uniq_pends if use_shared_prefill else pend_list
+        pref_n = u_count if use_shared_prefill else n
+        pref_bucket = u_bucket if use_shared_prefill else bucket_b
+
         parse_history_strs = getattr(self._game, "parse_history_strs", None)
-        has_pend = any(bool(p) for p in pend_list)
+        has_pend = any(bool(p) for p in pref_pends)
         if callable(parse_history_strs):
-            h_batch = parse_history_strs(state_histories, pend_list) if has_pend else parse_history_strs(state_histories)
+            h_batch = parse_history_strs(pref_histories, pref_pends) if has_pend else parse_history_strs(pref_histories)
             roll_prefix, num_steps_np, _, _, _ = history_batch_to_rollout(
                 history_batch = h_batch,
                 device = torch.device("cpu"),
@@ -142,8 +178,8 @@ class _BatchedTpuRolloutRunner:
                 prefix_mode = "from_action_taken",
             )
         else:
-            infoset_rows = [str(x) for x in self._game.infoset_str_from_history_strs(state_histories)]
-            h_batch = self._game.parse_infoset_strs(infoset_rows, pend_list)
+            infoset_rows = [str(x) for x in self._game.infoset_str_from_history_strs(pref_histories)]
+            h_batch = self._game.parse_infoset_strs(infoset_rows, pref_pends)
             roll_prefix, num_steps_np, _, _, _ = history_batch_to_rollout(
                 history_batch = h_batch,
                 device = torch.device("cpu"),
@@ -152,34 +188,53 @@ class _BatchedTpuRolloutRunner:
             )
 
         prefix_lens_np = np.asarray(num_steps_np, dtype = np.int64) - 1
-        max_pref = int(prefix_lens_np.max()) if n > 0 else 0
+        max_pref = int(prefix_lens_np.max()) if pref_n > 0 else 0
         if max_pref > 0:
             bucket_t = _next_bucket(max_pref, _ROLLOUT_TPU_T_BUCKETS)
-            obs_src = roll_prefix["obs_tokens"]  # [n, T_src, P, L]
+            obs_src = roll_prefix["obs_tokens"]  # [pref_n, T_src, P, L]
             t_copy = min(max_pref, int(obs_src.shape[1]))
             obs_pad = torch.full(
-                (bucket_b, bucket_t, self._num_players, int(obs_src.shape[3])),
+                (pref_bucket, bucket_t, self._num_players, int(obs_src.shape[3])),
                 fill_value = self._pad_token,
                 dtype = torch.long,
             )
-            obs_pad[:n, :t_copy] = obs_src[:, :t_copy].to(dtype = torch.long)
-            ns_pad = torch.zeros((bucket_b,), dtype = torch.long)
-            ns_pad[:n] = torch.as_tensor(prefix_lens_np, dtype = torch.long)
+            obs_pad[:pref_n, :t_copy] = obs_src[:, :t_copy].to(dtype = torch.long)
+            ns_pad = torch.zeros((pref_bucket,), dtype = torch.long)
+            ns_pad[:pref_n] = torch.as_tensor(prefix_lens_np, dtype = torch.long)
             prefill_td = TensorDict(
                 {
                     "num_steps": ns_pad.to(self._device),
                     "obs_tokens": obs_pad.to(self._device),
                 },
-                batch_size = [bucket_b],
+                batch_size = [pref_bucket],
                 device = self._device,
             )
-            with torch.inference_mode():
-                self._compiled_agent(
-                    rollout = prefill_td,
-                    use_cache = True,
-                    past_key_values = kv,
-                    cache_only = True,
-                )
+            if use_shared_prefill:
+                src_kv, _ = self._get_kv_and_ones(pref_bucket)
+                src_kv.reset(self._reset_all_by_bucket[pref_bucket])
+                with torch.inference_mode(), autocast_context(self._device, amp_dtype = self._amp_dtype):
+                    self._compiled_agent(
+                        rollout = prefill_td,
+                        use_cache = True,
+                        past_key_values = src_kv,
+                        cache_only = True,
+                    )
+                # Expand [u_idx * P + p] -> full static [bucket_b * P] (padded slots copy 0)
+                # so XLA compiles a single static-shape gather per (pref_bucket, bucket_b) pair!
+                p_num = self._num_players
+                gather_ids = [u_idx * p_num + p for u_idx in row_to_uniq for p in range(p_num)]
+                pad_slots = (bucket_b * p_num) - len(gather_ids)
+                if pad_slots > 0:
+                    gather_ids.extend([0] * pad_slots)
+                kv.copy_from_indexed(src_kv, torch.tensor(gather_ids, dtype = torch.long, device = self._device))
+            else:
+                with torch.inference_mode(), autocast_context(self._device, amp_dtype = self._amp_dtype):
+                    self._compiled_agent(
+                        rollout = prefill_td,
+                        use_cache = True,
+                        past_key_values = kv,
+                        cache_only = True,
+                    )
 
         # Prepare per-particle CRN RNGs when sampling with temperature > 0
         if float(rollout_temp) > 0.0:
@@ -201,7 +256,7 @@ class _BatchedTpuRolloutRunner:
         ch_c = int(np.asarray(env_step.observations.channels).shape[2])
 
         loop_idx = 0
-        with torch.inference_mode():
+        with torch.inference_mode(), autocast_context(self._device, amp_dtype = self._amp_dtype):
             while not bool(np.all(is_term)) and loop_idx < int(max_steps):
                 loop_idx += 1
                 pids_np = np.asarray(env_step.player_ids, dtype = np.int64)
@@ -211,46 +266,62 @@ class _BatchedTpuRolloutRunner:
                 at_np = np.asarray(env_step.available_actions.tokens, dtype = np.int64)
 
                 # Pad to bucket_b
-                pids_pad = np.full((bucket_b, 1), -1, dtype = np.int64)
-                pids_pad[:n, 0] = pids_np
                 obs_tok_pad = np.full((bucket_b, 1, self._num_players, obs_l), self._pad_token, dtype = np.int64)
                 obs_tok_pad[:n, 0] = obs_tok_np
-                obs_ch_pad = np.zeros((bucket_b, 1, self._num_players, ch_c), dtype = np.int64)
-                obs_ch_pad[:n, 0] = obs_ch_np
-                aw_pad = np.zeros((bucket_b, 1, avail_a), dtype = np.float32)
-                aw_pad[:n, 0] = aw_np
-                aw_pad[n:, 0, 0] = 1.0
-                at_pad = np.full((bucket_b, 1, avail_a, avail_l), self._pad_token, dtype = np.int64)
-                at_pad[:n, 0] = at_np
-
-                step_dict: dict[str, Any] = {
-                    "num_steps": ones_b,
-                    "player_ids": torch.from_numpy(pids_pad).to(self._device),
-                    "obs_tokens": torch.from_numpy(obs_tok_pad).to(self._device),
-                    "obs_channels": torch.from_numpy(obs_ch_pad).to(self._device),
-                    "avail_weights": torch.from_numpy(aw_pad).to(self._device),
-                }
-                if self._vocab_spec is not None:
-                    ids_np = lookup_action_vocab_ids_np(at_pad[:, 0], self._vocab_spec, self._num_tokens)
-                    step_dict["avail_action_ids"] = torch.from_numpy(ids_np).unsqueeze(1).to(self._device)
-                else:
-                    step_dict["avail_tokens"] = torch.from_numpy(at_pad).to(self._device)
-
-                step_td = TensorDict(
-                    step_dict,
-                    batch_size = [bucket_b],
-                    device = self._device,
-                )
-                out = self._compiled_agent(
-                    rollout = step_td,
-                    use_cache = True,
-                    past_key_values = kv,
-                )
-                probs_np = out.avail_probs[:, 0].float().detach().cpu().numpy()[:n]
 
                 if loop_idx == 1:
+                    # Step 1 always executes the forced root action: update KV-cache only and skip
+                    # action encoder, logit head, and host D2H sync!
+                    step_td = TensorDict(
+                        {
+                            "num_steps": ones_b,
+                            "obs_tokens": torch.from_numpy(obs_tok_pad).to(self._device),
+                        },
+                        batch_size = [bucket_b],
+                        device = self._device,
+                    )
+                    self._compiled_agent(
+                        rollout = step_td,
+                        use_cache = True,
+                        past_key_values = kv,
+                        cache_only = True,
+                    )
                     chosen = np.asarray(root_action_indices, dtype = np.int64).copy()
                 else:
+                    pids_pad = np.full((bucket_b, 1), -1, dtype = np.int64)
+                    pids_pad[:n, 0] = pids_np
+                    obs_ch_pad = np.zeros((bucket_b, 1, self._num_players, ch_c), dtype = np.int64)
+                    obs_ch_pad[:n, 0] = obs_ch_np
+                    aw_pad = np.zeros((bucket_b, 1, avail_a), dtype = np.float32)
+                    aw_pad[:n, 0] = aw_np
+                    aw_pad[n:, 0, 0] = 1.0
+                    at_pad = np.full((bucket_b, 1, avail_a, avail_l), self._pad_token, dtype = np.int64)
+                    at_pad[:n, 0] = at_np
+
+                    step_dict: dict[str, Any] = {
+                        "num_steps": ones_b,
+                        "player_ids": torch.from_numpy(pids_pad).to(self._device),
+                        "obs_tokens": torch.from_numpy(obs_tok_pad).to(self._device),
+                        "obs_channels": torch.from_numpy(obs_ch_pad).to(self._device),
+                        "avail_weights": torch.from_numpy(aw_pad).to(self._device),
+                    }
+                    if self._vocab_spec is not None:
+                        ids_np = lookup_action_vocab_ids_np(at_pad[:, 0], self._vocab_spec, self._num_tokens)
+                        step_dict["avail_action_ids"] = torch.from_numpy(ids_np).unsqueeze(1).to(self._device)
+                    else:
+                        step_dict["avail_tokens"] = torch.from_numpy(at_pad).to(self._device)
+
+                    step_td = TensorDict(
+                        step_dict,
+                        batch_size = [bucket_b],
+                        device = self._device,
+                    )
+                    out = self._compiled_agent(
+                        rollout = step_td,
+                        use_cache = True,
+                        past_key_values = kv,
+                    )
+                    probs_np = out.avail_probs[:, 0].float().detach().cpu().numpy()[:n]
                     legal_mask = aw_np > 0.0
                     if float(rollout_temp) <= 0.0:
                         masked_p = np.where(legal_mask, probs_np, -1.0)
@@ -334,6 +405,7 @@ class SearchRolloutSession:
                 game = self._game,
                 agent_model = agent_model,
                 device = dev,
+                amp_dtype = getattr(self._policy_model, "_amp_dtype", None),
             )
         return self._tpu_runner
 

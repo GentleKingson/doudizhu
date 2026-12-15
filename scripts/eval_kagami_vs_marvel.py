@@ -48,6 +48,12 @@ from marvel.env_batch import EnvStepBatch
 from marvel.eval.arena import MarvelCheckpointPolicy, MetricSummary, _summarize
 from marvel.game_identity import resolve_nanopokerlib_game_module
 from marvel.model import CentralCritic
+from marvel.policy_controls import (
+    DouDiZhuActionAnalyzer,
+    PolicyControlConfig,
+    SUPPORTED_PERSONAS,
+    resolve_search_persona_win_weight,
+)
 from marvel.runtime.checkpoints import CheckpointManager
 
 
@@ -118,6 +124,61 @@ class _CpuDeviceCfg:
     device = torch.device("cpu")
 
 
+def decide_search_trigger(
+    *,
+    routine: str,
+    player_id: int,
+    tot_rem: int,
+    min_rem: int,
+    top1_prob: float,
+    top1_margin: float,
+    trigger_top1_thresh: float,
+    trigger_margin_thresh: float,
+    endgame_cards_thresh: int,
+    landlord_endgame_cards_thresh: int | None,
+    endgame_min_player_cards: int,
+    endgame_trigger_top1_thresh: float,
+) -> tuple[str | None, str]:
+    """Decide whether to trigger 'endgame', 'midgame', or skip ('phase' / 'confident').
+
+    Supports role-aware endgame threshold (tighter threshold for Landlord pid==0 to curb
+    PIMC over-pessimism) and top1-top2 margin gating to skip non-ambiguous midgame moves.
+    """
+    eff_eg_thresh = (
+        int(landlord_endgame_cards_thresh)
+        if (int(player_id) == 0 and landlord_endgame_cards_thresh is not None)
+        else int(endgame_cards_thresh)
+    )
+    in_endgame = (
+        (eff_eg_thresh > 0 and int(tot_rem) <= eff_eg_thresh)
+        or (int(endgame_min_player_cards) > 0 and int(min_rem) <= int(endgame_min_player_cards))
+    )
+
+    if routine == "endgame-exact":
+        if not in_endgame:
+            return None, "phase"
+        if endgame_trigger_top1_thresh < 1.0 and top1_prob >= endgame_trigger_top1_thresh:
+            return None, "confident"
+        return "endgame", "trigger"
+
+    if routine == "hybrid":
+        if in_endgame:
+            if endgame_trigger_top1_thresh < 1.0 and top1_prob >= endgame_trigger_top1_thresh:
+                return None, "confident"
+            return "endgame", "trigger"
+        if (trigger_top1_thresh < 1.0 and top1_prob >= trigger_top1_thresh) or (
+            trigger_margin_thresh < 1.0 and top1_margin >= trigger_margin_thresh
+        ):
+            return None, "confident"
+        return "midgame", "trigger"
+
+    if (trigger_top1_thresh < 1.0 and top1_prob >= trigger_top1_thresh) or (
+        trigger_margin_thresh < 1.0 and top1_margin >= trigger_margin_thresh
+    ):
+        return None, "confident"
+    return "midgame", "trigger"
+
+
 @dataclass
 class _ActionChoiceInfo:
     action_str: str
@@ -166,6 +227,12 @@ class SingleProcessKagamiSearcher:
         hybrid_midgame_routine: str = "critic-lookahead",
         yomi_batch_max_particles: int = 256,
         search_amp_dtype: str | None = None,
+        persona: str | None = None,
+        force_one_move_win: bool = False,
+        landlord_search_beta: float | None = None,
+        landlord_endgame_cards_thresh: int | None = None,
+        landlord_endgame_beta: float | None = None,
+        max_wall_ms: float = 0.0,
     ) -> None:
         self.game = game
         self.device = device
@@ -176,7 +243,20 @@ class SingleProcessKagamiSearcher:
         self.search_temp = float(search_temp)
         self.action_temp = float(action_temp)
         self.seed = int(seed)
-        self.win_reward_weight = float(win_reward_weight)
+        self.persona = None if persona is None else str(persona).strip().lower()
+        self.win_reward_weight = (
+            resolve_search_persona_win_weight(self.persona)
+            if self.persona is not None
+            else float(win_reward_weight)
+        )
+        self.force_one_move_win = bool(force_one_move_win)
+        self.landlord_search_beta = None if landlord_search_beta is None else float(landlord_search_beta)
+        self.landlord_endgame_cards_thresh = (
+            None if landlord_endgame_cards_thresh is None else int(landlord_endgame_cards_thresh)
+        )
+        self.landlord_endgame_beta = None if landlord_endgame_beta is None else float(landlord_endgame_beta)
+        self.max_wall_ms = max(0.0, float(max_wall_ms))
+        self._action_analyzer = DouDiZhuActionAnalyzer(game)
         self.max_actions = int(max_actions)
         self.top_p = float(top_p)
         self.lookahead_depth = int(lookahead_depth)
@@ -211,6 +291,7 @@ class SingleProcessKagamiSearcher:
         self._rollout_crn_estimator: RolloutActionValueEstimator | None = None
         self._lookahead_engine: SymmetricCriticLookaheadEngine | None = None
         self._endgame_engine: EndgameExactSearchEngine | None = None
+        self._landlord_endgame_engine: EndgameExactSearchEngine | None = None
 
         if self.routine not in ALL_ROUTINES:
             raise ValueError(f"Unsupported routine '{routine}'. Expected one of: {', '.join(ALL_ROUTINES)}.")
@@ -243,6 +324,7 @@ class SingleProcessKagamiSearcher:
             checkpoint = str(policy_checkpoint),
             device = device,
             amp_dtype = self.search_amp_dtype,
+            policy_controls = PolicyControlConfig(force_one_move_win = True) if self.force_one_move_win else None,
         )
         self._belief_model = YomiBeliefModel.load_from_checkpoint(
             checkpoint = str(belief_checkpoint),
@@ -345,11 +427,42 @@ class SingleProcessKagamiSearcher:
                 endgame_min_player_cards = self.endgame_min_player_cards,
                 seed = self.seed,
             )
+            if self.landlord_endgame_beta is not None and abs(self.landlord_endgame_beta - self.endgame_beta) > 1e-9:
+                self._landlord_endgame_engine = EndgameExactSearchEngine(
+                    game = game,
+                    policy_model = self._policy_model,
+                    belief_model = self._belief_model,
+                    critic_model = self._critic_model if self.endgame_use_critic_fallback else None,
+                    device = device,
+                    policy_query_service = self._query_svc,
+                    critic_estimator = self._critic_estimator if self.endgame_use_critic_fallback else None,
+                    num_particles = self.endgame_budget,
+                    belief_temp = self.belief_temp,
+                    win_reward_weight = self.win_reward_weight,
+                    aggregation = self.endgame_aggregation,
+                    search_beta = self.landlord_endgame_beta,
+                    action_temp = self.action_temp,
+                    max_nodes = self.endgame_max_nodes,
+                    num_threads = self.endgame_threads,
+                    endgame_total_cards = (
+                        self.landlord_endgame_cards_thresh
+                        if self.landlord_endgame_cards_thresh is not None
+                        else self.endgame_cards_thresh
+                    ),
+                    endgame_min_player_cards = self.endgame_min_player_cards,
+                    seed = self.seed,
+                )
 
     def _item_seed(self, infoset_str: str, pending_action: str) -> int:
         return int((int(self.seed) ^ int(crc32(f"{infoset_str}|{pending_action}".encode("utf-8")) & 0xFFFFFFFF)) & 0x7FFFFFFF)
 
-    def _select_from_rollout_q(self, pending_eval: PendingPolicyEval, q_map: dict[str, float]) -> str:
+    def _select_from_rollout_q(
+        self,
+        pending_eval: PendingPolicyEval,
+        q_map: dict[str, float],
+        *,
+        root_player_id: int | None = None,
+    ) -> str:
         all_actions = [str(a).strip() for a in pending_eval.action_strs]
         priors = softmax_policy_probs(pending_eval.logits, temperature = 1.0).detach().cpu().numpy()
         priors = np.asarray(priors, dtype = np.float64)
@@ -358,8 +471,13 @@ class SingleProcessKagamiSearcher:
         if self.greedy_q:
             scores = q_arr + 1e-6 * priors
             return str(all_actions[int(np.argmax(scores))])
+        eff_beta = (
+            self.landlord_search_beta
+            if (root_player_id == 0 and self.landlord_search_beta is not None)
+            else self.search_beta
+        )
         q_centered = q_arr - float(np.max(q_arr))
-        logits = np.log(np.clip(priors, 1e-30, 1.0)) + self.search_beta * q_centered
+        logits = np.log(np.clip(priors, 1e-30, 1.0)) + eff_beta * q_centered
         return str(all_actions[int(np.argmax(logits))])
 
     def choose_action_str(self, infoset_str: str, pending_action: str = "", *, search_kind: str | None = None) -> str:
@@ -434,19 +552,78 @@ class SingleProcessKagamiSearcher:
         assert self._query_svc is not None and self._belief_model is not None
 
         # Step 1: Batched prior evaluation for all N active infosets
-        t_prior0 = time.perf_counter()
+        t_batch_start = time.perf_counter()
+        t_prior0 = t_batch_start
         pending_evals_and_pids = self._query_svc.evaluate_pending_policies_batch(
             infoset_strs = infoset_strs,
             pending_actions = pending_actions,
         )
         prior_ms_each = ((time.perf_counter() - t_prior0) * 1000.0) / float(n)
 
+        def _fallback_prior_choice(idx_i: int, elapsed_ms: float) -> _ActionChoiceInfo:
+            peval_i = pending_evals_and_pids[idx_i][0]
+            best_i = int(peval_i.logits.float().argmax().item())
+            return _ActionChoiceInfo(
+                action_str = str(peval_i.action_strs[best_i]),
+                action_values = {},
+                search_kind = str(search_kinds[idx_i]),
+                call_ms = elapsed_ms,
+                endgame_used_fallback = (str(search_kinds[idx_i]) == "endgame"),
+            )
+
+        def _wall_expired() -> bool:
+            return self.max_wall_ms > 0.0 and ((time.perf_counter() - t_batch_start) * 1000.0) >= self.max_wall_ms
+
+        # Short-circuit direct 1-ply one-move-win infosets when force_one_move_win=True
+        results: list[_ActionChoiceInfo | None] = [None] * n
+        active_indices = list(range(n))
+        if self.force_one_move_win:
+            remaining_indices: list[int] = []
+            for idx in active_indices:
+                peval, root_pid = pending_evals_and_pids[idx]
+                if len(peval.action_strs) <= 1:
+                    results[idx] = _ActionChoiceInfo(
+                        action_str = str(peval.action_strs[0]),
+                        action_values = {},
+                        search_kind = str(search_kinds[idx]),
+                        call_ms = prior_ms_each,
+                    )
+                    continue
+                probs_row = torch.softmax(peval.logits.float(), dim = -1)
+                if float(probs_row.max().item()) >= 0.99999:
+                    rem_cards = count_remaining_cards_from_history_or_infoset(str(infoset_strs[idx]))[int(root_pid)]
+                    cards = self._action_analyzer.commit_cards_played(
+                        peval.action_token_rows[None, :, :],
+                        np.asarray(peval.is_commit, dtype = np.int64)[None, :],
+                    )[0]
+                    win_pos = np.flatnonzero((cards > 0) & (cards == int(rem_cards)))
+                    if win_pos.size > 0:
+                        best_w = int(win_pos[int(torch.argmax(probs_row[win_pos]).item())])
+                        results[idx] = _ActionChoiceInfo(
+                            action_str = str(peval.action_strs[best_w]),
+                            action_values = {},
+                            search_kind = str(search_kinds[idx]),
+                            call_ms = prior_ms_each,
+                        )
+                        continue
+                remaining_indices.append(idx)
+            active_indices = remaining_indices
+            if not active_indices:
+                return [r for r in results if r is not None]
+
+        # Anytime wall-clock guard before expensive Yomi belief sampling
+        if _wall_expired():
+            dt_now = (time.perf_counter() - t_batch_start) * 1000.0
+            for idx in active_indices:
+                results[idx] = _fallback_prior_choice(idx, dt_now / max(1, len(active_indices)))
+            return [r for r in results if r is not None]
+
         # Step 2: Batched Yomi 2.0 belief sampling grouped by particle count
         belief_histories_by_idx: list[list[str]] = [[] for _ in range(n)]
         yomi_ms_by_idx = [0.0] * n
 
         groups: dict[int, list[int]] = {}
-        for idx in range(n):
+        for idx in active_indices:
             kind = search_kinds[idx]
             num_p = self.endgame_budget if kind == "endgame" else self.search_budget
             groups.setdefault(int(num_p), []).append(idx)
@@ -470,7 +647,6 @@ class SingleProcessKagamiSearcher:
                     yomi_ms_by_idx[orig_i] = y_ms_each
 
         # Step 3: Route-specific search execution — cross-infoset batched for Route 3 (endgame) & Route 2 (lookahead)
-        results: list[_ActionChoiceInfo | None] = [None] * n
         eg_indices: list[int] = []
         la_indices: list[int] = []
         ro_indices: list[int] = []
@@ -479,7 +655,7 @@ class SingleProcessKagamiSearcher:
             self.routine == "critic-lookahead"
             or (self.routine == "hybrid" and self.hybrid_midgame_routine == "critic-lookahead")
         )
-        for idx in range(n):
+        for idx in active_indices:
             kind = search_kinds[idx]
             if kind == "endgame":
                 eg_indices.append(idx)
@@ -492,10 +668,21 @@ class SingleProcessKagamiSearcher:
 
         if eg_indices:
             assert self._endgame_engine is not None
+            if _wall_expired():
+                dt_now = (time.perf_counter() - t_batch_start) * 1000.0
+                for idx in eg_indices:
+                    results[idx] = _fallback_prior_choice(idx, dt_now / max(1, len(eg_indices)))
+                eg_indices = []
+        if eg_indices:
+            assert self._endgame_engine is not None
             t_eg0 = time.perf_counter()
             if force_single_batch or len(eg_indices) == 1:
                 eg_res_list = [
-                    self._endgame_engine.solve_with_particles(
+                    (
+                        self._landlord_endgame_engine
+                        if (self._landlord_endgame_engine is not None and int(pending_evals_and_pids[i][1]) == 0)
+                        else self._endgame_engine
+                    ).solve_with_particles(
                         infoset_str = str(infoset_strs[i]),
                         pending_action = str(pending_actions[i]),
                         pending_eval = pending_evals_and_pids[i][0],
@@ -506,14 +693,33 @@ class SingleProcessKagamiSearcher:
                     for i in eg_indices
                 ]
             else:
-                eg_res_list = self._endgame_engine.solve_batch_with_particles(
-                    infoset_strs = [str(infoset_strs[i]) for i in eg_indices],
-                    pending_actions = [str(pending_actions[i]) for i in eg_indices],
-                    pending_evals = [pending_evals_and_pids[i][0] for i in eg_indices],
-                    root_player_ids = [pending_evals_and_pids[i][1] for i in eg_indices],
-                    belief_histories_batch = [belief_histories_by_idx[i] for i in eg_indices],
-                    seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in eg_indices],
-                )
+                if self._landlord_endgame_engine is not None:
+                    eg_res_map: dict[int, Any] = {}
+                    ll_eg = [i for i in eg_indices if int(pending_evals_and_pids[i][1]) == 0]
+                    pe_eg = [i for i in eg_indices if int(pending_evals_and_pids[i][1]) != 0]
+                    for sub_eng, sub_idx in ((self._landlord_endgame_engine, ll_eg), (self._endgame_engine, pe_eg)):
+                        if not sub_idx:
+                            continue
+                        sub_res = sub_eng.solve_batch_with_particles(
+                            infoset_strs = [str(infoset_strs[i]) for i in sub_idx],
+                            pending_actions = [str(pending_actions[i]) for i in sub_idx],
+                            pending_evals = [pending_evals_and_pids[i][0] for i in sub_idx],
+                            root_player_ids = [pending_evals_and_pids[i][1] for i in sub_idx],
+                            belief_histories_batch = [belief_histories_by_idx[i] for i in sub_idx],
+                            seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in sub_idx],
+                        )
+                        for idx_i, r_i in zip(sub_idx, sub_res, strict = False):
+                            eg_res_map[idx_i] = r_i
+                    eg_res_list = [eg_res_map[i] for i in eg_indices]
+                else:
+                    eg_res_list = self._endgame_engine.solve_batch_with_particles(
+                        infoset_strs = [str(infoset_strs[i]) for i in eg_indices],
+                        pending_actions = [str(pending_actions[i]) for i in eg_indices],
+                        pending_evals = [pending_evals_and_pids[i][0] for i in eg_indices],
+                        root_player_ids = [pending_evals_and_pids[i][1] for i in eg_indices],
+                        belief_histories_batch = [belief_histories_by_idx[i] for i in eg_indices],
+                        seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in eg_indices],
+                    )
             eg_ms_each = ((time.perf_counter() - t_eg0) * 1000.0) / float(len(eg_indices))
             for orig_i, eg_res in zip(eg_indices, eg_res_list, strict = False):
                 probs_np = eg_res.policy_prob.probs.detach().float().cpu().numpy()
@@ -572,6 +778,13 @@ class SingleProcessKagamiSearcher:
 
         if ro_indices:
             assert self._rollout_crn_estimator is not None
+            if _wall_expired():
+                dt_now = (time.perf_counter() - t_batch_start) * 1000.0
+                for idx in ro_indices:
+                    results[idx] = _fallback_prior_choice(idx, dt_now / max(1, len(ro_indices)))
+                ro_indices = []
+        if ro_indices:
+            assert self._rollout_crn_estimator is not None
             t_ro0 = time.perf_counter()
             if force_single_batch or len(ro_indices) == 1:
                 q_maps = [
@@ -596,8 +809,8 @@ class SingleProcessKagamiSearcher:
                 )
             ro_ms_each = ((time.perf_counter() - t_ro0) * 1000.0) / float(len(ro_indices))
             for idx, q_map in zip(ro_indices, q_maps, strict = False):
-                pending_eval = pending_evals_and_pids[idx][0]
-                best_act = self._select_from_rollout_q(pending_eval, q_map)
+                pending_eval, rpid = pending_evals_and_pids[idx]
+                best_act = self._select_from_rollout_q(pending_eval, q_map, root_player_id = int(rpid))
                 results[idx] = _ActionChoiceInfo(
                     action_str = best_act,
                     action_values = q_map,
@@ -620,7 +833,9 @@ def _play_paired_pass(
     seed: int,
     min_top1_uncertainty: float = 0.0,
     trigger_top1_thresh: float = 1.0,
+    trigger_margin_thresh: float = 1.0,
     endgame_cards_thresh: int = 20,
+    landlord_endgame_cards_thresh: int | None = None,
     endgame_min_player_cards: int = 0,
     endgame_trigger_top1_thresh: float = 1.0,
     dump_divergences: int = 0,
@@ -691,6 +906,11 @@ def _play_paired_pass(
                     if search_base_policy.last_top1_probs is not None
                     else np.zeros(eff_batch, dtype = np.float64)
                 )
+                top1_margins = (
+                    search_base_policy.last_top1_margin
+                    if search_base_policy.last_top1_margin is not None
+                    else np.zeros(eff_batch, dtype = np.float64)
+                )
                 if same_policy:
                     chosen = base_actions.copy()
                 else:
@@ -727,44 +947,32 @@ def _play_paired_pass(
                     rem_l, rem_p1, rem_p2 = count_remaining_cards_from_history_or_infoset(history_strs[i])
                     tot_rem = rem_l + rem_p1 + rem_p2
                     min_rem = min(rem_l, rem_p1, rem_p2)
-                    in_endgame = (
-                        (endgame_cards_thresh > 0 and tot_rem <= endgame_cards_thresh)
-                        or (endgame_min_player_cards > 0 and min_rem <= endgame_min_player_cards)
-                    )
                     t1_prob = float(top1_probs[i])
+                    t1_margin = float(top1_margins[i])
 
-                    if routine == "endgame-exact":
-                        if not in_endgame:
+                    trig_kind, trig_reason = decide_search_trigger(
+                        routine = routine,
+                        player_id = pid,
+                        tot_rem = tot_rem,
+                        min_rem = min_rem,
+                        top1_prob = t1_prob,
+                        top1_margin = t1_margin,
+                        trigger_top1_thresh = eff_top1_thresh,
+                        trigger_margin_thresh = float(trigger_margin_thresh),
+                        endgame_cards_thresh = endgame_cards_thresh,
+                        landlord_endgame_cards_thresh = landlord_endgame_cards_thresh,
+                        endgame_min_player_cards = endgame_min_player_cards,
+                        endgame_trigger_top1_thresh = endgame_trigger_top1_thresh,
+                    )
+                    if trig_kind is None:
+                        if trig_reason == "phase":
                             skipped_phase += 1
-                            continue
-                        if endgame_trigger_top1_thresh < 1.0 and t1_prob >= endgame_trigger_top1_thresh:
-                            skipped_confident += 1
-                            continue
-                        need_search_indices.append(i)
-                        need_search_kinds.append("endgame")
-                        need_tot_rem.append(tot_rem)
-                    elif routine == "hybrid":
-                        if in_endgame:
-                            if endgame_trigger_top1_thresh < 1.0 and t1_prob >= endgame_trigger_top1_thresh:
-                                skipped_confident += 1
-                                continue
-                            need_search_indices.append(i)
-                            need_search_kinds.append("endgame")
-                            need_tot_rem.append(tot_rem)
                         else:
-                            if eff_top1_thresh < 1.0 and t1_prob >= eff_top1_thresh:
-                                skipped_confident += 1
-                                continue
-                            need_search_indices.append(i)
-                            need_search_kinds.append("midgame")
-                            need_tot_rem.append(tot_rem)
-                    else:
-                        if eff_top1_thresh < 1.0 and t1_prob >= eff_top1_thresh:
                             skipped_confident += 1
-                            continue
-                        need_search_indices.append(i)
-                        need_search_kinds.append("midgame")
-                        need_tot_rem.append(tot_rem)
+                        continue
+                    need_search_indices.append(i)
+                    need_search_kinds.append(trig_kind)
+                    need_tot_rem.append(tot_rem)
 
                 if need_search_indices:
                     active_histories = [history_strs[i] for i in need_search_indices]
@@ -967,6 +1175,7 @@ def _eval_worker_chunk(kwargs: dict[str, Any]) -> dict[str, Any]:
         use_compile_arg = kwargs.get("use_compile")
         eff_compile = is_tpu_device(dev) if use_compile_arg is None else bool(use_compile_arg)
 
+        w_force_omw = bool(kwargs.get("force_one_move_win", False))
         base_policy = MarvelCheckpointPolicy(
             name = f"marvel_direct({pol_ckpt.name})",
             checkpoint = pol_ckpt,
@@ -975,8 +1184,9 @@ def _eval_worker_chunk(kwargs: dict[str, Any]) -> dict[str, Any]:
             amp_dtype = "none",
             use_compile = eff_compile,
             tpu_matmul_precision = "high",
+            policy_controls = PolicyControlConfig(force_one_move_win = True) if w_force_omw else None,
         )
-        if opp_ckpt == pol_ckpt:
+        if opp_ckpt == pol_ckpt and not w_force_omw:
             opp_policy = base_policy
         else:
             opp_policy = MarvelCheckpointPolicy(
@@ -1019,6 +1229,12 @@ def _eval_worker_chunk(kwargs: dict[str, Any]) -> dict[str, Any]:
             hybrid_midgame_routine = kwargs["hybrid_midgame_routine"],
             yomi_batch_max_particles = kwargs["yomi_batch_max_particles"],
             search_amp_dtype = kwargs.get("search_amp_dtype"),
+            persona = kwargs.get("persona"),
+            force_one_move_win = w_force_omw,
+            landlord_search_beta = kwargs.get("landlord_search_beta"),
+            landlord_endgame_cards_thresh = kwargs.get("landlord_endgame_cards_thresh"),
+            landlord_endgame_beta = kwargs.get("landlord_endgame_beta"),
+            max_wall_ms = float(kwargs.get("max_wall_ms", 0.0)),
         )
         ll_wins, ll_scores, ll_bombs, stats_a = _play_paired_pass(
             game = game,
@@ -1031,7 +1247,9 @@ def _eval_worker_chunk(kwargs: dict[str, Any]) -> dict[str, Any]:
             seed = kwargs["seed"],
             min_top1_uncertainty = kwargs["min_top1_uncertainty"],
             trigger_top1_thresh = kwargs["trigger_top1_thresh"],
+            trigger_margin_thresh = float(kwargs.get("trigger_margin_thresh", 1.0)),
             endgame_cards_thresh = kwargs["endgame_cards_thresh"],
+            landlord_endgame_cards_thresh = kwargs.get("landlord_endgame_cards_thresh"),
             endgame_min_player_cards = kwargs["endgame_min_player_cards"],
             endgame_trigger_top1_thresh = kwargs["endgame_trigger_top1_thresh"],
             dump_divergences = kwargs["dump_divergences"],
@@ -1048,7 +1266,9 @@ def _eval_worker_chunk(kwargs: dict[str, Any]) -> dict[str, Any]:
             seed = kwargs["seed"],
             min_top1_uncertainty = kwargs["min_top1_uncertainty"],
             trigger_top1_thresh = kwargs["trigger_top1_thresh"],
+            trigger_margin_thresh = float(kwargs.get("trigger_margin_thresh", 1.0)),
             endgame_cards_thresh = kwargs["endgame_cards_thresh"],
+            landlord_endgame_cards_thresh = kwargs.get("landlord_endgame_cards_thresh"),
             endgame_min_player_cards = kwargs["endgame_min_player_cards"],
             endgame_trigger_top1_thresh = kwargs["endgame_trigger_top1_thresh"],
             dump_divergences = max(0, int(kwargs["dump_divergences"]) - len(stats_a["divergences"])),
@@ -1125,7 +1345,16 @@ def evaluate_kagami_vs_marvel(
     dump_divergences: int = 0,
     measure_single_latency: int = 0,
     yomi_batch_max_particles: int = 256,
+    persona: str | None = None,
+    force_one_move_win: bool = False,
+    trigger_margin_thresh: float = 1.0,
+    landlord_search_beta: float | None = None,
+    landlord_endgame_cards_thresh: int | None = None,
+    landlord_endgame_beta: float | None = None,
+    max_wall_ms: float = 0.0,
 ) -> KagamiEvalResult:
+    if persona is not None:
+        win_reward_weight = resolve_search_persona_win_weight(persona)
     parsed_devices = _parse_device_list(devices)
     workers = max(1, int(num_workers))
     if parsed_devices and workers == 1 and len(parsed_devices) > 1:
@@ -1240,6 +1469,13 @@ def evaluate_kagami_vs_marvel(
                     "worker_threads": threads_per_worker,
                     "use_compile": use_compile,
                     "search_amp_dtype": search_amp_dtype,
+                    "persona": persona,
+                    "force_one_move_win": force_one_move_win,
+                    "trigger_margin_thresh": trigger_margin_thresh,
+                    "landlord_search_beta": landlord_search_beta,
+                    "landlord_endgame_cards_thresh": landlord_endgame_cards_thresh,
+                    "landlord_endgame_beta": landlord_endgame_beta,
+                    "max_wall_ms": max_wall_ms,
                 })
             with ProcessPoolExecutor(max_workers = workers, mp_context = mp.get_context("spawn")) as pool:
                 parts = list(pool.map(_eval_worker_chunk, chunk_args))
@@ -1290,8 +1526,9 @@ def evaluate_kagami_vs_marvel(
                 amp_dtype = "none",
                 use_compile = eff_compile,
                 tpu_matmul_precision = "high",
+                policy_controls = PolicyControlConfig(force_one_move_win = True) if force_one_move_win else None,
             )
-            if opp_ckpt == pol_ckpt:
+            if opp_ckpt == pol_ckpt and not force_one_move_win:
                 opp_policy = base_policy
             else:
                 opp_policy = MarvelCheckpointPolicy(
@@ -1334,6 +1571,12 @@ def evaluate_kagami_vs_marvel(
                 hybrid_midgame_routine = hybrid_midgame_routine,
                 yomi_batch_max_particles = yomi_batch_max_particles,
                 search_amp_dtype = search_amp_dtype,
+                persona = persona,
+                force_one_move_win = force_one_move_win,
+                landlord_search_beta = landlord_search_beta,
+                landlord_endgame_cards_thresh = landlord_endgame_cards_thresh,
+                landlord_endgame_beta = landlord_endgame_beta,
+                max_wall_ms = max_wall_ms,
             )
 
             # Pass A: Search = Landlord, Opponent = Peasants
@@ -1348,7 +1591,9 @@ def evaluate_kagami_vs_marvel(
                 seed = seed,
                 min_top1_uncertainty = min_top1_uncertainty,
                 trigger_top1_thresh = trigger_top1_thresh,
+                trigger_margin_thresh = trigger_margin_thresh,
                 endgame_cards_thresh = endgame_cards_thresh,
+                landlord_endgame_cards_thresh = landlord_endgame_cards_thresh,
                 endgame_min_player_cards = endgame_min_player_cards,
                 endgame_trigger_top1_thresh = endgame_trigger_top1_thresh,
                 dump_divergences = dump_divergences,
@@ -1368,7 +1613,9 @@ def evaluate_kagami_vs_marvel(
                 seed = seed,
                 min_top1_uncertainty = min_top1_uncertainty,
                 trigger_top1_thresh = trigger_top1_thresh,
+                trigger_margin_thresh = trigger_margin_thresh,
                 endgame_cards_thresh = endgame_cards_thresh,
+                landlord_endgame_cards_thresh = landlord_endgame_cards_thresh,
                 endgame_min_player_cards = endgame_min_player_cards,
                 endgame_trigger_top1_thresh = endgame_trigger_top1_thresh,
                 dump_divergences = rem_div,
@@ -1595,6 +1842,13 @@ def main() -> None:
     parser.add_argument("--worker-threads", type = int, default = None)
     parser.add_argument("--no-compile", action = "store_true", default = False)
     parser.add_argument("--search-amp-dtype", type = str, default = None)
+    parser.add_argument("--persona", type = str, default = None, choices = sorted(SUPPORTED_PERSONAS))
+    parser.add_argument("--force-one-move-win", action = "store_true", default = False)
+    parser.add_argument("--trigger-margin-thresh", type = float, default = 1.0)
+    parser.add_argument("--landlord-search-beta", type = float, default = None)
+    parser.add_argument("--landlord-endgame-cards-thresh", type = int, default = None)
+    parser.add_argument("--landlord-endgame-beta", type = float, default = None)
+    parser.add_argument("--max-wall-ms", type = float, default = 0.0)
     parser.add_argument("--output-json", type = Path, default = None)
     args = parser.parse_args()
 
@@ -1640,6 +1894,13 @@ def main() -> None:
         dump_divergences = args.dump_divergences,
         measure_single_latency = args.measure_single_latency,
         yomi_batch_max_particles = args.yomi_batch_max_particles,
+        persona = args.persona,
+        force_one_move_win = args.force_one_move_win,
+        trigger_margin_thresh = args.trigger_margin_thresh,
+        landlord_search_beta = args.landlord_search_beta,
+        landlord_endgame_cards_thresh = args.landlord_endgame_cards_thresh,
+        landlord_endgame_beta = args.landlord_endgame_beta,
+        max_wall_ms = args.max_wall_ms,
     )
     print(format_result(res), flush = True)
     if args.output_json is not None:

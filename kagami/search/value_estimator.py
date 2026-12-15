@@ -85,6 +85,8 @@ class PolicyActionValueEstimator:
         expanded_tokens: list[np.ndarray] = []
         action_indices: list[int] = []
         particle_ids: list[int] = []
+        row_weights: list[float] = []
+        dedup_greedy = float(self._rollout_temp) <= 0.0
         for action_idx, rollout_count in enumerate(counts):
             if int(rollout_count) <= 0:
                 raise RuntimeError(
@@ -97,11 +99,25 @@ class PolicyActionValueEstimator:
                     f"action_idx={action_idx} rollout_count={rollout_count} available={len(history_pool)}."
                 )
             selected_histories = history_pool[: int(rollout_count)]
-            expanded_histories.extend(selected_histories)
-            expanded_tokens.extend([token_rows[action_idx]] * int(rollout_count))
-            action_indices.extend([int(action_idx)] * int(rollout_count))
-            # Common Random Numbers (CRN): action k and action j share particle index 0..rollout_count-1
-            particle_ids.extend(range(int(rollout_count)))
+            if dedup_greedy:
+                # Deterministic greedy rollouts on identical particles produce identical outcomes:
+                # deduplicate with exact multiplicity weights for lossless speedup.
+                uniq_counts: dict[str, int] = {}
+                for h_s in selected_histories:
+                    uniq_counts[h_s] = uniq_counts.get(h_s, 0) + 1
+                uniq_list = list(uniq_counts.keys())
+                expanded_histories.extend(uniq_list)
+                expanded_tokens.extend([token_rows[action_idx]] * len(uniq_list))
+                action_indices.extend([int(action_idx)] * len(uniq_list))
+                particle_ids.extend(range(len(uniq_list)))
+                row_weights.extend(float(uniq_counts[h_s]) for h_s in uniq_list)
+            else:
+                expanded_histories.extend(selected_histories)
+                expanded_tokens.extend([token_rows[action_idx]] * int(rollout_count))
+                action_indices.extend([int(action_idx)] * int(rollout_count))
+                # Common Random Numbers (CRN): action k and action j share particle index 0..rollout_count-1
+                particle_ids.extend(range(int(rollout_count)))
+                row_weights.extend([1.0] * int(rollout_count))
 
         session = self._lookup_rollout_session(root_player_id = int(root_player_id))
         rollout_kwargs: dict[str, Any] = {
@@ -125,20 +141,20 @@ class PolicyActionValueEstimator:
             )
 
         reward_sums = np.zeros(len(actions), dtype = np.float64)
-        reward_counts = np.zeros(len(actions), dtype = np.int64)
-        for action_idx, reward in zip(action_indices, rewards.tolist(), strict = False):
-            reward_sums[int(action_idx)] += float(reward)
-            reward_counts[int(action_idx)] += 1
+        reward_weight_sums = np.zeros(len(actions), dtype = np.float64)
+        for action_idx, reward, rw in zip(action_indices, rewards.tolist(), row_weights, strict = False):
+            reward_sums[int(action_idx)] += float(reward) * float(rw)
+            reward_weight_sums[int(action_idx)] += float(rw)
 
         qvalues: dict[str, float] = {}
         for action_idx, action_str in enumerate(actions):
-            count = int(reward_counts[action_idx])
-            if count <= 0:
+            w_tot = float(reward_weight_sums[action_idx])
+            if w_tot <= 0.0:
                 raise RuntimeError(
                     "Batched rollout produced no rewards for action during policy action value estimation: "
                     f"action_idx={action_idx} action_str={action_str!r}."
                 )
-            qvalues[str(action_str)] = float(reward_sums[action_idx] / float(count))
+            qvalues[str(action_str)] = float(reward_sums[action_idx] / w_tot)
         return qvalues
 
     def _lookup_rollout_session(self, *, root_player_id: int) -> SearchRolloutSession:

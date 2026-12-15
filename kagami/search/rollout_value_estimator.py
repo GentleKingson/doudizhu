@@ -147,7 +147,9 @@ class RolloutActionValueEstimator:
         flat_rpids: list[int] = []
         flat_tokens: list[np.ndarray] = []
         flat_pids: list[int] = []
+        flat_weights: list[float] = []
         meta: list[tuple[list[str], list[str], list[tuple[int, int]]]] = []
+        dedup_greedy = float(self._value_estimator._rollout_temp) <= 0.0
 
         for i in range(m):
             pe = pending_evals[i]
@@ -185,11 +187,24 @@ class RolloutActionValueEstimator:
             rpid_i = int(root_player_ids[i])
             for a_pos, r_cnt in enumerate(rollout_counts):
                 s0 = len(flat_histories)
-                flat_histories.extend(pool[:r_cnt])
-                flat_pendings.extend([pend_i] * r_cnt)
-                flat_rpids.extend([rpid_i] * r_cnt)
-                flat_tokens.extend([sel_tokens[a_pos]] * r_cnt)
-                flat_pids.extend(range(r_cnt))
+                if dedup_greedy:
+                    uniq_counts: dict[str, int] = {}
+                    for h_s in pool[:r_cnt]:
+                        uniq_counts[h_s] = uniq_counts.get(h_s, 0) + 1
+                    uniq_list = list(uniq_counts.keys())
+                    flat_histories.extend(uniq_list)
+                    flat_pendings.extend([pend_i] * len(uniq_list))
+                    flat_rpids.extend([rpid_i] * len(uniq_list))
+                    flat_tokens.extend([sel_tokens[a_pos]] * len(uniq_list))
+                    flat_pids.extend(range(len(uniq_list)))
+                    flat_weights.extend(float(uniq_counts[h_s]) for h_s in uniq_list)
+                else:
+                    flat_histories.extend(pool[:r_cnt])
+                    flat_pendings.extend([pend_i] * r_cnt)
+                    flat_rpids.extend([rpid_i] * r_cnt)
+                    flat_tokens.extend([sel_tokens[a_pos]] * r_cnt)
+                    flat_pids.extend(range(r_cnt))
+                    flat_weights.extend([1.0] * r_cnt)
                 ranges.append((s0, len(flat_histories)))
             meta.append((all_actions, sel_actions, ranges))
 
@@ -202,12 +217,15 @@ class RolloutActionValueEstimator:
             seed = self._mix_seed(int(seeds[0]), "rollout_batch", str(m)),
             particle_ids = flat_pids,
         )
+        w_arr = np.asarray(flat_weights, dtype = np.float64)
 
         out_list: list[dict[str, float]] = []
         for all_actions, sel_actions, ranges in meta:
             sel_q: dict[str, float] = {}
             for a_str, (s0, s1) in zip(sel_actions, ranges, strict = False):
-                sel_q[a_str] = float(np.mean(rewards[s0:s1], dtype = np.float64))
+                seg_w = w_arr[s0:s1]
+                w_sum = float(seg_w.sum())
+                sel_q[a_str] = float(np.dot(rewards[s0:s1], seg_w) / max(w_sum, 1e-12))
             if len(sel_actions) == len(all_actions):
                 out_list.append(sel_q)
             else:
