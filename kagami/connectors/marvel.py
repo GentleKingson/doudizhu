@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
 import torch
 from kagami.core.common import softmax_policy_probs, validate_infoset_strs, validate_policy_eval_row, validate_temperature
 
@@ -20,6 +21,12 @@ from kagami.core.types import (
 from marvel.device import autocast_context, is_tpu_device, resolve_device
 from marvel.model import Agent
 from marvel.model.tensordict import TensorDict
+from marvel.policy_controls import (
+    DouDiZhuActionAnalyzer,
+    PolicyControlConfig,
+    adjust_action_probs_batch,
+    select_actions_batch,
+)
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointStore
 from marvel.runtime.rollout_conversion import history_batch_to_rollout
 
@@ -99,12 +106,14 @@ class MarvelModel(PolicyModel):
         device: str | "torch.device" = "cuda",
         amp_dtype: str | "torch.dtype" | None = None,
         max_eval_batch_size: int = 128,
+        policy_controls: PolicyControlConfig | None = None,
         _agent: Any | None = None,
         _game: Any | None = None,
         _device: "torch.device" | None = None,
     ) -> None:
         self._amp_dtype = amp_dtype
         self._max_eval_batch_size = max(1, int(max_eval_batch_size))
+        self._policy_controls = policy_controls
         if checkpoint is None:
             if _agent is None or _game is None or _device is None:
                 raise ValueError("MarvelModel requires checkpoint=... or internal bound components.")
@@ -113,6 +122,7 @@ class MarvelModel(PolicyModel):
             self._device = _device
             self._on_tpu = is_tpu_device(_device)
             self._agent_call: Any = _agent
+            self._action_analyzer = DouDiZhuActionAnalyzer(_game)
             return
         if _agent is not None or _game is not None or _device is not None:
             raise ValueError("checkpoint cannot be combined with internal bound-component overrides.")
@@ -137,6 +147,7 @@ class MarvelModel(PolicyModel):
         self._game = train_cfg.game
         self._device = device_obj
         self._on_tpu = is_tpu_device(device_obj)
+        self._action_analyzer = DouDiZhuActionAnalyzer(train_cfg.game)
         if hasattr(self._agent, "refresh_action_vocab_cache"):
             with torch.inference_mode():
                 self._agent.refresh_action_vocab_cache()
@@ -289,6 +300,25 @@ class MarvelModel(PolicyModel):
         probs_last = probs[batch_idx_t, last_steps_t]
         valid_mask = rollout["avail_weights"][batch_idx_t, last_steps_t] > 0
 
+        if self._policy_controls is not None:
+            idx_cpu = torch.arange(batch_size, dtype = torch.long)
+            last_cpu = num_steps_t.detach().cpu() - 1
+            avail_tokens_last = rollout["avail_tokens"][idx_cpu, last_cpu].detach().cpu().numpy()
+            obs_channels_last = rollout["obs_channels"][idx_cpu, last_cpu].detach().cpu().numpy()
+            avail_weights_last = rollout["avail_weights"][idx_cpu, last_cpu].detach().cpu().numpy()
+            pids_last = player_ids_np[np.arange(batch_size), last_cpu.numpy()]
+            adj_np = adjust_action_probs_batch(
+                probs = probs_last.float().detach().cpu().numpy(),
+                avail_weights = avail_weights_last,
+                avail_tokens = avail_tokens_last,
+                avail_is_commit = is_commit_np,
+                obs_channels = obs_channels_last,
+                player_ids = pids_last,
+                analyzer = self._action_analyzer,
+                config = self._policy_controls,
+            )
+            probs_last = torch.from_numpy(adj_np.astype(np.float32)).to(device = device)
+
         action_strings_rows = [self._last_available_action_strings(infoset = infoset) for infoset in infosets]
         action_lengths_t = torch.as_tensor(
             [len(row) for row in action_strings_rows],
@@ -348,6 +378,72 @@ class MarvelModel(PolicyModel):
             )
             for batch_idx, valid_indices in enumerate(index_rows_t)
         ]
+
+    def choose_actions_batch(
+        self,
+        infoset_strs: Sequence[str],
+        pending_actions: Sequence[str],
+        *,
+        rng: np.random.Generator | None = None,
+        policy_controls: PolicyControlConfig | None = None,
+    ) -> list[str]:
+        """Select one legal action string per infoset using shared ``PolicyControlConfig``."""
+        if not infoset_strs:
+            return []
+        cfg = policy_controls if policy_controls is not None else (
+            self._policy_controls if self._policy_controls is not None else PolicyControlConfig(force_one_move_win = False)
+        )
+        prev_ctrl = self._policy_controls
+        try:
+            self._policy_controls = None
+            eval_rows = self.evaluate_batch(infoset_strs = infoset_strs, pending_actions = pending_actions)
+        finally:
+            self._policy_controls = prev_ctrl
+
+        state_strings = [str(s) for s in infoset_strs]
+        pending_list = [str(p) for p in pending_actions]
+        batch = self._game.parse_infoset_strs(state_strings, pending_list)
+        rollout, num_steps_np, player_ids_np, is_commit_np, avail_weights_np = history_batch_to_rollout(
+            history_batch = batch,
+            device = torch.device("cpu"),
+            pad_token_id = int(self._game.PAD_TOKEN),
+            prefix_mode = "ignore",
+        )
+        bsz = len(eval_rows)
+        last_steps = num_steps_np - 1
+        row_arange = np.arange(bsz)
+        avail_tokens_last = rollout["avail_tokens"][row_arange, last_steps].numpy()
+        obs_channels_last = rollout["obs_channels"][row_arange, last_steps].numpy()
+        avail_weights_last = avail_weights_np[row_arange, last_steps]
+        pids_last = player_ids_np[row_arange, last_steps]
+        max_a = int(avail_weights_last.shape[1])
+
+        probs_full = np.zeros((bsz, max_a), dtype = np.float64)
+        valid_lists: list[list[int]] = []
+        for i, ev in enumerate(eval_rows):
+            valid_idx = np.flatnonzero(avail_weights_last[i] > 0.0).tolist()
+            valid_lists.append(valid_idx)
+            p_row = torch.softmax(ev.logits.float(), dim = -1).detach().cpu().numpy()
+            for loc_j, full_j in enumerate(valid_idx):
+                probs_full[i, full_j] = float(p_row[loc_j])
+
+        chosen_full = select_actions_batch(
+            probs = probs_full,
+            avail_weights = avail_weights_last,
+            avail_tokens = avail_tokens_last,
+            avail_is_commit = is_commit_np,
+            obs_channels = obs_channels_last,
+            player_ids = pids_last,
+            analyzer = self._action_analyzer,
+            config = cfg,
+            rng = rng,
+        )
+        out: list[str] = []
+        for i, ev in enumerate(eval_rows):
+            full_idx = int(chosen_full[i])
+            loc_idx = valid_lists[i].index(full_idx)
+            out.append(str(ev.action_strs[loc_idx]).strip())
+        return out
 
     @staticmethod
     def _last_available_action_strings(*, infoset: Any) -> list[str]:
