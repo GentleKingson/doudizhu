@@ -456,6 +456,36 @@ class SingleProcessKagamiSearcher:
     def _item_seed(self, infoset_str: str, pending_action: str) -> int:
         return int((int(self.seed) ^ int(crc32(f"{infoset_str}|{pending_action}".encode("utf-8")) & 0xFFFFFFFF)) & 0x7FFFFFFF)
 
+    def _rollout_q_posterior(
+        self,
+        pending_eval: PendingPolicyEval,
+        q_map: dict[str, float],
+        *,
+        root_player_id: int | None = None,
+    ) -> tuple[str, dict[str, float], tuple[str, ...]]:
+        all_actions = [str(a).strip() for a in pending_eval.action_strs]
+        priors = softmax_policy_probs(pending_eval.logits, temperature = 1.0).detach().cpu().numpy()
+        priors = np.asarray(priors, dtype = np.float64)
+        priors = priors / max(float(priors.sum()), 1e-12)
+        q_arr = np.asarray([float(q_map[a]) for a in all_actions], dtype = np.float64)
+        eff_beta = (
+            self.landlord_search_beta
+            if (root_player_id == 0 and self.landlord_search_beta is not None)
+            else self.search_beta
+        )
+        q_centered = q_arr - float(np.max(q_arr))
+        logits = np.log(np.clip(priors, 1e-30, 1.0)) + max(float(eff_beta), 1e-6) * q_centered
+        l_shift = logits - float(np.max(logits))
+        probs = np.exp(l_shift)
+        probs = probs / max(float(probs.sum()), 1e-12)
+        if self.greedy_q:
+            scores = q_arr + 1e-6 * priors
+            best_act = str(all_actions[int(np.argmax(scores))])
+        else:
+            best_act = str(all_actions[int(np.argmax(logits))])
+        action_probs = {a: float(p) for a, p in zip(all_actions, probs, strict = False)}
+        return best_act, action_probs, tuple(all_actions)
+
     def _select_from_rollout_q(
         self,
         pending_eval: PendingPolicyEval,
@@ -463,22 +493,8 @@ class SingleProcessKagamiSearcher:
         *,
         root_player_id: int | None = None,
     ) -> str:
-        all_actions = [str(a).strip() for a in pending_eval.action_strs]
-        priors = softmax_policy_probs(pending_eval.logits, temperature = 1.0).detach().cpu().numpy()
-        priors = np.asarray(priors, dtype = np.float64)
-        priors = priors / max(float(priors.sum()), 1e-12)
-        q_arr = np.asarray([float(q_map[a]) for a in all_actions], dtype = np.float64)
-        if self.greedy_q:
-            scores = q_arr + 1e-6 * priors
-            return str(all_actions[int(np.argmax(scores))])
-        eff_beta = (
-            self.landlord_search_beta
-            if (root_player_id == 0 and self.landlord_search_beta is not None)
-            else self.search_beta
-        )
-        q_centered = q_arr - float(np.max(q_arr))
-        logits = np.log(np.clip(priors, 1e-30, 1.0)) + eff_beta * q_centered
-        return str(all_actions[int(np.argmax(logits))])
+        best_act, _, _ = self._rollout_q_posterior(pending_eval, q_map, root_player_id = root_player_id)
+        return best_act
 
     def choose_action_str(self, infoset_str: str, pending_action: str = "", *, search_kind: str | None = None) -> str:
         info = self.choose_actions_batch(
@@ -810,12 +826,18 @@ class SingleProcessKagamiSearcher:
             ro_ms_each = ((time.perf_counter() - t_ro0) * 1000.0) / float(len(ro_indices))
             for idx, q_map in zip(ro_indices, q_maps, strict = False):
                 pending_eval, rpid = pending_evals_and_pids[idx]
-                best_act = self._select_from_rollout_q(pending_eval, q_map, root_player_id = int(rpid))
+                best_act, action_probs, legal_strs = self._rollout_q_posterior(
+                    pending_eval,
+                    q_map,
+                    root_player_id = int(rpid),
+                )
                 results[idx] = _ActionChoiceInfo(
                     action_str = best_act,
                     action_values = q_map,
                     search_kind = "midgame",
                     call_ms = prior_ms_each + yomi_ms_by_idx[idx] + ro_ms_each,
+                    action_probs = action_probs,
+                    action_strs = legal_strs,
                 )
 
         return [r for r in results if r is not None]

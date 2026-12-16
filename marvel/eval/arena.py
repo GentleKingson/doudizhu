@@ -200,6 +200,7 @@ class MarvelCheckpointPolicy:
         self._ones_steps: torch.Tensor | None = None
         self.last_top1_probs: np.ndarray | None = None
         self.last_top1_margin: np.ndarray | None = None
+        self.last_probs: np.ndarray | None = None
 
     def prepare(self, *, batch_size: int, game: Any) -> None:
         self._batch_size = int(batch_size)
@@ -305,6 +306,7 @@ class MarvelCheckpointPolicy:
                 analyzer = self._action_analyzer,
                 config = self.policy_controls,
             )
+            self.last_probs = adj_probs.astype(np.float32, copy = False)
             self.last_top1_probs, self.last_top1_margin = self._compute_top1_and_margin(adj_probs, legal_mask)
             return select_actions_batch(
                 probs = probs,
@@ -319,6 +321,7 @@ class MarvelCheckpointPolicy:
             )
 
         masked_probs = np.where(legal_mask, probs, -1.0)
+        self.last_probs = probs.astype(np.float32, copy = False)
         self.last_top1_probs, self.last_top1_margin = self._compute_top1_and_margin(probs, legal_mask)
 
         if self.action_temp <= 0.0:

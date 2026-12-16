@@ -71,6 +71,7 @@ class DistillConfig(TrainConfig):
     low_conf_thresh: float = 0.65
     low_conf_weight: float = 1.0
     endgame_finish_boost: float = 1.0
+    landlord_loss_weight: float = 1.0
     correct_teacher_one_move_win: bool = False
 
     # Rollout mix: alternate greedy (temp=0) and stochastic (temp=1.0) teacher rollouts,
@@ -118,6 +119,8 @@ class DistillConfig(TrainConfig):
             raise ValueError(f"low_conf_weight must be non-negative; got {self.low_conf_weight}.")
         if float(self.endgame_finish_boost) <= 0.0:
             raise ValueError(f"endgame_finish_boost must be positive; got {self.endgame_finish_boost}.")
+        if float(self.landlord_loss_weight) <= 0.0:
+            raise ValueError(f"landlord_loss_weight must be positive; got {self.landlord_loss_weight}.")
 
 
 def _build_vocab_commit_cards(game: Any, vocab_tokens: torch.Tensor) -> torch.Tensor | None:
@@ -256,6 +259,7 @@ def compute_policy_distill_loss(
     low_conf_thresh: float = 0.65,
     low_conf_weight: float = 1.0,
     endgame_finish_boost: float = 1.0,
+    landlord_loss_weight: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute (optionally confidence/endgame-weighted) masked KL(teacher || student) and top-1 agreement."""
     num_steps = rollout["num_steps"]
@@ -279,7 +283,8 @@ def compute_policy_distill_loss(
     hc_w = float(high_conf_weight)
     lc_w = float(low_conf_weight)
     eg_w = float(endgame_finish_boost)
-    if hc_w == 1.0 and lc_w == 1.0 and eg_w == 1.0:
+    ll_w = float(landlord_loss_weight)
+    if hc_w == 1.0 and lc_w == 1.0 and eg_w == 1.0 and ll_w == 1.0:
         kl_mean = (kl_step * mask_f).sum() / valid_count
     else:
         conf = (
@@ -295,6 +300,8 @@ def compute_policy_distill_loss(
         if eg_w != 1.0:
             is_endgame = (num_steps.unsqueeze(1) - time_range) <= 4
             step_w = torch.where(is_endgame, step_w * eg_w, step_w)
+        if ll_w != 1.0:
+            step_w = torch.where(player_ids == 0, step_w * ll_w, step_w)
         weighted_mask = step_w * mask_f
         kl_mean = (kl_step * weighted_mask).sum() / weighted_mask.sum().clamp(min = 1.0)
 
@@ -475,6 +482,7 @@ class JointDistillTrainer:
                     low_conf_thresh = cfg.low_conf_thresh,
                     low_conf_weight = cfg.low_conf_weight,
                     endgame_finish_boost = cfg.endgame_finish_boost,
+                    landlord_loss_weight = cfg.landlord_loss_weight,
                 )
 
             def _critic_loss_fn(mb_rollout, student_q, teacher_q):

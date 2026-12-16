@@ -43,7 +43,7 @@ def evaluate_role_combo_vs_opponent(
     t0 = time.perf_counter()
 
     # Pass A: ROLE_COMBO plays Landlord (using landlord_policy), Opponent plays Peasants
-    ll_wins_a, ll_scores_a = _play_role_pass(
+    ll_wins_a, ll_scores_a, *_ = _play_role_pass(
         game = game,
         landlord_policy = landlord_policy,
         peasants_policy = opponent_policy,
@@ -53,7 +53,7 @@ def evaluate_role_combo_vs_opponent(
     )
 
     # Pass B: Opponent plays Landlord, ROLE_COMBO plays Peasants (using peasants_policy)
-    ll_wins_b, ll_scores_b = _play_role_pass(
+    ll_wins_b, ll_scores_b, *_ = _play_role_pass(
         game = game,
         landlord_policy = opponent_policy,
         peasants_policy = peasants_policy,

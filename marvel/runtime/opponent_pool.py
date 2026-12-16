@@ -689,7 +689,10 @@ class HistoricalOpponentPool:
         done_ps = 0
 
         learner_is_ll = torch.zeros(stream_batch, dtype = torch.bool)
-        learner_is_ll[:half_s] = True
+        if n_ps == 0:
+            learner_is_ll.fill_(True)
+        elif n_ll > 0:
+            learner_is_ll[:half_s] = True
         stream_range = torch.arange(stream_batch, dtype = torch.long)
 
         def _decode_both(s_idx: int) -> torch.Tensor:
@@ -814,12 +817,17 @@ class HistoricalOpponentPool:
             learner.release_streams()
             opponent.release_streams()
 
-        td_ll = commit_ll.storage[:n_ll]
-        td_ps = commit_ps.storage[:n_ps]
-        cpu_batch = TensorDict(
-            {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
-            batch_size = [n_ll + n_ps],
-        )
+        if n_ps == 0:
+            cpu_batch = commit_ll.storage[:n_ll]
+        elif n_ll == 0:
+            cpu_batch = commit_ps.storage[:n_ps]
+        else:
+            td_ll = commit_ll.storage[:n_ll]
+            td_ps = commit_ps.storage[:n_ps]
+            cpu_batch = TensorDict(
+                {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
+                batch_size = [n_ll + n_ps],
+            )
         return (
             cpu_batch,
             np.asarray(wins_ll[:n_ll], dtype = np.float64),
@@ -834,8 +842,9 @@ class HistoricalOpponentPool:
         agent_model: torch.nn.Module,
         collect_batch_size: int,
         opponent_spec: tuple[bool, int] | None = None,
+        trainable_role: str = "all",
     ) -> tuple[TensorDict, TensorDict, dict[str, Any]]:
-        """Collect `collect_batch_size` mixed-seat games (50% Landlord, 50% Peasants) vs one pooled opponent."""
+        """Collect `collect_batch_size` mixed-seat games (or role-focused games when trainable_role != 'all')."""
         base_learner = unwrap_distributed_module(agent_model)
         assert base_learner is not None
         infer_learner = (
@@ -902,8 +911,16 @@ class HistoricalOpponentPool:
             compact = self._on_tpu,
         )
 
-        n_ll = int(collect_batch_size) // 2
-        n_ps = int(collect_batch_size) - n_ll
+        role_key = str(trainable_role or "all").strip().lower()
+        if role_key == "landlord":
+            n_ll = int(collect_batch_size)
+            n_ps = 0
+        elif role_key == "peasant":
+            n_ll = 0
+            n_ps = int(collect_batch_size)
+        else:
+            n_ll = int(collect_batch_size) // 2
+            n_ps = int(collect_batch_size) - n_ll
 
         try:
             if use_packed_fast:
@@ -915,24 +932,40 @@ class HistoricalOpponentPool:
                     buffer_config = buffer_config,
                 )
             else:
-                td_ll, w_ll, g_ll = self._collect_role_half(
-                    learner = self._learner_runner,
-                    opponent = opponent,
-                    learner_is_landlord = True,
-                    num_games = n_ll,
-                    buffer_config = buffer_config,
-                )
-                td_ps, w_ps, g_ps = self._collect_role_half(
-                    learner = self._learner_runner,
-                    opponent = opponent,
-                    learner_is_landlord = False,
-                    num_games = n_ps,
-                    buffer_config = buffer_config,
-                )
-                cpu_batch = TensorDict(
-                    {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
-                    batch_size = [n_ll + n_ps],
-                )
+                if n_ll > 0:
+                    td_ll, w_ll, g_ll = self._collect_role_half(
+                        learner = self._learner_runner,
+                        opponent = opponent,
+                        learner_is_landlord = True,
+                        num_games = n_ll,
+                        buffer_config = buffer_config,
+                    )
+                else:
+                    td_ll = None
+                    w_ll = np.empty(0, dtype = np.float64)
+                    g_ll = np.empty(0, dtype = np.float64)
+                if n_ps > 0:
+                    td_ps, w_ps, g_ps = self._collect_role_half(
+                        learner = self._learner_runner,
+                        opponent = opponent,
+                        learner_is_landlord = False,
+                        num_games = n_ps,
+                        buffer_config = buffer_config,
+                    )
+                else:
+                    td_ps = None
+                    w_ps = np.empty(0, dtype = np.float64)
+                    g_ps = np.empty(0, dtype = np.float64)
+                if td_ll is not None and td_ps is not None:
+                    cpu_batch = TensorDict(
+                        {k: torch.cat([td_ll[k], td_ps[k]], dim = 0) for k in td_ll.keys()},
+                        batch_size = [n_ll + n_ps],
+                    )
+                elif td_ll is not None:
+                    cpu_batch = td_ll
+                else:
+                    assert td_ps is not None
+                    cpu_batch = td_ps
         finally:
             self._learner_runner.clear_vocab_cache()
             opponent.clear_vocab_cache()
@@ -962,8 +995,18 @@ class HistoricalOpponentPool:
                 if k in dev_batch.keys() and dev_batch[k].dtype != torch.long:
                     dev_batch.set(k, dev_batch[k].to(dtype = torch.long))
 
-        role_avg_wp = 0.5 * (float(w_ll.mean()) + float(w_ps.mean())) if (w_ll.size and w_ps.size) else 0.5
-        role_avg_adp = 0.5 * (float(g_ll.mean()) + float(g_ps.mean())) if (g_ll.size and g_ps.size) else 0.0
+        if w_ll.size and w_ps.size:
+            role_avg_wp = 0.5 * (float(w_ll.mean()) + float(w_ps.mean()))
+            role_avg_adp = 0.5 * (float(g_ll.mean()) + float(g_ps.mean()))
+        elif w_ll.size:
+            role_avg_wp = float(w_ll.mean())
+            role_avg_adp = float(g_ll.mean())
+        elif w_ps.size:
+            role_avg_wp = float(w_ps.mean())
+            role_avg_adp = float(g_ps.mean())
+        else:
+            role_avg_wp = 0.5
+            role_avg_adp = 0.0
         stats = {
             "opponent_name": opponent.name,
             "opponent_is_anchor": bool(opponent.is_anchor),

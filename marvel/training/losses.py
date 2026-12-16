@@ -17,6 +17,7 @@ class ClippedPGLossOutput:
     kl_ref_mean: torch.Tensor
     adv_mean: torch.Tensor
     adv_std: torch.Tensor
+    kl_anchor_mean: torch.Tensor | None = None
 
 
 @dataclass(frozen = True)
@@ -40,6 +41,7 @@ def compute_clipped_pg_loss(
     seat_mask: torch.Tensor | None = None,
     adv_norm_mean: torch.Tensor | None = None,
     adv_norm_std: torch.Tensor | None = None,
+    anchor_probs: torch.Tensor | None = None,
 ) -> ClippedPGLossOutput:
     """Compute the PPO clipped policy gradient objective terms.
 
@@ -120,6 +122,14 @@ def compute_clipped_pg_loss(
 
     kl_unif_mean = (kl_unif * mask_f).sum() / valid_count
     kl_ref_mean = (kl_ref * mask_f).sum() / valid_count
+    kl_anchor_mean: torch.Tensor | None = None
+    if anchor_probs is not None:
+        anchor_safe = anchor_probs.to(dtype = avail_probs_new.dtype) + eps
+        kl_anchor = (
+            avail_probs_new_safe
+            * (log_avail_probs_new_safe - anchor_safe.log())
+        ).sum(dim = -1)
+        kl_anchor_mean = (kl_anchor * mask_f).sum() / valid_count
 
     clip_t = clip_coef.to(dtype = ratio.dtype, device = ratio.device) if isinstance(clip_coef, torch.Tensor) else clip_coef
     clipped = ((ratio - 1.0).abs() > clip_t).to(dtype = mask_f.dtype)
@@ -174,6 +184,7 @@ def compute_clipped_pg_loss(
         kl_ref_mean = kl_ref_mean,
         adv_mean = adv_mean,
         adv_std = adv_std,
+        kl_anchor_mean = kl_anchor_mean,
     )
 
 

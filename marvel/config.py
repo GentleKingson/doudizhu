@@ -221,6 +221,9 @@ class TrainConfig:
     doudizhu_win_reward_weight: float = 0.0
     critic_warmup_iterations: int = 0
     role_balanced_advantage: bool = False
+    trainable_role: str = "all"
+    kl_anchor_checkpoint: str | None = None
+    kl_anchor_coef: float = 0.0
     opponent_pool_prob: float = 0.0
     opponent_pool_checkpoints: tuple[str, ...] = ()
     opponent_pool_snapshot_interval: int = 0
@@ -254,6 +257,12 @@ class TrainConfig:
             raise ValueError(f"doudizhu_win_reward_weight must be in [0.0, 1.0]; got {self.doudizhu_win_reward_weight}.")
         if int(self.critic_warmup_iterations) < 0:
             raise ValueError(f"critic_warmup_iterations must be non-negative; got {self.critic_warmup_iterations}.")
+        tr_role = str(self.trainable_role or "all").strip().lower()
+        if tr_role not in {"all", "landlord", "peasant"}:
+            raise ValueError(f"trainable_role must be one of 'all', 'landlord', 'peasant'; got {self.trainable_role}.")
+        self.trainable_role = tr_role
+        if float(self.kl_anchor_coef) < 0.0:
+            raise ValueError(f"kl_anchor_coef must be non-negative; got {self.kl_anchor_coef}.")
         opp_p = float(self.opponent_pool_prob)
         if not (0.0 <= opp_p <= 1.0):
             raise ValueError(f"opponent_pool_prob must be in [0.0, 1.0]; got {self.opponent_pool_prob}.")

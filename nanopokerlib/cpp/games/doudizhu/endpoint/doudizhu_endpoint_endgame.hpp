@@ -88,13 +88,19 @@ struct FastMove {
         num_groups += 1;
         num_cards = static_cast<std::uint8_t>(num_cards + q);
     }
+    inline std::uint32_t signature() const {
+        return (static_cast<std::uint32_t>(type) + 1U)
+            | (static_cast<std::uint32_t>(static_cast<int>(main_rank) + 1) << 8)
+            | (static_cast<std::uint32_t>(length) << 16)
+            | (static_cast<std::uint32_t>(num_cards) << 24);
+    }
 };
 
 struct TTEntry {
     std::uint64_t key{0};
     float value{0.f};
+    std::uint32_t best_sig{0};
     std::uint8_t flag{0}; // 0=empty, 1=EXACT, 2=LOWER, 3=UPPER
-    std::uint16_t best_idx{0xFFFFU};
 };
 
 template<typename Game>
@@ -470,7 +476,12 @@ void generate_legal_moves(const FastState<Game>& st, std::vector<FastMove<Game>>
             m.order_score = opp_danger ? static_cast<std::int16_t>(300 - m.main_rank)
                                        : static_cast<std::int16_t>(-100 - m.main_rank);
         } else if (!must_beat) {
-            m.order_score = static_cast<std::int16_t>(100 * m.num_cards - 2 * m.main_rank);
+            if (opp_min_rem == 1 && mt == CT::SINGLE) {
+                m.order_score = static_cast<std::int16_t>(-200 + 12 * m.main_rank);
+            } else {
+                const int high_pen = (mt == CT::SINGLE && m.main_rank >= Game::NORMAL_RANKS - 1) ? 80 : 0;
+                m.order_score = static_cast<std::int16_t>(120 * m.num_cards - 3 * m.main_rank - high_pen);
+            }
         } else if (opp_danger && !teammate_leading) {
             m.order_score = static_cast<std::int16_t>(350 + 4 * m.main_rank);
         } else {
@@ -520,7 +531,7 @@ inline FastState<Game> apply_fast_move(const FastState<Game>& st, const FastMove
 template<typename Game>
 class EndgameAlphaBeta {
 public:
-    static constexpr size_t TT_SIZE = 1U << 18; // 262,144 entries (~4 MB)
+    static constexpr size_t TT_SIZE = 1U << 19; // 524,288 entries (~8 MB)
     static constexpr size_t TT_MASK = TT_SIZE - 1U;
 
     explicit EndgameAlphaBeta(double win_reward_weight, std::int64_t max_nodes, int max_depth)
@@ -529,11 +540,16 @@ public:
           max_nodes_(max_nodes),
           max_depth_(max_depth),
           tt_(TT_SIZE),
-          move_bufs_(static_cast<size_t>(std::max(max_depth + 4, 8))) {}
+          move_bufs_(static_cast<size_t>(std::max(max_depth + 4, 8))),
+          killers_(static_cast<size_t>(std::max(max_depth + 4, 8)), {0U, 0U}) {}
 
     void reset_budget() {
         nodes_ = 0;
         aborted_ = false;
+        for (auto& kp : killers_) {
+            kp[0] = 0U;
+            kp[1] = 0U;
+        }
     }
 
     double search_from(const FastState<Game>& st, double alpha, double beta, int depth) {
@@ -555,9 +571,9 @@ public:
         const TTEntry& entry = tt_[key & TT_MASK];
         const double orig_alpha = alpha;
         const double orig_beta = beta;
-        std::uint16_t tt_best_idx = 0xFFFFU;
+        std::uint32_t tt_best_sig = 0U;
         if (entry.key == key && entry.flag != 0) {
-            tt_best_idx = entry.best_idx;
+            tt_best_sig = entry.best_sig;
             const double tv = static_cast<double>(entry.value);
             if (entry.flag == 1) return tv;
             if (entry.flag == 2) {
@@ -575,14 +591,37 @@ public:
 
         auto& moves = move_bufs_[static_cast<size_t>(depth)];
         generate_legal_moves<Game>(st, moves);
-        if (tt_best_idx != 0xFFFFU && static_cast<size_t>(tt_best_idx) < moves.size() && tt_best_idx > 0) {
-            std::swap(moves[0], moves[static_cast<size_t>(tt_best_idx)]);
+        const auto& kpair = killers_[static_cast<size_t>(depth)];
+        const std::uint32_t k0 = kpair[0];
+        const std::uint32_t k1 = kpair[1];
+        if (tt_best_sig != 0U || k0 != 0U || k1 != 0U) {
+            bool reordered = false;
+            for (auto& m : moves) {
+                if (m.order_score >= 15000) continue; // Keep 1-ply winning moves first.
+                const std::uint32_t sig = m.signature();
+                if (tt_best_sig != 0U && sig == tt_best_sig) {
+                    m.order_score = 12000;
+                    reordered = true;
+                } else if (k0 != 0U && sig == k0) {
+                    m.order_score = 5000;
+                    reordered = true;
+                } else if (k1 != 0U && sig == k1) {
+                    m.order_score = 4500;
+                    reordered = true;
+                }
+            }
+            if (reordered) {
+                std::sort(moves.begin(), moves.end(), [](const FastMove<Game>& a, const FastMove<Game>& b) {
+                    return a.order_score > b.order_score;
+                });
+            }
         }
 
         const bool is_max = (st.player == 0);
         double best = is_max ? -1e18 : 1e18;
-        std::uint16_t best_move_idx = 0;
+        std::uint32_t best_move_sig = moves.empty() ? 0U : moves[0].signature();
         bool exact_saturation = false;
+        constexpr double PVS_EPS = 1e-6;
 
         for (size_t idx = 0; idx < moves.size(); ++idx) {
             const auto& m = moves[idx];
@@ -593,32 +632,62 @@ public:
                 val = landlord_terminal_utility<Game>(st.player, static_cast<int>(st.bombs) + (is_b ? 1 : 0), w_);
             } else {
                 const FastState<Game> child = apply_fast_move<Game>(st, m);
-                val = search_from(child, alpha, beta, depth + 1);
+                if (idx == 0 || (beta - alpha) <= 2.0 * PVS_EPS) {
+                    val = search_from(child, alpha, beta, depth + 1);
+                } else if (is_max) {
+                    val = search_from(child, alpha, alpha + PVS_EPS, depth + 1);
+                    if (!aborted_ && val > alpha && val < beta) {
+                        val = search_from(child, alpha, beta, depth + 1);
+                    }
+                } else {
+                    val = search_from(child, beta - PVS_EPS, beta, depth + 1);
+                    if (!aborted_ && val < beta && val > alpha) {
+                        val = search_from(child, alpha, beta, depth + 1);
+                    }
+                }
                 if (aborted_) return 0.0;
             }
 
             if (is_max) {
                 if (val > best) {
                     best = val;
-                    best_move_idx = static_cast<std::uint16_t>(idx);
+                    best_move_sig = m.signature();
                 }
                 if (best >= v_max - 1e-9) {
                     exact_saturation = true;
                     break;
                 }
                 if (best > alpha) alpha = best;
-                if (alpha >= beta) break;
+                if (alpha >= beta) {
+                    if (m.num_cards != st.rem[st.player]) {
+                        const std::uint32_t sig = m.signature();
+                        if (killers_[static_cast<size_t>(depth)][0] != sig) {
+                            killers_[static_cast<size_t>(depth)][1] = killers_[static_cast<size_t>(depth)][0];
+                            killers_[static_cast<size_t>(depth)][0] = sig;
+                        }
+                    }
+                    break;
+                }
             } else {
                 if (val < best) {
                     best = val;
-                    best_move_idx = static_cast<std::uint16_t>(idx);
+                    best_move_sig = m.signature();
                 }
                 if (best <= -v_max + 1e-9) {
                     exact_saturation = true;
                     break;
                 }
                 if (best < beta) beta = best;
-                if (alpha >= beta) break;
+                if (alpha >= beta) {
+                    if (m.num_cards != st.rem[st.player]) {
+                        const std::uint32_t sig = m.signature();
+                        if (killers_[static_cast<size_t>(depth)][0] != sig) {
+                            killers_[static_cast<size_t>(depth)][1] = killers_[static_cast<size_t>(depth)][0];
+                            killers_[static_cast<size_t>(depth)][0] = sig;
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -626,7 +695,7 @@ public:
             TTEntry& slot = tt_[key & TT_MASK];
             slot.key = key;
             slot.value = static_cast<float>(best);
-            slot.best_idx = best_move_idx;
+            slot.best_sig = best_move_sig;
             if (exact_saturation) {
                 slot.flag = 1;
             } else if (best <= orig_alpha) {
@@ -652,6 +721,7 @@ private:
     bool aborted_{false};
     std::vector<TTEntry> tt_;
     std::vector<std::vector<FastMove<Game>>> move_bufs_;
+    std::vector<std::array<std::uint32_t, 2>> killers_;
 };
 
 } // namespace endgame_detail

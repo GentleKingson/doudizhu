@@ -36,7 +36,7 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
 import nanopokerlib as npl
-from eval_kagami_vs_marvel import SingleProcessKagamiSearcher
+from eval_kagami_vs_marvel import SingleProcessKagamiSearcher, decide_search_trigger
 from kagami.search.utility import count_remaining_cards_from_history_or_infoset
 from marvel.buffer import pack_obs_channels_bits, supports_bitpacked_channels
 from marvel.env_batch import EnvStepBatch
@@ -71,6 +71,7 @@ def _flush_shard(
     worker_id: int,
     shard_idx: int,
     game: Any,
+    shard_prefix: str = "shard",
 ) -> dict[str, Any]:
     """Pack collected samples into a compact ragged-prefix `.pt` shard."""
     n = len(samples)
@@ -110,7 +111,8 @@ def _flush_shard(
         base_diverged[i] = s["base_diverged"]
         endgame_solved_frac[i] = s["endgame_solved_frac"]
 
-    shard_path = out_dir / f"shard_w{worker_id:02d}_{shard_idx:04d}.pt"
+    prefix = str(shard_prefix or "shard").strip() or "shard"
+    shard_path = out_dir / f"{prefix}_w{worker_id:02d}_{shard_idx:04d}.pt"
     payload = {
         "schema_version": 1,
         "game_name": "doudizhu",
@@ -140,6 +142,7 @@ def _flush_shard(
         "midgame": int(np.sum(stage_ids == 0)),
         "endgame": int(np.sum(stage_ids == 1)),
         "bomb_divergence": int(np.sum(stage_ids == 2)),
+        "routine": int(np.sum(stage_ids == 3)),
         "diverged_count": int(np.sum(base_diverged)),
         "size_bytes": int(size_bytes),
     }
@@ -157,7 +160,16 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
     except RuntimeError:
         pass
     torch.set_float32_matmul_precision("high")
-    dev = torch.device(kwargs["device"])
+    dev_str = str(kwargs["device"]).strip().lower()
+    if dev_str.startswith("tpu"):
+        import torch_tpu  # noqa: F401
+        dynamo_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+        if dynamo_cfg is not None:
+            if hasattr(dynamo_cfg, "cache_size_limit") and int(dynamo_cfg.cache_size_limit) < 64:
+                dynamo_cfg.cache_size_limit = 64
+            if hasattr(dynamo_cfg, "accumulated_cache_size_limit") and int(dynamo_cfg.accumulated_cache_size_limit) < 128:
+                dynamo_cfg.accumulated_cache_size_limit = 128
+    dev = torch.device(dev_str)
     if dev.type == "cuda":
         torch.cuda.set_device(dev)
 
@@ -192,7 +204,7 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
         device = dev,
         action_temp = float(kwargs["play_temperature"]),
         amp_dtype = "none",
-        use_compile = False,
+        use_compile = (dev.type == "tpu"),
         tpu_matmul_precision = "high",
     )
     searcher = SingleProcessKagamiSearcher(
@@ -211,15 +223,22 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
         max_actions = int(kwargs["max_actions"]),
         top_p = 0.98,
         lookahead_depth = int(kwargs["lookahead_depth"]),
+        greedy_q = bool(kwargs.get("greedy_q", False)),
         endgame_cards_thresh = int(kwargs["endgame_cards_thresh"]),
+        endgame_min_player_cards = int(kwargs["endgame_min_player_cards"]),
         endgame_aggregation = "kl_anchored",
         endgame_max_nodes = int(kwargs["endgame_max_nodes"]),
         endgame_threads = int(kwargs["endgame_threads"]),
         endgame_budget = int(kwargs["endgame_budget"]),
         endgame_beta = float(kwargs["endgame_beta"]),
-        hybrid_midgame_routine = "critic-lookahead",
+        endgame_use_critic_fallback = not bool(kwargs.get("no_endgame_critic_fallback", False)),
+        hybrid_midgame_routine = str(kwargs.get("hybrid_midgame_routine", "critic-lookahead")),
         yomi_batch_max_particles = int(kwargs["yomi_batch_max_particles"]),
         search_amp_dtype = None,
+        force_one_move_win = bool(kwargs.get("force_one_move_win", False)),
+        landlord_search_beta = kwargs.get("landlord_search_beta"),
+        landlord_endgame_cards_thresh = kwargs.get("landlord_endgame_cards_thresh"),
+        landlord_endgame_beta = kwargs.get("landlord_endgame_beta"),
     )
 
     pol.prepare(batch_size = eff_batch, game = game)
@@ -269,35 +288,100 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
 
                 chosen = pol.act_step(parsed_step = parsed, rng = rng)
                 t1_probs = pol.last_top1_probs if pol.last_top1_probs is not None else np.zeros(eff_batch)
+                t1_margins = pol.last_top1_margin if pol.last_top1_margin is not None else np.ones(eff_batch)
+                base_probs_batch = pol.last_probs
+                low_ent_prob = float(kwargs.get("low_entropy_keep_prob", 0.0) or 0.0)
+                shard_prefix = str(kwargs.get("shard_prefix", "shard"))
+                packed_ch_all: np.ndarray | None = None
 
                 need_idx: list[int] = []
                 need_kind: list[str] = []
+                routine_idx: list[int] = []
                 for i in range(eff_batch):
                     if completed[i] or int(pids[i]) < 0:
                         continue
                     total_moves += 1
                     legal = np.flatnonzero(weights[i] > 0)
+                    if legal.size < 2:
+                        continue
                     if legal.size < 3:
+                        if low_ent_prob > 0.0 and float(rng.random()) < low_ent_prob:
+                            routine_idx.append(i)
                         continue
                     rem_l, rem_p1, rem_p2 = count_remaining_cards_from_history_or_infoset(history_strs[i])
                     tot_rem = rem_l + rem_p1 + rem_p2
                     min_rem = min(rem_l, rem_p1, rem_p2)
-                    in_eg = (tot_rem <= int(kwargs["endgame_cards_thresh"])) or (
-                        int(kwargs["endgame_min_player_cards"]) > 0
-                        and min_rem <= int(kwargs["endgame_min_player_cards"])
+                    kind, _reason = decide_search_trigger(
+                        routine = str(kwargs["routine"]),
+                        player_id = int(pids[i]),
+                        tot_rem = tot_rem,
+                        min_rem = min_rem,
+                        top1_prob = float(t1_probs[i]),
+                        top1_margin = float(t1_margins[i]),
+                        trigger_top1_thresh = float(kwargs["midgame_top1_thresh"]),
+                        trigger_margin_thresh = float(kwargs.get("trigger_margin_thresh", 1.0)),
+                        endgame_cards_thresh = int(kwargs["endgame_cards_thresh"]),
+                        landlord_endgame_cards_thresh = kwargs.get("landlord_endgame_cards_thresh"),
+                        endgame_min_player_cards = int(kwargs["endgame_min_player_cards"]),
+                        endgame_trigger_top1_thresh = float(kwargs["endgame_top1_thresh"]),
                     )
-                    if in_eg:
-                        if float(t1_probs[i]) >= float(kwargs["endgame_top1_thresh"]):
-                            continue
+                    if kind is not None:
                         need_idx.append(i)
-                        need_kind.append("endgame")
-                    else:
-                        if kwargs["routine"] == "endgame-exact":
+                        need_kind.append(kind)
+                    elif low_ent_prob > 0.0 and float(rng.random()) < low_ent_prob:
+                        routine_idx.append(i)
+
+                if routine_idx and base_probs_batch is not None:
+                    packed_ch_all = (
+                        pack_obs_channels_bits(obs_ch_step).numpy()
+                        if pack_ch
+                        else obs_ch_step.numpy().astype(np.uint8, copy = False)
+                    )
+                    for env_i in routine_idx:
+                        if total_exported >= target_samples:
+                            break
+                        bp = np.where(weights[env_i] > 0, np.maximum(base_probs_batch[env_i], 0.0), 0.0).astype(np.float32)
+                        bsum = float(bp.sum())
+                        if bsum <= 1e-9 or not np.isfinite(bsum):
                             continue
-                        if float(t1_probs[i]) >= float(kwargs["midgame_top1_thresh"]):
-                            continue
-                        need_idx.append(i)
-                        need_kind.append("midgame")
+                        bp /= bsum
+                        t_len = int(hist_step[env_i])
+                        samples_buf.append({
+                            "num_steps": t_len,
+                            "obs_tokens": hist_obs_tokens[env_i, :t_len].copy(),
+                            "obs_channels_last": packed_ch_all[env_i].copy(),
+                            "avail_action_ids": aids[env_i].astype(np.int16, copy = True),
+                            "avail_weights": weights[env_i].astype(np.float32, copy = True),
+                            "teacher_probs": bp,
+                            "teacher_qvalues": np.zeros((A,), dtype = np.float32),
+                            "q_valid_mask": np.zeros((A,), dtype = np.bool_),
+                            "player_id": int(pids[env_i]),
+                            "stage_id": 3,
+                            "base_diverged": False,
+                            "endgame_solved_frac": -1.0,
+                        })
+                        total_exported += 1
+                        if len(samples_buf) >= shard_size:
+                            sh_meta = _flush_shard(
+                                samples = samples_buf,
+                                out_dir = out_dir,
+                                worker_id = worker_id,
+                                shard_idx = shard_idx,
+                                game = game,
+                                shard_prefix = shard_prefix,
+                            )
+                            shards_meta.append(sh_meta)
+                            w_elapsed = max(time.perf_counter() - worker_t0, 1e-6)
+                            print(
+                                f"[Export w{worker_id:02d} ({kwargs['device']}) shard={shard_idx:04d}] "
+                                f"samples={total_exported}/{target_samples} ({total_exported / w_elapsed:.2f} dec/s, "
+                                f"{w_elapsed / 60.0:.1f}m) | mid={sh_meta['midgame']} eg={sh_meta['endgame']} "
+                                f"bdiv={sh_meta['bomb_divergence']} rout={sh_meta['routine']} "
+                                f"div={sh_meta['diverged_count']}/{sh_meta['num_samples']}",
+                                flush = True,
+                            )
+                            samples_buf.clear()
+                            shard_idx += 1
 
                 if need_idx:
                     if _time_limit_reached():
@@ -309,11 +393,12 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
                         pending_actions = pends,
                         search_kinds = need_kind,
                     )
-                    packed_ch_all = (
-                        pack_obs_channels_bits(obs_ch_step).numpy()
-                        if pack_ch
-                        else obs_ch_step.numpy().astype(np.uint8, copy = False)
-                    )
+                    if packed_ch_all is None:
+                        packed_ch_all = (
+                            pack_obs_channels_bits(obs_ch_step).numpy()
+                            if pack_ch
+                            else obs_ch_step.numpy().astype(np.uint8, copy = False)
+                        )
                     for env_i, info in zip(need_idx, out_infos, strict = False):
                         if total_exported >= target_samples:
                             break
@@ -371,6 +456,7 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
                                 worker_id = worker_id,
                                 shard_idx = shard_idx,
                                 game = game,
+                                shard_prefix = shard_prefix,
                             )
                             shards_meta.append(sh_meta)
                             w_elapsed = max(time.perf_counter() - worker_t0, 1e-6)
@@ -378,7 +464,8 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
                                 f"[Export w{worker_id:02d} ({kwargs['device']}) shard={shard_idx:04d}] "
                                 f"samples={total_exported}/{target_samples} ({total_exported / w_elapsed:.2f} dec/s, "
                                 f"{w_elapsed / 60.0:.1f}m) | mid={sh_meta['midgame']} eg={sh_meta['endgame']} "
-                                f"bdiv={sh_meta['bomb_divergence']} div={sh_meta['diverged_count']}/{sh_meta['num_samples']}",
+                                f"bdiv={sh_meta['bomb_divergence']} rout={sh_meta['routine']} "
+                                f"div={sh_meta['diverged_count']}/{sh_meta['num_samples']}",
                                 flush = True,
                             )
                             samples_buf.clear()
@@ -429,6 +516,7 @@ def _export_worker(kwargs: dict[str, Any]) -> dict[str, Any]:
                 worker_id = worker_id,
                 shard_idx = shard_idx,
                 game = game,
+                shard_prefix = str(kwargs.get("shard_prefix", "shard")),
             )
             shards_meta.append(sh_meta)
             samples_buf.clear()
@@ -466,7 +554,17 @@ def main() -> None:
     parser.add_argument("--worker-threads", type = int, default = 4)
     parser.add_argument("--endgame-threads", type = int, default = 7)
     parser.add_argument("--batch-size", type = int, default = 64)
-    parser.add_argument("--routine", type = str, default = "hybrid", choices = ["hybrid", "endgame-exact", "critic-lookahead"])
+    parser.add_argument("--routine", type = str, default = "hybrid", choices = ["hybrid", "endgame-exact", "critic-lookahead", "rollout-crn"])
+    parser.add_argument("--hybrid-midgame-routine", type = str, default = "critic-lookahead", choices = ["critic-lookahead", "rollout-crn"])
+    parser.add_argument("--greedy-q", action = "store_true")
+    parser.add_argument("--no-endgame-critic-fallback", action = "store_true")
+    parser.add_argument("--force-one-move-win", action = "store_true")
+    parser.add_argument("--trigger-margin-thresh", type = float, default = 1.0)
+    parser.add_argument("--landlord-search-beta", type = float, default = None)
+    parser.add_argument("--landlord-endgame-cards-thresh", type = int, default = None)
+    parser.add_argument("--landlord-endgame-beta", type = float, default = None)
+    parser.add_argument("--low-entropy-keep-prob", type = float, default = 0.0, help = "Fraction of non-search legal steps to record as stage_id=3 routine anti-forgetting anchors.")
+    parser.add_argument("--shard-prefix", type = str, default = "shard", help = "Filename prefix for shards (useful for parallel multi-VM exports).")
     parser.add_argument("--midgame-budget", type = int, default = 16)
     parser.add_argument("--midgame-beta", type = float, default = 1.0)
     parser.add_argument("--midgame-top1-thresh", type = float, default = 0.90)
@@ -510,6 +608,16 @@ def main() -> None:
             "worker_threads": int(args.worker_threads),
             "endgame_threads": int(args.endgame_threads),
             "routine": args.routine,
+            "hybrid_midgame_routine": args.hybrid_midgame_routine,
+            "greedy_q": bool(args.greedy_q),
+            "no_endgame_critic_fallback": bool(args.no_endgame_critic_fallback),
+            "force_one_move_win": bool(args.force_one_move_win),
+            "trigger_margin_thresh": float(args.trigger_margin_thresh),
+            "landlord_search_beta": args.landlord_search_beta,
+            "landlord_endgame_cards_thresh": args.landlord_endgame_cards_thresh,
+            "landlord_endgame_beta": args.landlord_endgame_beta,
+            "low_entropy_keep_prob": float(args.low_entropy_keep_prob),
+            "shard_prefix": str(args.shard_prefix),
             "midgame_budget": int(args.midgame_budget),
             "midgame_beta": float(args.midgame_beta),
             "midgame_top1_thresh": float(args.midgame_top1_thresh),
@@ -540,6 +648,7 @@ def main() -> None:
     total_mid = sum(int(sh["midgame"]) for sh in all_shards)
     total_eg = sum(int(sh["endgame"]) for sh in all_shards)
     total_bdiv = sum(int(sh["bomb_divergence"]) for sh in all_shards)
+    total_rout = sum(int(sh.get("routine", 0)) for sh in all_shards)
     total_div = sum(int(sh["diverged_count"]) for sh in all_shards)
     total_bytes = sum(int(sh["size_bytes"]) for sh in all_shards)
     total_games = sum(int(wr["games_completed"]) for wr in worker_results)
@@ -562,6 +671,7 @@ def main() -> None:
             "midgame": total_mid,
             "endgame": total_eg,
             "bomb_divergence": total_bdiv,
+            "routine": total_rout,
         },
         "base_diverged_count": total_div,
         "base_diverged_rate": round(total_div / max(total_samples, 1), 4),

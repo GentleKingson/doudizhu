@@ -68,6 +68,9 @@ class PolicyControlConfig:
     persona_bomb_logit_delta: float | None = None
     persona_pass_logit_delta: float | None = None
     persona_max_prob_drop_ratio: float = 0.50
+    endgame_greedy_self_cards: int = 0
+    no_random_bomb_in_sampling: bool = False
+    teammate_finish_pass_bias: float = 0.0
 
     def __post_init__(self) -> None:
         sm = str(self.sampling_mode).strip().lower()
@@ -106,6 +109,18 @@ class PolicyControlConfig:
             raise ValueError(f"persona_max_prob_drop_ratio must be in (0.0, 1.0]; got {drop_ratio}.")
         object.__setattr__(self, "persona_max_prob_drop_ratio", drop_ratio)
 
+        eg_cards = int(self.endgame_greedy_self_cards)
+        if eg_cards < 0:
+            raise ValueError(f"endgame_greedy_self_cards must be >= 0; got {eg_cards}.")
+        object.__setattr__(self, "endgame_greedy_self_cards", eg_cards)
+
+        object.__setattr__(self, "no_random_bomb_in_sampling", bool(self.no_random_bomb_in_sampling))
+
+        tm_bias = float(self.teammate_finish_pass_bias)
+        if tm_bias < 0.0:
+            raise ValueError(f"teammate_finish_pass_bias must be >= 0.0; got {tm_bias}.")
+        object.__setattr__(self, "teammate_finish_pass_bias", tm_bias)
+
     def effective_bomb_logit_delta(self) -> float:
         if self.persona_bomb_logit_delta is not None:
             return float(self.persona_bomb_logit_delta)
@@ -139,6 +154,9 @@ class PolicyControlConfig:
             "persona_bomb_logit_delta",
             "persona_pass_logit_delta",
             "persona_max_prob_drop_ratio",
+            "endgame_greedy_self_cards",
+            "no_random_bomb_in_sampling",
+            "teammate_finish_pass_bias",
         }
         filtered = {k: v for k, v in raw.items() if k in allowed}
         return cls(**filtered)
@@ -209,21 +227,42 @@ class DouDiZhuActionAnalyzer:
         return toks[..., 1] == self.t_pass
 
     @staticmethod
-    def self_hand_card_counts(obs_channels: np.ndarray, player_ids: np.ndarray) -> np.ndarray:
-        """Return int32 ``[B]`` remaining hand card count for each acting player (0 for chance)."""
+    def _unpack_obs_channels(obs_channels: np.ndarray) -> np.ndarray:
         obs = np.asarray(obs_channels)
+        if obs.shape[-1] == 36 and obs.dtype == np.uint8:
+            return np.unpackbits(obs, axis = -1, bitorder = "little")
+        return obs
+
+    @classmethod
+    def self_hand_card_counts(cls, obs_channels: np.ndarray, player_ids: np.ndarray) -> np.ndarray:
+        """Return int32 ``[B]`` remaining hand card count for each acting player (0 for chance)."""
         pids = np.asarray(player_ids, dtype = np.int64)
         batch_size = int(pids.shape[0])
-        if obs.shape[-1] == 36 and obs.dtype == np.uint8:
-            # Bit-packed 288-channel representation (36 bytes -> 288 bits, first 54 bits = self hand).
-            unpacked = np.unpackbits(obs, axis = -1, bitorder = "little")[..., :54]
-        else:
-            unpacked = obs[..., :54]
+        unpacked = cls._unpack_obs_channels(obs_channels)[..., :54]
         num_p = int(unpacked.shape[1])
         safe_pids = np.clip(pids, 0, max(num_p - 1, 0))
         rows = np.arange(batch_size)
         counts = unpacked[rows, safe_pids].sum(axis = -1, dtype = np.int32)
         return np.where(pids >= 0, counts, 0).astype(np.int32, copy = False)
+
+    @classmethod
+    def all_players_remaining_cards(cls, obs_channels: np.ndarray, player_ids: np.ndarray) -> np.ndarray:
+        """Return int32 ``[B, 3]`` remaining cards for (Landlord, Peasant1, Peasant2) from discard channels."""
+        pids = np.asarray(player_ids, dtype = np.int64)
+        batch_size = int(pids.shape[0])
+        unpacked = cls._unpack_obs_channels(obs_channels)
+        if unpacked.shape[-1] < 270:
+            return np.full((batch_size, 3), 17, dtype = np.int32)
+        num_p = int(unpacked.shape[1])
+        safe_pids = np.clip(pids, 0, max(num_p - 1, 0))
+        rows = np.arange(batch_size)
+        # Acting player's view has full public discard history at channels 108..269 (54 per player).
+        act_ch = unpacked[rows, safe_pids]  # [B, C]
+        d0 = act_ch[:, 108:162].sum(axis = -1, dtype = np.int32)
+        d1 = act_ch[:, 162:216].sum(axis = -1, dtype = np.int32)
+        d2 = act_ch[:, 216:270].sum(axis = -1, dtype = np.int32)
+        rem = np.stack([20 - d0, 17 - d1, 17 - d2], axis = -1)
+        return np.maximum(rem, 0).astype(np.int32, copy = False)
 
     def one_move_win_mask(
         self,
@@ -281,11 +320,13 @@ def adjust_action_probs_batch(
             win_norm = np.where(win_sums > 1e-12, win_p / np.maximum(win_sums, 1e-12), win_unif)
             p = np.where(has_win[:, None], win_norm, p)
 
-    # Step 2: Safe persona bias on non-winning rows only.
+    # Step 2: Safe persona bias + optional teammate-finish PASS bias on non-winning rows only.
     bomb_delta = config.effective_bomb_logit_delta()
     pass_delta = config.effective_pass_logit_delta()
-    if bomb_delta != 0.0 or pass_delta != 0.0:
-        apply_rows = (~has_win) & (np.asarray(player_ids) >= 0)
+    tm_pass_bias = float(config.teammate_finish_pass_bias)
+    if bomb_delta != 0.0 or pass_delta != 0.0 or tm_pass_bias > 0.0:
+        pids_arr = np.asarray(player_ids, dtype = np.int64)
+        apply_rows = (~has_win) & (pids_arr >= 0)
         if np.any(apply_rows):
             is_bomb = analyzer.is_bomb_action(avail_tokens, avail_is_commit)
             is_pass = analyzer.is_pass_action(avail_tokens)
@@ -297,6 +338,13 @@ def adjust_action_probs_batch(
                 delta = np.where(safe_band & is_bomb, delta + bomb_delta, delta)
             if pass_delta != 0.0:
                 delta = np.where(safe_band & is_pass, delta + pass_delta, delta)
+            if tm_pass_bias > 0.0:
+                rem_all = analyzer.all_players_remaining_cards(obs_channels, pids_arr)
+                # For peasant 1 (pid==1), teammate is pid==2; for peasant 2 (pid==2), teammate is pid==1.
+                tm_rem = np.where(pids_arr == 1, rem_all[:, 2], np.where(pids_arr == 2, rem_all[:, 1], 99))
+                tm_near_win = (pids_arr > 0) & (tm_rem > 0) & (tm_rem <= 2)
+                if np.any(tm_near_win):
+                    delta = np.where(tm_near_win[:, None] & safe_band & is_pass, delta + tm_pass_bias, delta)
 
             # Apply in log-prob space only on rows where delta is actually non-zero.
             row_changed = apply_rows & np.any(delta != 0.0, axis = 1)
@@ -362,9 +410,22 @@ def select_actions_batch(
     temp = float(config.action_temp)
     min_ratio = float(config.min_prob_ratio)
     top_k = int(config.top_k)
+    eg_greedy_cards = int(config.endgame_greedy_self_cards)
+    self_cnts = (
+        analyzer.self_hand_card_counts(obs_channels, pids)
+        if eg_greedy_cards > 0
+        else None
+    )
+    is_bomb_all = (
+        analyzer.is_bomb_action(avail_tokens, avail_is_commit)
+        if config.no_random_bomb_in_sampling
+        else None
+    )
 
     for i in range(batch_size):
         if pids[i] < 0 or has_win[i]:
+            continue
+        if self_cnts is not None and 0 < int(self_cnts[i]) <= eg_greedy_cards:
             continue
         row_legal = np.flatnonzero(legal[i])
         if row_legal.size <= 1:
@@ -375,6 +436,9 @@ def select_actions_batch(
             continue
 
         in_window = row_p >= (min_ratio * p_max)
+        if is_bomb_all is not None and not bool(is_bomb_all[i, greedy_idx[i]]):
+            # Exclude non-greedy bombs from random sampling so low tiers never randomly fire wild bombs.
+            in_window = in_window & (~is_bomb_all[i, row_legal])
         cand_pos = np.flatnonzero(in_window)
         if cand_pos.size <= 1:
             continue

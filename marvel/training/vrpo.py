@@ -27,7 +27,7 @@ from marvel.config import TrainConfig
 from marvel.device import autocast_context, is_tpu_device, resolve_device
 from marvel.model import Agent, CentralCritic
 from marvel.optim.common import ExponentialMovingAverageUpdater, apply_learning_rate
-from marvel.runtime.checkpoints import CheckpointState
+from marvel.runtime.checkpoints import CheckpointManager, CheckpointState, CheckpointStore
 from marvel.runtime.opponent_pool import HistoricalOpponentPool
 from marvel.runtime.persistence import GracefulStopGuard
 from marvel.training.gae import (
@@ -119,6 +119,12 @@ class VRPOTrainer(AlgorithmTrainer):
             raise ValueError("doudizhu_win_reward_weight requires a DouDiZhu game.")
         critic_warmup_iters = max(0, int(getattr(cfg, "critic_warmup_iterations", 0) or 0))
         role_balanced_adv = bool(getattr(cfg, "role_balanced_advantage", False))
+        trainable_role = str(getattr(cfg, "trainable_role", "all") or "all").strip().lower()
+        if trainable_role not in {"all", "landlord", "peasant"}:
+            raise ValueError(f"Unsupported trainable_role '{trainable_role}'.")
+        kl_anchor_ckpt = getattr(cfg, "kl_anchor_checkpoint", None)
+        kl_anchor_coef = float(getattr(cfg, "kl_anchor_coef", 0.0) or 0.0)
+        use_kl_anchor = bool(kl_anchor_ckpt) and kl_anchor_coef > 0.0
         opp_pool_prob = float(getattr(cfg, "opponent_pool_prob", 0.0) or 0.0)
         opp_pool_ckpts = tuple(getattr(cfg, "opponent_pool_checkpoints", ()) or ())
         opp_pool_snap_interval = max(0, int(getattr(cfg, "opponent_pool_snapshot_interval", 0) or 0))
@@ -161,6 +167,23 @@ class VRPOTrainer(AlgorithmTrainer):
             critic_model = runtime.prepare(critic_model_base)
             agent_infer_model = _unwrap_ddp_only(agent_model)
             critic_infer_model = _unwrap_ddp_only(critic_model)
+
+            kl_anchor_agent_base: Agent | None = None
+            kl_anchor_infer_model: Any | None = None
+            if use_kl_anchor:
+                anchor_path = CheckpointStore.resolve_checkpoint_file_path(str(kl_anchor_ckpt))
+                kl_anchor_agent_base = CheckpointManager.load_model_from_checkpoint(
+                    anchor_path,
+                    model_cls = Agent,
+                    device = runtime.device,
+                    checkpoint_state_key = "agent_state_dict",
+                    eval_mode = True,
+                    freeze_parameters = True,
+                )
+                if bool(getattr(cfg, "use_compile", False)) and on_tpu:
+                    kl_anchor_infer_model = torch.compile(kl_anchor_agent_base, backend = "tpu", dynamic = False)
+                else:
+                    kl_anchor_infer_model = kl_anchor_agent_base
 
             opponent_pool: HistoricalOpponentPool | None = None
             opp_pool_rng: torch.Generator | None = None
@@ -305,6 +328,8 @@ class VRPOTrainer(AlgorithmTrainer):
                 adv_norm_mean = None,
                 adv_norm_std = None,
                 mb_valid_total = None,
+                anchor_probs = None,
+                anchor_coef_t = None,
             ):
                 gae_rewards = (
                     mix_doudizhu_win_rewards(mb_rollout["rewards"], win_reward_weight)
@@ -337,8 +362,11 @@ class VRPOTrainer(AlgorithmTrainer):
                     seat_mask = seat_mask,
                     adv_norm_mean = adv_norm_mean,
                     adv_norm_std = adv_norm_std,
+                    anchor_probs = anchor_probs,
                 )
                 total_loss = pg_loss.pg_loss_mean + reg_t * pg_loss.kl_unif_mean
+                if pg_loss.kl_anchor_mean is not None and anchor_coef_t is not None:
+                    total_loss = total_loss + anchor_coef_t * pg_loss.kl_anchor_mean
                 if mb_valid_total is not None:
                     p_ids = mb_rollout["player_ids"]
                     n_st = mb_rollout["num_steps"]
@@ -446,6 +474,7 @@ class VRPOTrainer(AlgorithmTrainer):
             # 0D device tensors avoid recompilations when clip/reg schedules decay after stable_iterations.
             clip_coef_t = torch.tensor(float(cfg.ppo.base_clip_coef), dtype = torch.float32, device = runtime.device)
             reg_coef_t = torch.tensor(float(cfg.ppo.base_reg_coef), dtype = torch.float32, device = runtime.device)
+            kl_anchor_coef_t = torch.tensor(float(kl_anchor_coef), dtype = torch.float32, device = runtime.device)
             batch_adv_mean_t = torch.zeros((), dtype = torch.float32, device = runtime.device)
             batch_adv_std_t = torch.ones((), dtype = torch.float32, device = runtime.device)
             mb_valid_total_t = torch.ones((), dtype = torch.float32, device = runtime.device)
@@ -563,6 +592,7 @@ class VRPOTrainer(AlgorithmTrainer):
                                 agent_model = agent_model,
                                 collect_batch_size = local_collect_batch_size,
                                 opponent_spec = opp_spec,
+                                trainable_role = trainable_role,
                             )
                             rollout_seat_mask: torch.Tensor | None = rollout["trainable_seat_mask"]
                             rollout_behavior_probs: torch.Tensor | None = rollout["avail_probs"]
@@ -574,10 +604,22 @@ class VRPOTrainer(AlgorithmTrainer):
                             runtime.log_rollouts(rollout = rollout)
                             rollout_seat_mask = (
                                 torch.ones_like(rollout["player_ids"], dtype = torch.bool)
-                                if use_opp_pool
+                                if (use_opp_pool or trainable_role != "all")
                                 else None
                             )
                             rollout_behavior_probs = None
+
+                        if trainable_role != "all":
+                            role_mask = (
+                                (rollout["player_ids"] == 0)
+                                if trainable_role == "landlord"
+                                else (rollout["player_ids"] > 0)
+                            )
+                            rollout_seat_mask = (
+                                role_mask
+                                if rollout_seat_mask is None
+                                else (rollout_seat_mask & role_mask)
+                            )
 
                         collect_batch_size = int(rollout["num_steps"].shape[0])
                         rollout_T = int(rollout["player_ids"].shape[1])
@@ -617,6 +659,9 @@ class VRPOTrainer(AlgorithmTrainer):
                                 if (use_pool_iter and pool_cpu_batch is not None and "trainable_seat_mask" in pool_cpu_batch.keys())
                                 else None
                             )
+                            if trainable_role != "all":
+                                role_cpu = (pids_cpu == 0) if trainable_role == "landlord" else (pids_cpu > 0)
+                                sm_cpu = role_cpu if sm_cpu is None else (sm_cpu.to(dtype = torch.bool) & role_cpu)
                             rollout_valid_crit_cpu = _compute_game_valid_counts_cpu(
                                 rollout_num_steps_cpu,
                                 pids_cpu,
@@ -728,6 +773,42 @@ class VRPOTrainer(AlgorithmTrainer):
                             finally:
                                 if callable(clear_critic_vocab):
                                     clear_critic_vocab()
+
+                        roll_anchor_probs: torch.Tensor | None = None
+                        if (not in_critic_warmup) and (kl_anchor_infer_model is not None) and (kl_anchor_agent_base is not None):
+                            refresh_anchor_vocab = getattr(kl_anchor_agent_base, "refresh_action_vocab_cache", None)
+                            clear_anchor_vocab = getattr(kl_anchor_agent_base, "clear_action_vocab_cache", None)
+                            try:
+                                if callable(refresh_anchor_vocab):
+                                    with torch.no_grad(), autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                        refresh_anchor_vocab()
+                                with torch.no_grad():
+                                    a_chunks: list[torch.Tensor] = []
+                                    for start in range(0, collect_batch_size, micro_batch_size):
+                                        end = min(start + micro_batch_size, collect_batch_size)
+                                        if use_tpu_len_buckets_critic and rollout_num_steps_cpu is not None:
+                                            t_chunk = _select_static_bucket_for_len(
+                                                int(rollout_num_steps_cpu[end - 1].item()),
+                                                seq_buckets,
+                                                rollout_T,
+                                            )
+                                            chunk_r = (
+                                                slice_rollout_to_len(rollout[start:end], target_t = t_chunk, horizon = rollout_T)
+                                                if t_chunk < rollout_T
+                                                else (rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end])
+                                            )
+                                        else:
+                                            t_chunk = rollout_T
+                                            chunk_r = rollout[start:end].clone() if (on_tpu and start > 0) else rollout[start:end]
+                                        with autocast_context(runtime.device, amp_dtype = amp_dtype):
+                                            ap_out = kl_anchor_infer_model(rollout = chunk_r).avail_probs.detach().float()
+                                        if t_chunk < rollout_T:
+                                            ap_out = torch.nn.functional.pad(ap_out, (0, 0, 0, rollout_T - t_chunk))
+                                        a_chunks.append(ap_out)
+                                    roll_anchor_probs = torch.cat(a_chunks, dim = 0)
+                            finally:
+                                if callable(clear_anchor_vocab):
+                                    clear_anchor_vocab()
 
                         # Add pure self-play rollouts to replay buffer (avoid mixing frozen opponent seats into replay).
                         if not use_pool_iter:
@@ -930,7 +1011,39 @@ class VRPOTrainer(AlgorithmTrainer):
                                                 mb_agent_output = agent_model(rollout = mb_rollout)
 
                                             mb_avail_probs_new = mb_agent_output.avail_probs.float()
+                                            mb_anchor_probs = None
+                                            if roll_anchor_probs is not None:
+                                                mb_anchor_probs = roll_anchor_probs[mb_idx]
+                                                if mb_anchor_probs.shape[1] > mb_avail_probs_new.shape[1]:
+                                                    mb_anchor_probs = mb_anchor_probs[:, :mb_avail_probs_new.shape[1]].contiguous()
                                             if use_mb_bucket_pol_ep:
+                                                if mb_anchor_probs is not None:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                        mb_seat_mask,
+                                                        batch_adv_mean_t,
+                                                        batch_adv_std_t,
+                                                        mb_valid_total_t,
+                                                        mb_anchor_probs,
+                                                        kl_anchor_coef_t,
+                                                    )
+                                                else:
+                                                    policy_out = policy_post_fwd_fn(
+                                                        mb_rollout,
+                                                        mb_qvalues,
+                                                        mb_avail_probs_new,
+                                                        clip_coef_t,
+                                                        reg_coef_t,
+                                                        mb_seat_mask,
+                                                        batch_adv_mean_t,
+                                                        batch_adv_std_t,
+                                                        mb_valid_total_t,
+                                                    )
+                                            elif mb_anchor_probs is not None:
                                                 policy_out = policy_post_fwd_fn(
                                                     mb_rollout,
                                                     mb_qvalues,
@@ -938,9 +1051,11 @@ class VRPOTrainer(AlgorithmTrainer):
                                                     clip_coef_t,
                                                     reg_coef_t,
                                                     mb_seat_mask,
-                                                    batch_adv_mean_t,
-                                                    batch_adv_std_t,
-                                                    mb_valid_total_t,
+                                                    None if role_balanced_adv else batch_adv_mean_t,
+                                                    None if role_balanced_adv else batch_adv_std_t,
+                                                    None,
+                                                    mb_anchor_probs,
+                                                    kl_anchor_coef_t,
                                                 )
                                             elif mb_seat_mask is not None:
                                                 if not role_balanced_adv:

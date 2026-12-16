@@ -41,10 +41,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from marvel.config import ModelConfig, OptimizerConfig, TrainConfig
-from marvel.device import autocast_context, parse_amp_dtype
+from marvel.device import autocast_context, is_tpu_device, parse_amp_dtype, tpu_eager_mode_context
 from marvel.model import Agent, CentralCritic
+from marvel.model.action_vocab import build_doudizhu_action_vocab
 from marvel.model.checkpointable import save_checkpoint_payload_file
 from marvel.optim.common import apply_learning_rate
+from marvel.policy_controls import DouDiZhuActionAnalyzer
 from marvel.runtime.checkpoints import CheckpointManager, CheckpointState, build_checkpoint_payload_from_state
 from marvel.runtime.distributed import DistributedRuntime
 from marvel.training.losses import _huber_loss_elementwise
@@ -55,9 +57,9 @@ class SearchTeacherShardDataset(Dataset):
     """In-memory ragged-prefix dataset loaded from search-teacher `.pt` shards."""
 
     def __init__(self, shard_dir: Path) -> None:
-        shard_paths = sorted(shard_dir.glob("shard_*.pt"))
+        shard_paths = sorted(shard_dir.glob("shard*.pt"))
         if not shard_paths:
-            raise FileNotFoundError(f"No shard_*.pt files found in {shard_dir}")
+            raise FileNotFoundError(f"No shard*.pt files found in {shard_dir}")
 
         self.shards: list[dict[str, torch.Tensor]] = []
         self.cum_counts: list[int] = [0]
@@ -102,13 +104,16 @@ class SearchTeacherShardDataset(Dataset):
         }
 
 
-def make_collate_fn(*, align: int = 8, pad_token: int = 0):
+def make_collate_fn(*, align: int = 8, pad_token: int = 0, static_seq_len: int = 0):
     def _collate(items: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         B = len(items)
         lengths = torch.stack([it["num_steps"] for it in items]).to(dtype = torch.long)
         max_l = int(lengths.max().item())
-        a = max(1, int(align))
-        T_pad = max(a, ((max_l + a - 1) // a) * a)
+        if int(static_seq_len) > 0:
+            T_pad = max(int(static_seq_len), max_l)
+        else:
+            a = max(1, int(align))
+            T_pad = max(a, ((max_l + a - 1) // a) * a)
         sample_obs = items[0]["obs_tokens"]
         P, L_obs = int(sample_obs.shape[1]), int(sample_obs.shape[2])
         obs_tokens = torch.full((B, T_pad, P, L_obs), fill_value = int(pad_token), dtype = torch.uint8)
@@ -311,20 +316,74 @@ def compute_weighted_search_critic_loss(
     return (row_huber * eff_w).sum() / w_sum, (row_mae * has_q).sum() / has_q.sum().clamp(min = 1.0)
 
 
+def build_vocab_commit_cards_lut(game: Any) -> torch.Tensor:
+    """Build int32 [V] table giving committed cards played for each action-vocab entry (0 for non-commit/PASS)."""
+    vocab_spec = build_doudizhu_action_vocab(game)
+    assert vocab_spec is not None
+    analyzer = DouDiZhuActionAnalyzer(game)
+    toks = vocab_spec.vocab_tokens.detach().cpu().numpy()  # [V, L_act]
+    # Infer commit flag per vocab row: PASS, rocket, solo/pair, straight/sisters/trio_chain, trio/quad+NoKicker.
+    # For safety, use DouDiZhu token semantics directly: non-commit prefixes have kicker-count != NoKicker or missing end.
+    c = toks[:, 1]
+    t3 = toks[:, 3]
+    is_commit = (
+        (c == analyzer.c_solo)
+        | (c == analyzer.c_pair)
+        | (c == analyzer.c_rocket)
+        | (c == analyzer.c_straight)
+        | (c == analyzer.c_sisters)
+        | (c == analyzer.c_trio_chain)
+        | (((c == analyzer.c_trio) | (c == analyzer.c_quad)) & (t3 == analyzer.t_no_kicker))
+    )
+    cards = analyzer.commit_cards_played(toks, is_commit)
+    return torch.from_numpy(cards.astype("int32"))
+
+
+def apply_one_move_win_correction(
+    teacher_probs: torch.Tensor,      # [B, A]
+    avail_action_ids: torch.Tensor,   # [B, A]
+    avail_weights: torch.Tensor,      # [B, A]
+    obs_channels_last: torch.Tensor,  # [B, P, C or C//8]
+    player_id: torch.Tensor,          # [B]
+    vocab_commit_cards: torch.Tensor, # [V] int32 on CPU
+) -> torch.Tensor:
+    """Override teacher_probs on rows where a legal 1-ply commit move empties the acting player's hand."""
+    obs_np = obs_channels_last.detach().cpu().numpy()
+    pids_np = player_id.detach().cpu().numpy()
+    self_cnt = torch.from_numpy(DouDiZhuActionAnalyzer.self_hand_card_counts(obs_np, pids_np)).to(
+        device = teacher_probs.device, dtype = torch.long
+    )
+    aids = avail_action_ids.to(dtype = torch.long).clamp(min = 0, max = vocab_commit_cards.shape[0] - 1)
+    lut_dev = vocab_commit_cards.to(device = teacher_probs.device, dtype = torch.long)
+    commit_cards = lut_dev[aids]
+    win_mask = (avail_weights > 0) & (commit_cards > 0) & (commit_cards == self_cnt.unsqueeze(1))
+    has_win = win_mask.any(dim = -1)
+    if not bool(has_win.any().item()):
+        return teacher_probs
+    win_f = win_mask.to(dtype = teacher_probs.dtype)
+    win_unif = win_f / win_f.sum(dim = -1, keepdim = True).clamp(min = 1.0)
+    return torch.where(has_win.unsqueeze(-1), win_unif, teacher_probs)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description = "4x4090 DDP offline search-teacher distillation trainer.")
+    parser = argparse.ArgumentParser(description = "Offline search-teacher distillation trainer (CUDA DDP / TPU / CPU).")
     parser.add_argument("--dataset-dir", type = Path, required = True)
     parser.add_argument("--init-checkpoint", type = Path, required = True)
     parser.add_argument("--out-dir", type = Path, required = True)
+    parser.add_argument("--device", type = str, default = "auto", help = "'auto', 'cuda', 'tpu', or 'cpu'")
     parser.add_argument("--epochs", type = int, default = 4)
     parser.add_argument("--batch-size", type = int, default = 256, help = "Per-rank micro-batch size")
     parser.add_argument("--grad-accum-steps", type = int, default = 1)
+    parser.add_argument("--static-seq-len", type = int, default = 0, help = "Static padded sequence length (0=dynamic; defaults to 128 on TPU)")
     parser.add_argument("--lr", type = float, default = 2e-4)
     parser.add_argument("--min-lr", type = float, default = 2e-5)
     parser.add_argument("--critic-loss-weight", type = float, default = 1.0)
+    parser.add_argument("--anchor-kl-coef", type = float, default = 0.0, help = "KL(pi_init || pi_student) anchor coefficient to prevent routine-step forgetting")
+    parser.add_argument("--correct-one-move-win", action = "store_true", help = "Override teacher_probs on legal 1-ply winning states")
     parser.add_argument("--huber-delta", type = float, default = 10.0)
     parser.add_argument("--endgame-weight", type = float, default = 2.0)
     parser.add_argument("--bomb-div-weight", type = float, default = 3.0)
+    parser.add_argument("--routine-weight", type = float, default = 1.0)
     parser.add_argument("--amp-dtype", type = str, default = "none")
     parser.add_argument("--muon-cast-dtype", type = str, default = "fp32")
     parser.add_argument("--use-compile", action = "store_true")
@@ -338,18 +397,24 @@ def main() -> None:
     if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
         torch.backends.cuda.matmul.allow_tf32 = True
 
-    dist_rt = DistributedRuntime.from_env("cuda" if torch.cuda.is_available() else "cpu")
+    req_dev = str(args.device or "auto").strip().lower()
+    if req_dev == "auto":
+        req_dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if req_dev.startswith("tpu"):
+        import torch_tpu  # noqa: F401
+    dist_rt = DistributedRuntime.from_env(req_dev)
     device = dist_rt.device
+    on_tpu = is_tpu_device(device)
     set_global_seed(args.seed, offset = dist_rt.rank)
 
     # Load base checkpoint config & weights
-    payload = torch.load(str(args.init_checkpoint), map_location = device, weights_only = False)
+    payload = torch.load(str(args.init_checkpoint), map_location = "cpu", weights_only = False)
     cfg = Agent.resolve_checkpoint_config(payload, cfg = None)
     cfg.device = str(device)
     cfg.action_encoder_mode = "vocab"
     cfg.use_sparse_encoding = False
     cfg.optimizer.muon_cast_dtype = args.muon_cast_dtype
-    cfg.optimizer.fused_adamw = True
+    cfg.optimizer.fused_adamw = (device.type == "cuda")
 
     agent_base = Agent(cfg, enable_value_head = False).to(device)
     agent_base.load_checkpoint_payload(
@@ -358,13 +423,25 @@ def main() -> None:
         eval_mode = False,
         freeze_parameters = False,
     )
+    anchor_wrap: nn.Module | None = None
+    if float(args.anchor_kl_coef) > 0.0:
+        anchor_agent = Agent(cfg, enable_value_head = False).to(device)
+        anchor_agent.load_checkpoint_payload(
+            payload,
+            checkpoint_state_key = "agent_state_dict",
+            eval_mode = True,
+            freeze_parameters = True,
+        )
+        anchor_wrap = LastStepAgentWrapper(anchor_agent).to(device).eval()
+
     critic_base = CentralCritic(cfg, output_mode = "qvalue").to(device)
-    critic_base.load_checkpoint_payload(
-        payload,
-        checkpoint_state_key = "critic_state_dict",
-        eval_mode = False,
-        freeze_parameters = False,
-    )
+    if float(args.critic_loss_weight) > 0.0 and "critic_state_dict" in payload:
+        critic_base.load_checkpoint_payload(
+            payload,
+            checkpoint_state_key = "critic_state_dict",
+            eval_mode = False,
+            freeze_parameters = False,
+        )
     payload = None
 
     agent_opt = agent_base.configure_optimizer(lr = args.lr, optimizer = cfg.optimizer)
@@ -375,6 +452,13 @@ def main() -> None:
     if args.use_compile and device.type == "cuda":
         agent_wrap = torch.compile(agent_wrap, backend = "inductor", dynamic = True)
         critic_wrap = torch.compile(critic_wrap, backend = "inductor", dynamic = True)
+        if anchor_wrap is not None:
+            anchor_wrap = torch.compile(anchor_wrap, backend = "inductor", dynamic = True)
+    elif args.use_compile and on_tpu:
+        agent_wrap = torch.compile(agent_wrap, backend = "tpu", dynamic = False)
+        critic_wrap = torch.compile(critic_wrap, backend = "tpu", dynamic = False)
+        if anchor_wrap is not None:
+            anchor_wrap = torch.compile(anchor_wrap, backend = "tpu", dynamic = False)
     agent_model = dist_rt.wrap_model(agent_wrap, gradient_as_bucket_view = True, broadcast_buffers = False)
     critic_model = dist_rt.wrap_model(critic_wrap, gradient_as_bucket_view = True, broadcast_buffers = False)
 
@@ -384,8 +468,11 @@ def main() -> None:
         if dist_rt.enabled
         else None
     )
+    static_len = int(args.static_seq_len)
+    if static_len <= 0 and on_tpu:
+        static_len = 128
     align = 16 if args.use_compile else 8
-    collate = make_collate_fn(align = align, pad_token = int(cfg.game.PAD_TOKEN))
+    collate = make_collate_fn(align = align, pad_token = int(cfg.game.PAD_TOKEN), static_seq_len = static_len)
     nw = max(0, int(args.num_workers))
     loader = DataLoader(
         dataset,
@@ -396,136 +483,156 @@ def main() -> None:
         pin_memory = (device.type == "cuda"),
         persistent_workers = (nw > 0),
         collate_fn = collate,
-        drop_last = False,
+        drop_last = (on_tpu and len(dataset) >= int(args.batch_size)),
     )
 
     grad_accum = max(1, int(args.grad_accum_steps))
     total_opt_steps = max(1, math.ceil(len(loader) / grad_accum) * int(args.epochs))
     global_opt_step = 0
     stage_weight_lut = torch.tensor(
-        [1.0, float(args.endgame_weight), float(args.bomb_div_weight)],
+        [1.0, float(args.endgame_weight), float(args.bomb_div_weight), float(args.routine_weight)],
         dtype = torch.float32,
         device = device,
     )
+    vocab_commit_cards = build_vocab_commit_cards_lut(cfg.game) if args.correct_one_move_win else None
     amp_dtype = parse_amp_dtype(args.amp_dtype)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    tpu_ctx = tpu_eager_mode_context("defer_and_fuse") if on_tpu else nullcontext()
     epoch_history: list[dict[str, float]] = []
-    for epoch in range(1, int(args.epochs) + 1):
-        if sampler is not None:
-            sampler.set_epoch(epoch)
-        agent_model.train()
-        critic_model.train()
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        t_ep0 = time.perf_counter()
+    with tpu_ctx:
+        for epoch in range(1, int(args.epochs) + 1):
+            if sampler is not None:
+                sampler.set_epoch(epoch)
+            agent_model.train()
+            critic_model.train()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_ep0 = time.perf_counter()
 
-        ep_samples = 0
-        ep_kl_sum = 0.0
-        ep_agree_sum = 0.0
-        ep_qhuber_sum = 0.0
-        ep_qmae_sum = 0.0
-        n_batches = len(loader)
-        agent_opt.zero_grad(set_to_none = True)
-        if args.critic_loss_weight > 0.0:
-            critic_opt.zero_grad(set_to_none = True)
-
-        for b_idx, batch in enumerate(loader):
-            is_last_batch = (b_idx == n_batches - 1)
-            accum_pos = b_idx % grad_accum
-            should_sync = (accum_pos == grad_accum - 1) or is_last_batch
-            # Micro-batches in current accumulation window
-            window_start = b_idx - accum_pos
-            window_len = min(grad_accum, n_batches - window_start)
-            inv_accum = 1.0 / float(max(window_len, 1))
-
-            if accum_pos == 0:
-                progress = min(max(float(global_opt_step) / float(max(total_opt_steps - 1, 1)), 0.0), 1.0)
-                lr_now = args.min_lr + (args.lr - args.min_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
-                apply_learning_rate(agent_opt, lr_now)
-                apply_learning_rate(critic_opt, lr_now)
-
-            nb = (device.type == "cuda")
-            num_steps = batch["num_steps"].to(device, non_blocking = nb)
-            obs_tokens = batch["obs_tokens"].to(device, non_blocking = nb)
-            obs_ch_last = batch["obs_channels_last"].to(device, non_blocking = nb)
-            aids = batch["avail_action_ids"].to(device, non_blocking = nb)
-            avail_w = batch["avail_weights"].to(device, non_blocking = nb)
-            t_probs = batch["teacher_probs"].to(device, non_blocking = nb)
-            t_qvals = batch["teacher_qvalues"].to(device, non_blocking = nb)
-            q_mask = batch["q_valid_mask"].to(device, non_blocking = nb)
-            player_id = batch["player_id"].to(device, non_blocking = nb)
-            stage_id = batch["stage_id"].to(device, non_blocking = nb).clamp(min = 0, max = 2)
-            sample_w = stage_weight_lut[stage_id]
-            bsz = int(num_steps.shape[0])
-
-            with _ddp_sync_context(agent_model, should_sync = should_sync):
-                with autocast_context(device, amp_dtype = amp_dtype):
-                    s_probs = agent_model(num_steps, obs_tokens, obs_ch_last, player_id, aids, avail_w).float()
-                kl_loss, agree = compute_weighted_search_policy_loss(s_probs, t_probs, avail_w, sample_w)
-                (kl_loss * inv_accum).backward()
-
+            ep_samples = 0
+            ep_kl_sum = 0.0
+            ep_agree_sum = 0.0
+            ep_qhuber_sum = 0.0
+            ep_qmae_sum = 0.0
+            n_batches = len(loader)
+            agent_opt.zero_grad(set_to_none = True)
             if args.critic_loss_weight > 0.0:
-                with _ddp_sync_context(critic_model, should_sync = should_sync):
-                    with autocast_context(device, amp_dtype = amp_dtype):
-                        s_q = critic_model(num_steps, obs_tokens, obs_ch_last, player_id, aids, avail_w).float()
-                    q_huber, q_mae = compute_weighted_search_critic_loss(
-                        s_q,
-                        t_qvals,
-                        q_mask,
-                        sample_w,
-                        huber_delta = args.huber_delta,
+                critic_opt.zero_grad(set_to_none = True)
+
+            for b_idx, batch in enumerate(loader):
+                is_last_batch = (b_idx == n_batches - 1)
+                accum_pos = b_idx % grad_accum
+                should_sync = (accum_pos == grad_accum - 1) or is_last_batch
+                window_start = b_idx - accum_pos
+                window_len = min(grad_accum, n_batches - window_start)
+                inv_accum = 1.0 / float(max(window_len, 1))
+
+                if accum_pos == 0:
+                    progress = min(max(float(global_opt_step) / float(max(total_opt_steps - 1, 1)), 0.0), 1.0)
+                    lr_now = args.min_lr + (args.lr - args.min_lr) * 0.5 * (1.0 + math.cos(math.pi * progress))
+                    apply_learning_rate(agent_opt, lr_now)
+                    apply_learning_rate(critic_opt, lr_now)
+
+                nb = (device.type == "cuda")
+                num_steps = batch["num_steps"].to(device, non_blocking = nb)
+                obs_tokens = batch["obs_tokens"].to(device, non_blocking = nb)
+                obs_ch_last = batch["obs_channels_last"].to(device, non_blocking = nb)
+                aids = batch["avail_action_ids"].to(device, non_blocking = nb)
+                avail_w = batch["avail_weights"].to(device, non_blocking = nb)
+                t_probs_cpu = batch["teacher_probs"]
+                if vocab_commit_cards is not None:
+                    t_probs_cpu = apply_one_move_win_correction(
+                        t_probs_cpu,
+                        batch["avail_action_ids"],
+                        batch["avail_weights"],
+                        batch["obs_channels_last"],
+                        batch["player_id"],
+                        vocab_commit_cards,
                     )
-                    (q_huber * (float(args.critic_loss_weight) * inv_accum)).backward()
-            else:
-                q_huber = torch.zeros((), device = device)
-                q_mae = torch.zeros((), device = device)
+                t_probs = t_probs_cpu.to(device, non_blocking = nb)
+                t_qvals = batch["teacher_qvalues"].to(device, non_blocking = nb)
+                q_mask = batch["q_valid_mask"].to(device, non_blocking = nb)
+                player_id = batch["player_id"].to(device, non_blocking = nb)
+                stage_id = batch["stage_id"].to(device, non_blocking = nb).clamp(min = 0, max = 3)
+                sample_w = stage_weight_lut[stage_id]
+                bsz = int(num_steps.shape[0])
 
-            if should_sync:
-                nn.utils.clip_grad_norm_(agent_base.parameters(), cfg.optimizer.grad_max_norm)
-                agent_opt.step()
-                agent_opt.zero_grad(set_to_none = True)
+                with _ddp_sync_context(agent_model, should_sync = should_sync):
+                    with autocast_context(device, amp_dtype = amp_dtype):
+                        s_probs = agent_model(num_steps, obs_tokens, obs_ch_last, player_id, aids, avail_w).float()
+                    kl_loss, agree = compute_weighted_search_policy_loss(s_probs, t_probs, avail_w, sample_w)
+                    total_pol_loss = kl_loss
+                    if anchor_wrap is not None and float(args.anchor_kl_coef) > 0.0:
+                        with torch.no_grad(), autocast_context(device, amp_dtype = amp_dtype):
+                            a_probs = anchor_wrap(num_steps, obs_tokens, obs_ch_last, player_id, aids, avail_w).float()
+                        anc_kl, _ = compute_weighted_search_policy_loss(
+                            s_probs, a_probs, avail_w, torch.ones_like(sample_w)
+                        )
+                        total_pol_loss = total_pol_loss + float(args.anchor_kl_coef) * anc_kl
+                    (total_pol_loss * inv_accum).backward()
+
                 if args.critic_loss_weight > 0.0:
-                    nn.utils.clip_grad_norm_(critic_base.parameters(), cfg.optimizer.grad_max_norm)
-                    critic_opt.step()
-                    critic_opt.zero_grad(set_to_none = True)
-                global_opt_step += 1
+                    with _ddp_sync_context(critic_model, should_sync = should_sync):
+                        with autocast_context(device, amp_dtype = amp_dtype):
+                            s_q = critic_model(num_steps, obs_tokens, obs_ch_last, player_id, aids, avail_w).float()
+                        q_huber, q_mae = compute_weighted_search_critic_loss(
+                            s_q,
+                            t_qvals,
+                            q_mask,
+                            sample_w,
+                            huber_delta = args.huber_delta,
+                        )
+                        (q_huber * (float(args.critic_loss_weight) * inv_accum)).backward()
+                else:
+                    q_huber = torch.zeros((), device = device)
+                    q_mae = torch.zeros((), device = device)
 
-            ep_samples += bsz
-            ep_kl_sum += float(kl_loss.detach().item()) * bsz
-            ep_agree_sum += float(agree.detach().item()) * bsz
-            ep_qhuber_sum += float(q_huber.detach().item()) * bsz
-            ep_qmae_sum += float(q_mae.detach().item()) * bsz
+                if should_sync:
+                    nn.utils.clip_grad_norm_(agent_base.parameters(), cfg.optimizer.grad_max_norm)
+                    agent_opt.step()
+                    agent_opt.zero_grad(set_to_none = True)
+                    if args.critic_loss_weight > 0.0:
+                        nn.utils.clip_grad_norm_(critic_base.parameters(), cfg.optimizer.grad_max_norm)
+                        critic_opt.step()
+                        critic_opt.zero_grad(set_to_none = True)
+                    global_opt_step += 1
 
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        dist_rt.barrier()
-        ep_sec = time.perf_counter() - t_ep0
-        tot_samples = float(dist_rt.reduce_sum(ep_samples) or ep_samples)
-        kl_avg = float(dist_rt.reduce_sum(ep_kl_sum) or ep_kl_sum) / max(tot_samples, 1.0)
-        agree_avg = float(dist_rt.reduce_sum(ep_agree_sum) or ep_agree_sum) / max(tot_samples, 1.0)
-        qhuber_avg = float(dist_rt.reduce_sum(ep_qhuber_sum) or ep_qhuber_sum) / max(tot_samples, 1.0)
-        qmae_avg = float(dist_rt.reduce_sum(ep_qmae_sum) or ep_qmae_sum) / max(tot_samples, 1.0)
-        sps = tot_samples / max(ep_sec, 1e-9)
+                ep_samples += bsz
+                ep_kl_sum += float(kl_loss.detach().item()) * bsz
+                ep_agree_sum += float(agree.detach().item()) * bsz
+                ep_qhuber_sum += float(q_huber.detach().item()) * bsz
+                ep_qmae_sum += float(q_mae.detach().item()) * bsz
 
-        rec = {
-            "epoch": epoch,
-            "samples": int(tot_samples),
-            "elapsed_sec": round(ep_sec, 4),
-            "samples_per_sec": round(sps, 2),
-            "policy_kl": round(kl_avg, 6),
-            "top1_agree": round(agree_avg, 5),
-            "critic_huber": round(qhuber_avg, 6),
-            "critic_mae": round(qmae_avg, 6),
-        }
-        epoch_history.append(rec)
-        if dist_rt.is_primary:
-            print(
-                f"[SearchDistill ep={epoch}/{args.epochs}] {sps:.1f} samples/s ({ep_sec:.2f}s) | "
-                f"kl={kl_avg:.4f} top1={agree_avg:.4f} q_huber={qhuber_avg:.4f} q_mae={qmae_avg:.4f}",
-                flush = True,
-            )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            dist_rt.barrier()
+            ep_sec = time.perf_counter() - t_ep0
+            tot_samples = float(dist_rt.reduce_sum(ep_samples) or ep_samples)
+            kl_avg = float(dist_rt.reduce_sum(ep_kl_sum) or ep_kl_sum) / max(tot_samples, 1.0)
+            agree_avg = float(dist_rt.reduce_sum(ep_agree_sum) or ep_agree_sum) / max(tot_samples, 1.0)
+            qhuber_avg = float(dist_rt.reduce_sum(ep_qhuber_sum) or ep_qhuber_sum) / max(tot_samples, 1.0)
+            qmae_avg = float(dist_rt.reduce_sum(ep_qmae_sum) or ep_qmae_sum) / max(tot_samples, 1.0)
+            sps = tot_samples / max(ep_sec, 1e-9)
+
+            rec = {
+                "epoch": epoch,
+                "samples": int(tot_samples),
+                "elapsed_sec": round(ep_sec, 4),
+                "samples_per_sec": round(sps, 2),
+                "policy_kl": round(kl_avg, 6),
+                "top1_agree": round(agree_avg, 5),
+                "critic_huber": round(qhuber_avg, 6),
+                "critic_mae": round(qmae_avg, 6),
+            }
+            epoch_history.append(rec)
+            if dist_rt.is_primary:
+                print(
+                    f"[SearchDistill ep={epoch}/{args.epochs}] {sps:.1f} samples/s ({ep_sec:.2f}s) | "
+                    f"kl={kl_avg:.4f} top1={agree_avg:.4f} q_huber={qhuber_avg:.4f} q_mae={qmae_avg:.4f}",
+                    flush = True,
+                )
 
     peak_vram_mib = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)
