@@ -19,3 +19,5 @@ wandb/
 *.pth
 *.pkl
 *.onnx
+*.gguf
+cpp_inference/build/
