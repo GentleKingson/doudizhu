@@ -302,14 +302,15 @@ class TransformerAttention(nn.Module):
                 attn_output = torch.matmul(attn_weights, value_states)
             else:
                 # Explicit matmul attention avoids masked SDPA fallback overhead on TPU.
-                scores = torch.matmul(query_states, key_states.transpose(-2, -1)).float() * self.scaling
+                # Keep QK^T in native input dtype (bf16 under autocast) with fp32 softmax for full stability.
+                scores = torch.matmul(query_states, key_states.transpose(-2, -1)) * self.scaling
                 if causal_mask is not None:
                     invalid = causal_mask if causal_mask.dtype == torch.bool else (causal_mask < -1e4)
                     scores = scores.masked_fill(invalid, -1e9)
-                    attn_weights = torch.softmax(scores, dim = -1)
+                    attn_weights = torch.softmax(scores, dim = -1, dtype = torch.float32)
                     attn_weights = attn_weights.masked_fill(invalid, 0.0).to(dtype = value_states.dtype)
                 else:
-                    attn_weights = torch.softmax(scores, dim = -1).to(dtype = value_states.dtype)
+                    attn_weights = torch.softmax(scores, dim = -1, dtype = torch.float32).to(dtype = value_states.dtype)
                 attn_output = torch.matmul(attn_weights, value_states)
         else:
             if causal_mask is not None and causal_mask.dtype == torch.bool and causal_mask.shape[0] == 1:

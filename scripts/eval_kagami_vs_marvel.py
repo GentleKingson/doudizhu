@@ -31,12 +31,13 @@ from zlib import crc32
 import numpy as np
 import torch
 
-from kagami.connectors.marvel import MarvelModel
+from kagami.connectors.marvel import DualRoleMarvelModel, MarvelModel
 from kagami.connectors.yomi import YomiBeliefModel
 from kagami.core.common import softmax_policy_probs
 from kagami.games import DoudizhuInferenceEngine, DoudizhuInferenceEngineConfig
 from kagami.search.critic_value_estimator import CriticActionValueEstimator
 from kagami.search.endgame_solver import EndgameExactSearchEngine
+from kagami.search.particle_reweight import reweight_particles_batch
 from kagami.search.pending_policy import PendingPolicyEval, PendingPolicyQueryService
 from kagami.search.rollout_value_estimator import RolloutActionValueEstimator
 from kagami.search.routines import default_local_search_floor
@@ -233,6 +234,10 @@ class SingleProcessKagamiSearcher:
         landlord_endgame_cards_thresh: int | None = None,
         landlord_endgame_beta: float | None = None,
         max_wall_ms: float = 0.0,
+        landlord_checkpoint: str | Path | None = None,
+        peasant_checkpoint: str | Path | None = None,
+        particle_likelihood_temp: float = 0.0,
+        particle_likelihood_steps: int = 4,
     ) -> None:
         self.game = game
         self.device = device
@@ -256,6 +261,8 @@ class SingleProcessKagamiSearcher:
         )
         self.landlord_endgame_beta = None if landlord_endgame_beta is None else float(landlord_endgame_beta)
         self.max_wall_ms = max(0.0, float(max_wall_ms))
+        self.particle_likelihood_temp = float(particle_likelihood_temp)
+        self.particle_likelihood_steps = max(0, int(particle_likelihood_steps))
         self._action_analyzer = DouDiZhuActionAnalyzer(game)
         self.max_actions = int(max_actions)
         self.top_p = float(top_p)
@@ -319,13 +326,25 @@ class SingleProcessKagamiSearcher:
             self._legacy_engine = engine
             return
 
-        # Shared models for EXP011 routes + critic-1step
-        self._policy_model = MarvelModel(
-            checkpoint = str(policy_checkpoint),
-            device = device,
-            amp_dtype = self.search_amp_dtype,
-            policy_controls = PolicyControlConfig(force_one_move_win = True) if self.force_one_move_win else None,
-        )
+        # Shared models for EXP011 routes + critic-1step (supports Dual-Role Landlord/Peasant routing)
+        ll_ckpt = Path(landlord_checkpoint).resolve() if landlord_checkpoint is not None else Path(policy_checkpoint).resolve()
+        pe_ckpt = Path(peasant_checkpoint).resolve() if peasant_checkpoint is not None else Path(policy_checkpoint).resolve()
+        pc_ctrl = PolicyControlConfig(force_one_move_win = True) if self.force_one_move_win else None
+        if ll_ckpt != pe_ckpt:
+            self._policy_model = DualRoleMarvelModel(
+                landlord_checkpoint = str(ll_ckpt),
+                peasant_checkpoint = str(pe_ckpt),
+                device = device,
+                amp_dtype = self.search_amp_dtype,
+                policy_controls = pc_ctrl,
+            )
+        else:
+            self._policy_model = MarvelModel(
+                checkpoint = str(ll_ckpt),
+                device = device,
+                amp_dtype = self.search_amp_dtype,
+                policy_controls = pc_ctrl,
+            )
         self._belief_model = YomiBeliefModel.load_from_checkpoint(
             checkpoint = str(belief_checkpoint),
             device = device,
@@ -662,6 +681,21 @@ class SingleProcessKagamiSearcher:
                     belief_histories_by_idx[orig_i] = [str(s.history_str) for s in sampled_rows[loc_i]]
                     yomi_ms_by_idx[orig_i] = y_ms_each
 
+        # Optional Step 2b: Bayesian history-likelihood particle reweighting (zero training)
+        particle_weights_by_idx: list[np.ndarray | None] = [None] * n
+        if self.particle_likelihood_temp > 0.0 and self.particle_likelihood_steps > 0 and active_indices:
+            assert self._policy_model is not None
+            rw_list = reweight_particles_batch(
+                game = self.game,
+                policy_model = self._policy_model,
+                belief_histories_batch = [belief_histories_by_idx[i] for i in active_indices],
+                root_player_ids = [pending_evals_and_pids[i][1] for i in active_indices],
+                likelihood_temp = self.particle_likelihood_temp,
+                max_history_steps = self.particle_likelihood_steps,
+            )
+            for idx, w_arr in zip(active_indices, rw_list):
+                particle_weights_by_idx[idx] = w_arr
+
         # Step 3: Route-specific search execution — cross-infoset batched for Route 3 (endgame) & Route 2 (lookahead)
         eg_indices: list[int] = []
         la_indices: list[int] = []
@@ -705,6 +739,7 @@ class SingleProcessKagamiSearcher:
                         root_player_id = pending_evals_and_pids[i][1],
                         belief_histories = belief_histories_by_idx[i],
                         seed = self._item_seed(str(infoset_strs[i]), str(pending_actions[i])),
+                        particle_weights = particle_weights_by_idx[i],
                     )
                     for i in eg_indices
                 ]
@@ -723,6 +758,7 @@ class SingleProcessKagamiSearcher:
                             root_player_ids = [pending_evals_and_pids[i][1] for i in sub_idx],
                             belief_histories_batch = [belief_histories_by_idx[i] for i in sub_idx],
                             seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in sub_idx],
+                            particle_weights_batch = [particle_weights_by_idx[i] for i in sub_idx],
                         )
                         for idx_i, r_i in zip(sub_idx, sub_res, strict = False):
                             eg_res_map[idx_i] = r_i
@@ -735,6 +771,7 @@ class SingleProcessKagamiSearcher:
                         root_player_ids = [pending_evals_and_pids[i][1] for i in eg_indices],
                         belief_histories_batch = [belief_histories_by_idx[i] for i in eg_indices],
                         seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in eg_indices],
+                        particle_weights_batch = [particle_weights_by_idx[i] for i in eg_indices],
                     )
             eg_ms_each = ((time.perf_counter() - t_eg0) * 1000.0) / float(len(eg_indices))
             for orig_i, eg_res in zip(eg_indices, eg_res_list, strict = False):
@@ -765,6 +802,7 @@ class SingleProcessKagamiSearcher:
                         root_player_id = pending_evals_and_pids[i][1],
                         belief_histories = belief_histories_by_idx[i],
                         seed = self._item_seed(str(infoset_strs[i]), str(pending_actions[i])),
+                        particle_weights = particle_weights_by_idx[i],
                     )
                     for i in la_indices
                 ]
@@ -776,6 +814,7 @@ class SingleProcessKagamiSearcher:
                     root_player_ids = [pending_evals_and_pids[i][1] for i in la_indices],
                     belief_histories_batch = [belief_histories_by_idx[i] for i in la_indices],
                     seeds = [self._item_seed(str(infoset_strs[i]), str(pending_actions[i])) for i in la_indices],
+                    particle_weights_batch = [particle_weights_by_idx[i] for i in la_indices],
                 )
             la_ms_each = ((time.perf_counter() - t_la0) * 1000.0) / float(len(la_indices))
             for orig_i, la_res in zip(la_indices, la_res_list, strict = False):
@@ -1374,6 +1413,11 @@ def evaluate_kagami_vs_marvel(
     landlord_endgame_cards_thresh: int | None = None,
     landlord_endgame_beta: float | None = None,
     max_wall_ms: float = 0.0,
+    landlord_checkpoint: str | Path | None = None,
+    peasant_checkpoint: str | Path | None = None,
+    opponent_peasant_checkpoint: str | Path | None = None,
+    particle_likelihood_temp: float = 0.0,
+    particle_likelihood_steps: int = 4,
 ) -> KagamiEvalResult:
     if persona is not None:
         win_reward_weight = resolve_search_persona_win_weight(persona)
@@ -1432,7 +1476,10 @@ def evaluate_kagami_vs_marvel(
 
     try:
         pol_ckpt = Path(policy_checkpoint).resolve()
+        ll_pol_ckpt = Path(landlord_checkpoint).resolve() if landlord_checkpoint is not None else pol_ckpt
+        pe_pol_ckpt = Path(peasant_checkpoint).resolve() if peasant_checkpoint is not None else pol_ckpt
         opp_ckpt = Path(opponent_checkpoint).resolve() if opponent_checkpoint is not None else pol_ckpt
+        opp_pe_ckpt = Path(opponent_peasant_checkpoint).resolve() if opponent_peasant_checkpoint is not None else opp_ckpt
 
         if use_multiprocess:
             base_chunk = int(num_deals) // workers
@@ -1541,8 +1588,8 @@ def evaluate_kagami_vs_marvel(
             worker_devices = [str(dev)]
 
             base_policy = MarvelCheckpointPolicy(
-                name = f"marvel_direct({pol_ckpt.name})",
-                checkpoint = pol_ckpt,
+                name = f"marvel_direct({ll_pol_ckpt.name})",
+                checkpoint = ll_pol_ckpt,
                 device = dev,
                 action_temp = 0.0,
                 amp_dtype = "none",
@@ -1550,7 +1597,21 @@ def evaluate_kagami_vs_marvel(
                 tpu_matmul_precision = "high",
                 policy_controls = PolicyControlConfig(force_one_move_win = True) if force_one_move_win else None,
             )
-            if opp_ckpt == pol_ckpt and not force_one_move_win:
+            pe_base_policy = (
+                base_policy
+                if pe_pol_ckpt == ll_pol_ckpt
+                else MarvelCheckpointPolicy(
+                    name = f"marvel_direct_pe({pe_pol_ckpt.name})",
+                    checkpoint = pe_pol_ckpt,
+                    device = dev,
+                    action_temp = 0.0,
+                    amp_dtype = "none",
+                    use_compile = eff_compile,
+                    tpu_matmul_precision = "high",
+                    policy_controls = PolicyControlConfig(force_one_move_win = True) if force_one_move_win else None,
+                )
+            )
+            if opp_ckpt == ll_pol_ckpt and not force_one_move_win:
                 opp_policy = base_policy
             else:
                 opp_policy = MarvelCheckpointPolicy(
@@ -1562,6 +1623,19 @@ def evaluate_kagami_vs_marvel(
                     use_compile = eff_compile,
                     tpu_matmul_precision = "high",
                 )
+            opp_pe_policy = (
+                opp_policy
+                if opp_pe_ckpt == opp_ckpt
+                else MarvelCheckpointPolicy(
+                    name = f"marvel_direct_pe({opp_pe_ckpt.name})",
+                    checkpoint = opp_pe_ckpt,
+                    device = dev,
+                    action_temp = 0.0,
+                    amp_dtype = "none",
+                    use_compile = eff_compile,
+                    tpu_matmul_precision = "high",
+                )
+            )
             searcher = SingleProcessKagamiSearcher(
                 game = game,
                 policy_checkpoint = pol_ckpt,
@@ -1599,13 +1673,17 @@ def evaluate_kagami_vs_marvel(
                 landlord_endgame_cards_thresh = landlord_endgame_cards_thresh,
                 landlord_endgame_beta = landlord_endgame_beta,
                 max_wall_ms = max_wall_ms,
+                landlord_checkpoint = ll_pol_ckpt,
+                peasant_checkpoint = pe_pol_ckpt,
+                particle_likelihood_temp = particle_likelihood_temp,
+                particle_likelihood_steps = particle_likelihood_steps,
             )
 
             # Pass A: Search = Landlord, Opponent = Peasants
             ll_wins, ll_scores, ll_bombs, stats_a = _play_paired_pass(
                 game = game,
                 search_base_policy = base_policy,
-                opponent_policy = opp_policy,
+                opponent_policy = opp_pe_policy,
                 searcher = searcher,
                 search_is_landlord = True,
                 num_deals = num_deals,
@@ -1626,7 +1704,7 @@ def evaluate_kagami_vs_marvel(
             rem_lat = max(0, int(measure_single_latency) - len(stats_a["single_ms_samples"]))
             opp_ll_wins, opp_ll_scores, pe_bombs, stats_b = _play_paired_pass(
                 game = game,
-                search_base_policy = base_policy,
+                search_base_policy = pe_base_policy,
                 opponent_policy = opp_policy,
                 searcher = searcher,
                 search_is_landlord = False,
@@ -1871,6 +1949,11 @@ def main() -> None:
     parser.add_argument("--landlord-endgame-cards-thresh", type = int, default = None)
     parser.add_argument("--landlord-endgame-beta", type = float, default = None)
     parser.add_argument("--max-wall-ms", type = float, default = 0.0)
+    parser.add_argument("--landlord-checkpoint", type = Path, default = None)
+    parser.add_argument("--peasant-checkpoint", type = Path, default = None)
+    parser.add_argument("--opponent-peasant-checkpoint", type = Path, default = None)
+    parser.add_argument("--particle-likelihood-temp", type = float, default = 0.0)
+    parser.add_argument("--particle-likelihood-steps", type = int, default = 4)
     parser.add_argument("--output-json", type = Path, default = None)
     args = parser.parse_args()
 
@@ -1923,6 +2006,11 @@ def main() -> None:
         landlord_endgame_cards_thresh = args.landlord_endgame_cards_thresh,
         landlord_endgame_beta = args.landlord_endgame_beta,
         max_wall_ms = args.max_wall_ms,
+        landlord_checkpoint = args.landlord_checkpoint,
+        peasant_checkpoint = args.peasant_checkpoint,
+        opponent_peasant_checkpoint = args.opponent_peasant_checkpoint,
+        particle_likelihood_temp = args.particle_likelihood_temp,
+        particle_likelihood_steps = args.particle_likelihood_steps,
     )
     print(format_result(res), flush = True)
     if args.output_json is not None:

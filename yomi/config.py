@@ -56,7 +56,7 @@ class TrainConfig:
     max_checkpoints_to_keep: int = 0
     validation_interval: int = 100
     validation_chunks: int = 1
-    param_stats_interval: int = 1
+    param_stats_interval: int = 50
     rollout_batch_size: int = 128
     collect_interval: int | None = None
     collect_warmup_steps: int | None = None
@@ -77,6 +77,19 @@ class TrainConfig:
     amp_dtype: str = "none"
     cuda_micro_batch_size: int = 512
     cuda_dynamic_seq_slice: bool = True
+    tpu_micro_batch_size: int = 512
+    tpu_short_micro_batch_size: int = 0
+    tpu_short_obs_threshold: int = 64
+    tpu_bucket_micro_batches: str = ""
+    tpu_obs_buckets: tuple[int, ...] = (32, 64, 96, 177)
+    tpu_compile_train_step: bool = True
+    tpu_prefetch_batches: bool = True
+    tpu_metric_sync_interval: int = 10
+    compact_root_storage: bool = True
+    validate_supervision: bool = False
+    streaming_refresh_roots: int = 0
+    streaming_epochs_per_refresh: int = 2
+    streaming_grad_accum_steps: int = 4
     ddp_gradient_as_bucket_view: bool = True
     ddp_broadcast_buffers: bool = False
 

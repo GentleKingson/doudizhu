@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from marvel.device import is_tpu_device, parse_amp_dtype
 from marvel.model.base import BaseMarvelModule, ResGatedMLP, _dynamo_disable
 from marvel.model.cache import DynamicCache
@@ -171,6 +172,27 @@ class BeliefDecoderConcat(nn.Module):
             self.reward_to_go_head = None
             self.register_parameter("reward_to_go_query", None)
         self.segment_embed = nn.Embedding(3, hidden_size)
+        # Y14: Exact 46-entry static candidate vocabulary factorization for DouDiZhu
+        # (all valid belief triples are {encode_player(0..2), encode_rank(0..14), hold_token=90}, plus PAD).
+        self._use_doudizhu_cand_vocab = (
+            str(getattr(game, "GAME_IDENTIFIER", "")).lower() == "doudizhu"
+            and self.num_tokens == 91
+            and self.max_belief_tokens == 3
+            and self.pad_token_id == 0
+        )
+        if self._use_doudizhu_cand_vocab:
+            vocab_rows = [[0, 0, 0]]
+            for p_tok in (2, 3, 4):
+                for r_tok in range(13, 28):
+                    vocab_rows.append([p_tok, r_tok, 90])
+            self.register_buffer(
+                "_cand_vocab_tokens",
+                torch.tensor(vocab_rows, dtype = torch.int32),
+                persistent = False,
+            )
+            valid_mask = torch.ones((len(vocab_rows), 1), dtype = torch.float32)
+            valid_mask[0, 0] = 0.0
+            self.register_buffer("_cand_vocab_valid_mask", valid_mask, persistent = False)
 
     def _group_params_for_wd(
         self,
@@ -266,7 +288,8 @@ class BeliefDecoderConcat(nn.Module):
     def _pool_rows(self, embed: nn.Embedding, tokens: torch.Tensor) -> torch.Tensor:
         if tokens.ndim != 3:
             raise RuntimeError(f"tokens must be [B, R, T], got {tuple(tokens.shape)}")
-        rows = embed(tokens.to(dtype = torch.long))
+        idx_dtype = torch.int32 if is_tpu_device(tokens.device) else torch.long
+        rows = embed(tokens.to(dtype = idx_dtype))
         non_pad = (tokens != self.pad_token_id).unsqueeze(-1)
         denom = torch.clamp(non_pad.sum(dim = 2), min = 1)
         pooled = (rows * non_pad.to(dtype = rows.dtype)).sum(dim = 2) / denom.to(dtype = rows.dtype)
@@ -338,12 +361,36 @@ class BeliefDecoderConcat(nn.Module):
             )
 
         batch_size, rows, num_candidates, row_width = candidate_tokens.shape
+        if self._use_doudizhu_cand_vocab:
+            # Y14: Exact 46-row candidate vocab factorization (824x fewer belief_out_mlp rows & zero 4D HBM tensor).
+            # Valid DouDiZhu belief triples are strictly (p in {2,3,4}, r in {13..27}, 90) -> id in 1..45; invalid -> 0.
+            valid_bool = candidate_valid.to(dtype = torch.bool)
+            idx_dtype = torch.int32 if is_tpu_device(belief_hidden.device) else torch.long
+            cand_tok_vocab = self._cand_vocab_tokens.to(dtype = idx_dtype)
+            cand_embeds = self.belief_out_embed(cand_tok_vocab).sum(dim = -2)  # [46, H]
+            v_mask = self._cand_vocab_valid_mask.to(dtype = cand_embeds.dtype)
+            cand_hidden = self.belief_out_mlp(cand_embeds * v_mask) * v_mask  # [46, H]
+            # candidate_logit_head is Linear(H, 1): head(belief_hidden * cand_hidden) == belief_hidden @ (cand_hidden * w)^T + b
+            w = self.candidate_logit_head.weight.to(dtype = cand_hidden.dtype)
+            b = self.candidate_logit_head.bias.to(dtype = cand_hidden.dtype) if self.candidate_logit_head.bias is not None else None
+            cand_proj = (cand_hidden * w).to(dtype = belief_hidden.dtype)  # [46, H]
+            b_cast = b.to(dtype = belief_hidden.dtype) if b is not None else None
+            all_logits = F.linear(belief_hidden, cand_proj, b_cast)  # [B, S, 46]
+            tok0 = candidate_tokens[..., 0].to(dtype = idx_dtype)
+            tok1 = candidate_tokens[..., 1].to(dtype = idx_dtype)
+            cand_ids = (tok0 - 2) * 15 + (tok1 - 13) + 1
+            cand_ids = torch.where(valid_bool, cand_ids.clamp(min = 1, max = 45), torch.zeros_like(cand_ids))
+            logits = all_logits.gather(dim = -1, index = cand_ids.to(dtype = torch.long))
+            min_value = torch.finfo(logits.dtype).min
+            return logits.masked_fill(~valid_bool, min_value)
+
         flat_tokens = candidate_tokens.reshape(batch_size * rows, num_candidates, row_width)
         flat_mask = candidate_valid.to(dtype = torch.bool).reshape(batch_size * rows, num_candidates)
         if is_tpu_device(belief_hidden.device) or num_candidates <= 4:
             # Dense static-shape candidate encoding avoids .nonzero() graph breaks on TPU
             # (DouDiZhu has MAX_BELIEF_CANDIDATES=2, making dense both faster and static-shape).
-            token_embeds = self.belief_out_embed(flat_tokens.to(dtype = torch.long)).sum(dim = -2)
+            idx_dtype = torch.int32 if is_tpu_device(belief_hidden.device) else torch.long
+            token_embeds = self.belief_out_embed(flat_tokens.to(dtype = idx_dtype)).sum(dim = -2)
             token_embeds = token_embeds * flat_mask.unsqueeze(-1).to(dtype = token_embeds.dtype)
             encoded_flat = self.belief_out_mlp(
                 token_embeds.reshape(batch_size * rows * num_candidates, token_embeds.shape[-1])
@@ -440,12 +487,13 @@ class BeliefDecoderConcat(nn.Module):
         decoder_belief_rows_len = decoder_belief_rows.shape[1]
         full_rows = torch.cat([obs_rows, state_row, decoder_belief_rows], dim = 1)
 
-        seg_obs = torch.zeros((batch_size, obs_rows_len), dtype = torch.long, device = full_rows.device)
-        seg_state = torch.ones((batch_size, 1), dtype = torch.long, device = full_rows.device)
+        idx_dtype = torch.int32 if is_tpu_device(full_rows.device) else torch.long
+        seg_obs = torch.zeros((batch_size, obs_rows_len), dtype = idx_dtype, device = full_rows.device)
+        seg_state = torch.ones((batch_size, 1), dtype = idx_dtype, device = full_rows.device)
         seg_belief = torch.full(
             (batch_size, decoder_belief_rows_len),
             2,
-            dtype = torch.long,
+            dtype = idx_dtype,
             device = full_rows.device,
         )
         segment_ids = torch.cat([seg_obs, seg_state, seg_belief], dim = 1)
@@ -453,21 +501,21 @@ class BeliefDecoderConcat(nn.Module):
 
         attn_mask = torch.cat(
             [
-                obs_prefix_mask.to(dtype = torch.long),
-                torch.ones((batch_size, 1), dtype = torch.long, device = full_rows.device),
-                torch.ones((batch_size, decoder_belief_rows_len), dtype = torch.long, device = full_rows.device),
+                obs_prefix_mask.to(dtype = idx_dtype),
+                torch.ones((batch_size, 1), dtype = idx_dtype, device = full_rows.device),
+                torch.ones((batch_size, decoder_belief_rows_len), dtype = idx_dtype, device = full_rows.device),
             ],
             dim = 1,
         )
 
         position_ids = None
         if obs_pos_offset is not None and int(obs_pos_offset) > obs_rows_len:
-            obs_pos = torch.arange(obs_rows_len, dtype = torch.long, device = full_rows.device)
+            obs_pos = torch.arange(obs_rows_len, dtype = idx_dtype, device = full_rows.device)
             tail_len = 1 + decoder_belief_rows_len
             tail_pos = torch.arange(
                 int(obs_pos_offset),
                 int(obs_pos_offset) + tail_len,
-                dtype = torch.long,
+                dtype = idx_dtype,
                 device = full_rows.device,
             )
             position_ids = torch.cat([obs_pos, tail_pos], dim = 0).unsqueeze(0).expand(batch_size, -1)

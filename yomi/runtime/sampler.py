@@ -20,11 +20,15 @@ class CompletedEpisodeRootCollector:
         policy: torch.nn.Module,
         game: Any,
         pad_token: int,
+        compact_storage: bool = True,
+        validate_supervision: bool = True,
     ) -> None:
         self.sampler = sampler
         self.policy = policy
         self.game = game
         self.pad_token = int(pad_token)
+        self.compact_storage = bool(compact_storage)
+        self.validate_supervision = bool(validate_supervision)
 
         self.device = torch.device(getattr(sampler, "buffer_device", sampler.device))
         self.target = int(sampler.rollout_batch_size)
@@ -39,11 +43,38 @@ class CompletedEpisodeRootCollector:
         self.max_obs_tokens = int(game.MAX_OBSERVATION_TOKENS)
         self.num_channels = int(game.NUM_CHANNELS)
 
+        num_tokens = int(getattr(game, "NUM_TOKENS", getattr(game, "VOCAB_SIZE", 256)) or 256)
+        if self.compact_storage:
+            self._token_dtype = (
+                torch.uint8 if (0 <= self.pad_token <= 255 and num_tokens <= 256) else torch.int16
+            )
+            self._mask_dtype = torch.uint8
+            self._target_idx_dtype = torch.int8 if self.max_candidates <= 127 else torch.int16
+            self._length_dtype = torch.int16
+            self._player_dtype = torch.int8
+        else:
+            self._token_dtype = torch.long
+            self._mask_dtype = torch.long
+            self._target_idx_dtype = torch.long
+            self._length_dtype = torch.long
+            self._player_dtype = torch.long
+
         self.env_indices = torch.arange(self.target, dtype = torch.long, device = self.device)
         self.time_indices = torch.arange(self.max_horizon, dtype = torch.long, device = self.device).unsqueeze(0)
 
         self._pending_roots: list[list[tuple[TensorDict, int]]] = [[] for _ in range(self.target)]
         self._episode_returns = torch.zeros((self.target, self.num_players), dtype = torch.float32, device = self.device)
+        self._compact_obs_history: torch.Tensor | None = (
+            torch.full(
+                (self.target, self.max_horizon, self.num_players, self.max_obs_tokens),
+                fill_value = self.pad_token,
+                dtype = self._token_dtype,
+                device = self.device,
+            )
+            if self.compact_storage
+            else None
+        )
+        self._pad_token_scalar = torch.tensor(self.pad_token, dtype = self._token_dtype, device = self.device)
         self._cache_prepared = False
         self._validate_game_endpoints()
 
@@ -57,6 +88,8 @@ class CompletedEpisodeRootCollector:
         """Reset collector pending roots, reward state, and sampler rollout history."""
         self._pending_roots = [[] for _ in range(self.target)]
         self._episode_returns.zero_()
+        if self._compact_obs_history is not None:
+            self._compact_obs_history.fill_(self.pad_token)
         self.sampler.rollout_buffer.reset()
         if hasattr(self.sampler, "last_step_rewards"):
             self.sampler.last_step_rewards = None
@@ -226,6 +259,11 @@ class CompletedEpisodeRootCollector:
                 dst = buffer[field]
                 src = rollout_prefix[field]
                 dst[row_idx, :prefix_len] = src[row_idx, :prefix_len].to(dtype = dst.dtype, device = self.device)
+            if self._compact_obs_history is not None:
+                self._compact_obs_history[row_idx, :prefix_len] = buffer["obs_tokens"][row_idx, :prefix_len].to(
+                    dtype = self._token_dtype,
+                    device = self.device,
+                )
 
             chance_mask = buffer["player_ids"][row_idx, :prefix_len] < 0
             if bool(chance_mask.any().item()):
@@ -399,27 +437,26 @@ class CompletedEpisodeRootCollector:
                 f"expected {(self.target,)}, got {belief_length_np.shape}."
             )
 
-        if bool((belief_length_np < 0).any()) or bool((belief_length_np > self.max_rows).any()):
-            raise RuntimeError("belief_length must be within [0, MAX_BELIEF_ROWS].")
-
         row_grid = np.arange(self.max_rows, dtype = np.int64)[None, :]
         active_rows_mask = row_grid < belief_length_np[:, None]
-        row_has_candidates = np.any(candidate_valid_np == 1, axis = 2)
-
-        if bool(np.any(active_rows_mask & ((target_index_np < 0) | (target_index_np >= self.max_candidates)))):
-            raise RuntimeError("Active belief rows must have target_index in candidate range.")
-        if bool(np.any(active_rows_mask & ~row_has_candidates)):
-            raise RuntimeError("Active belief rows must have at least one valid candidate.")
-        if bool(np.any(~active_rows_mask & (target_index_np != -1))):
-            raise RuntimeError("Inactive belief rows must use target_index = -1.")
-        if bool(np.any(~active_rows_mask & row_has_candidates)):
-            raise RuntimeError("Inactive belief rows must not expose valid candidates.")
-
         safe_idx = np.where(active_rows_mask, target_index_np, 0)
         b_idx = np.arange(self.target, dtype = np.int64)[:, None]
         t_idx = np.arange(self.max_rows, dtype = np.int64)[None, :]
-        if bool(np.any(active_rows_mask & (candidate_valid_np[b_idx, t_idx, safe_idx] != 1))):
-            raise RuntimeError("Active target_index must point to a valid candidate.")
+
+        if self.validate_supervision:
+            if bool((belief_length_np < 0).any()) or bool((belief_length_np > self.max_rows).any()):
+                raise RuntimeError("belief_length must be within [0, MAX_BELIEF_ROWS].")
+            row_has_candidates = np.any(candidate_valid_np == 1, axis = 2)
+            if bool(np.any(active_rows_mask & ((target_index_np < 0) | (target_index_np >= self.max_candidates)))):
+                raise RuntimeError("Active belief rows must have target_index in candidate range.")
+            if bool(np.any(active_rows_mask & ~row_has_candidates)):
+                raise RuntimeError("Active belief rows must have at least one valid candidate.")
+            if bool(np.any(~active_rows_mask & (target_index_np != -1))):
+                raise RuntimeError("Inactive belief rows must use target_index = -1.")
+            if bool(np.any(~active_rows_mask & row_has_candidates)):
+                raise RuntimeError("Inactive belief rows must not expose valid candidates.")
+            if bool(np.any(active_rows_mask & (candidate_valid_np[b_idx, t_idx, safe_idx] != 1))):
+                raise RuntimeError("Active target_index must point to a valid candidate.")
 
         target_tokens_np = np.where(
             active_rows_mask[:, :, None],
@@ -429,12 +466,12 @@ class CompletedEpisodeRootCollector:
         target_mask_np = active_rows_mask.astype(np.uint8)
 
         return (
-            torch.as_tensor(candidate_tokens_np, dtype = torch.long, device = self.device),
-            torch.as_tensor(candidate_valid_np, dtype = torch.long, device = self.device),
-            torch.as_tensor(target_index_np, dtype = torch.long, device = self.device),
-            torch.as_tensor(belief_length_np, dtype = torch.long, device = self.device),
-            torch.as_tensor(target_tokens_np, dtype = torch.long, device = self.device),
-            torch.as_tensor(target_mask_np, dtype = torch.long, device = self.device),
+            torch.as_tensor(candidate_tokens_np, dtype = self._token_dtype, device = self.device),
+            torch.as_tensor(candidate_valid_np, dtype = self._mask_dtype, device = self.device),
+            torch.as_tensor(target_index_np, dtype = self._target_idx_dtype, device = self.device),
+            torch.as_tensor(belief_length_np, dtype = self._length_dtype, device = self.device),
+            torch.as_tensor(target_tokens_np, dtype = self._token_dtype, device = self.device),
+            torch.as_tensor(target_mask_np, dtype = self._mask_dtype, device = self.device),
         )
 
     @staticmethod
@@ -466,11 +503,6 @@ class CompletedEpisodeRootCollector:
     ) -> TensorDict:
         selected_players = player_ids_step[root_env_indices]
         selected_steps = episode_step[root_env_indices]
-        selected_history = self.sampler.rollout_buffer["obs_tokens"].index_select(0, root_env_indices).to(
-            dtype = torch.long,
-            device = self.device,
-        )
-        selected_obs_tokens_step = obs_tokens_step.index_select(0, root_env_indices)
         selected_obs_channels_step = obs_channels_step.index_select(0, root_env_indices)
 
         selected_candidate_tokens = candidate_tokens.index_select(0, root_env_indices)
@@ -480,6 +512,47 @@ class CompletedEpisodeRootCollector:
         selected_belief = target_tokens.index_select(0, root_env_indices)
         selected_belief_mask = target_mask.index_select(0, root_env_indices)
 
+        channel_index = selected_players.view(-1, 1, 1).expand(-1, 1, self.num_channels)
+        raw_state_channels = torch.gather(
+            selected_obs_channels_step,
+            dim = 1,
+            index = channel_index,
+        ).squeeze(1)
+        if self.compact_storage and raw_state_channels.dtype in (torch.uint8, torch.bool):
+            selected_state_channels = raw_state_channels.to(dtype = torch.uint8)
+        else:
+            selected_state_channels = raw_state_channels.to(dtype = torch.float32)
+
+        selected_belief_input = torch.full_like(selected_belief, fill_value = self.pad_token)
+        if selected_belief.shape[1] > 1:
+            selected_belief_input[:, 1:, :] = selected_belief[:, :-1, :]
+
+        return_before_root = self._episode_returns[root_env_indices, selected_players].to(dtype = torch.float32)
+
+        if self.compact_storage:
+            return TensorDict(
+                {
+                    "root_step": selected_steps.to(dtype = torch.int16),
+                    "state_channels": selected_state_channels,
+                    "belief_input_tokens": selected_belief_input,
+                    "candidate_tokens": selected_candidate_tokens,
+                    "candidate_valid": selected_candidate_valid,
+                    "belief_target_index": selected_target_index,
+                    "belief_length": selected_belief_length,
+                    "belief_target_tokens": selected_belief,
+                    "belief_target_mask": selected_belief_mask,
+                    "return_before_root": return_before_root,
+                    "player_ids": selected_players.to(dtype = self._player_dtype),
+                },
+                batch_size = [int(selected_players.shape[0])],
+                device = self.device,
+            )
+
+        selected_history = self.sampler.rollout_buffer["obs_tokens"].index_select(0, root_env_indices).to(
+            dtype = torch.long,
+            device = self.device,
+        )
+        selected_obs_tokens_step = obs_tokens_step.index_select(0, root_env_indices)
         pid_index = selected_players.view(-1, 1, 1, 1).expand(
             -1,
             self.max_horizon,
@@ -502,18 +575,6 @@ class CompletedEpisodeRootCollector:
             self.time_indices < (selected_steps + 1).unsqueeze(1)
         ).to(dtype = torch.long)
 
-        channel_index = selected_players.view(-1, 1, 1).expand(-1, 1, self.num_channels)
-        selected_state_channels = torch.gather(
-            selected_obs_channels_step,
-            dim = 1,
-            index = channel_index,
-        ).squeeze(1).to(dtype = torch.float32)
-
-        selected_belief_input = torch.full_like(selected_belief, fill_value = self.pad_token)
-        if selected_belief.shape[1] > 1:
-            selected_belief_input[:, 1:, :] = selected_belief[:, :-1, :]
-
-        return_before_root = self._episode_returns[root_env_indices, selected_players].to(dtype = torch.float32)
         return TensorDict(
             {
                 "obs_prefix_tokens": selected_obs_prefix_tokens,
@@ -536,8 +597,15 @@ class CompletedEpisodeRootCollector:
     def _capture_current_roots(self) -> None:
         parsed_step = self.sampler.parsed_envs_step
         player_ids_step = parsed_step["player_ids"].to(dtype = torch.long, device = self.device)
-        obs_tokens_step = parsed_step["obs_tokens"].to(dtype = torch.long, device = self.device)
-        obs_channels_step = parsed_step["obs_channels"].to(dtype = torch.long, device = self.device)
+        obs_tokens_step = parsed_step["obs_tokens"].to(
+            dtype = self._token_dtype if self.compact_storage else torch.long,
+            device = self.device,
+        )
+        raw_obs_channels = parsed_step["obs_channels"]
+        obs_channels_step = raw_obs_channels.to(
+            dtype = torch.uint8 if (self.compact_storage and raw_obs_channels.dtype in (torch.uint8, torch.bool)) else torch.long,
+            device = self.device,
+        )
 
         if player_ids_step.shape != (self.target,):
             raise RuntimeError(f"player_ids shape mismatch: expected {(self.target,)}, got {tuple(player_ids_step.shape)}")
@@ -556,6 +624,9 @@ class CompletedEpisodeRootCollector:
             raise RuntimeError(
                 "Observed rollout_buffer num_steps outside valid range while collecting supervised roots."
             )
+
+        if self._compact_obs_history is not None:
+            self._compact_obs_history[self.env_indices, episode_step] = obs_tokens_step
 
         (
             candidate_tokens,
@@ -618,6 +689,19 @@ class CompletedEpisodeRootCollector:
                     key: torch.stack([chunk[key][row] for chunk, row in pending], dim = 0)
                     for key in keys
                 }
+                if self._compact_obs_history is not None and "root_step" in stacked:
+                    root_steps = stacked.pop("root_step").to(dtype = torch.long)
+                    players = stacked["player_ids"].to(dtype = torch.long)
+                    ep_hist = self._compact_obs_history[env_idx]  # [T, P, L]
+                    ep_for_roots = ep_hist.index_select(1, players).permute(1, 0, 2)  # [K, T, L]
+                    obs_mask_bool = self.time_indices < (root_steps + 1).unsqueeze(1)  # [K, T]
+                    obs_prefix_tokens = torch.where(
+                        obs_mask_bool.unsqueeze(-1),
+                        ep_for_roots,
+                        self._pad_token_scalar,
+                    )
+                    stacked["obs_prefix_tokens"] = obs_prefix_tokens
+                    stacked["obs_prefix_mask"] = obs_mask_bool.to(dtype = self._mask_dtype)
                 env_batch = TensorDict(stacked, batch_size = [len(pending)], device = self.device)
                 players = env_batch["player_ids"].to(dtype = torch.long)
                 final_returns = self._episode_returns[env_idx].index_select(dim = 0, index = players)
@@ -625,10 +709,12 @@ class CompletedEpisodeRootCollector:
                     dtype = torch.float32
                 )
                 env_batch.set("reward_to_go", reward_to_go)
-                env_batch.set("reward_to_go_mask", torch.ones_like(reward_to_go, dtype = torch.long))
+                env_batch.set("reward_to_go_mask", torch.ones_like(reward_to_go, dtype = self._mask_dtype))
                 flushed.append(env_batch)
             self._pending_roots[env_idx] = []
             self._episode_returns[env_idx].zero_()
+            if self._compact_obs_history is not None:
+                self._compact_obs_history[env_idx].fill_(self.pad_token)
         return flushed
 
     def _build_collected_batch(
@@ -699,6 +785,60 @@ class CompletedEpisodeRootCollector:
                         chunks.extend(self._flush_completed_envs(done_env_indices = done_env_indices))
 
                     if not chunks and sampler_steps_without_output >= self.max_horizon * 2:
+                        raise RuntimeError(
+                            "No completed root-bearing episodes produced for too many sampler steps."
+                        )
+
+        return self._build_collected_batch(
+            chunks = chunks,
+            completed_episodes = completed_episodes,
+            env_steps = env_steps,
+            interval_chunks = interval_chunks,
+        )
+
+    def collect_min_roots(self, *, collect_interval: int, min_roots: int) -> TensorDict:
+        """Collect completed-episode roots until at least `min_roots` are accumulated."""
+        collect_interval = int(collect_interval)
+        min_roots = int(min_roots)
+        if collect_interval <= 0:
+            raise ValueError("collect_interval must be positive.")
+        if min_roots <= 0:
+            raise ValueError("min_roots must be positive.")
+        self._validate_runtime_invariants()
+
+        chunks: list[TensorDict] = []
+        total_roots = 0
+        completed_episodes = 0
+        env_steps = 0
+        interval_chunks = 0
+        sampler_steps_without_output = 0
+
+        with torch.inference_mode():
+            self._prepare_agent_cache()
+            while total_roots < min_roots:
+                interval_chunks += 1
+                for _ in range(collect_interval):
+                    self._capture_current_roots()
+                    step_done = self.sampler.rollout_step(agent_model = self.policy).to(
+                        dtype = torch.bool,
+                        device = self.device,
+                    )
+                    rewards = self._read_last_step_rewards(step_done)
+                    self._episode_returns.add_(rewards)
+                    env_steps += int(self.target)
+                    sampler_steps_without_output += 1
+
+                    done_env_indices = torch.nonzero(step_done, as_tuple = False).squeeze(-1)
+                    if int(done_env_indices.numel()) > 0:
+                        completed_episodes += int(done_env_indices.numel())
+                        new_chunks = self._flush_completed_envs(done_env_indices = done_env_indices)
+                        for ch in new_chunks:
+                            total_roots += int(ch.batch_size[0])
+                            chunks.append(ch)
+                        if new_chunks:
+                            sampler_steps_without_output = 0
+
+                    if total_roots == 0 and sampler_steps_without_output >= self.max_horizon * 2:
                         raise RuntimeError(
                             "No completed root-bearing episodes produced for too many sampler steps."
                         )

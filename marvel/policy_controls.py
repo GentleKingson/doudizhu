@@ -71,6 +71,10 @@ class PolicyControlConfig:
     endgame_greedy_self_cards: int = 0
     no_random_bomb_in_sampling: bool = False
     teammate_finish_pass_bias: float = 0.0
+    landlord_min_prob_ratio: float | None = None
+    peasant_min_prob_ratio: float | None = None
+    landlord_action_temp: float | None = None
+    peasant_action_temp: float | None = None
 
     def __post_init__(self) -> None:
         sm = str(self.sampling_mode).strip().lower()
@@ -121,6 +125,21 @@ class PolicyControlConfig:
             raise ValueError(f"teammate_finish_pass_bias must be >= 0.0; got {tm_bias}.")
         object.__setattr__(self, "teammate_finish_pass_bias", tm_bias)
 
+        for r_attr in ("landlord_min_prob_ratio", "peasant_min_prob_ratio"):
+            rv = getattr(self, r_attr)
+            if rv is not None:
+                rf = float(rv)
+                if not (0.0 < rf <= 1.0):
+                    raise ValueError(f"{r_attr} must be in (0.0, 1.0]; got {rf}.")
+                object.__setattr__(self, r_attr, rf)
+        for t_attr in ("landlord_action_temp", "peasant_action_temp"):
+            tv = getattr(self, t_attr)
+            if tv is not None:
+                tf = float(tv)
+                if tf <= 0.0:
+                    raise ValueError(f"{t_attr} must be > 0.0; got {tf}.")
+                object.__setattr__(self, t_attr, tf)
+
     def effective_bomb_logit_delta(self) -> float:
         if self.persona_bomb_logit_delta is not None:
             return float(self.persona_bomb_logit_delta)
@@ -157,6 +176,10 @@ class PolicyControlConfig:
             "endgame_greedy_self_cards",
             "no_random_bomb_in_sampling",
             "teammate_finish_pass_bias",
+            "landlord_min_prob_ratio",
+            "peasant_min_prob_ratio",
+            "landlord_action_temp",
+            "peasant_action_temp",
         }
         filtered = {k: v for k, v in raw.items() if k in allowed}
         return cls(**filtered)
@@ -435,7 +458,20 @@ def select_actions_batch(
         if p_max <= 0.0:
             continue
 
-        in_window = row_p >= (min_ratio * p_max)
+        row_min_ratio = min_ratio
+        row_temp = temp
+        if int(pids[i]) == 0:
+            if config.landlord_min_prob_ratio is not None:
+                row_min_ratio = float(config.landlord_min_prob_ratio)
+            if config.landlord_action_temp is not None:
+                row_temp = float(config.landlord_action_temp)
+        else:
+            if config.peasant_min_prob_ratio is not None:
+                row_min_ratio = float(config.peasant_min_prob_ratio)
+            if config.peasant_action_temp is not None:
+                row_temp = float(config.peasant_action_temp)
+
+        in_window = row_p >= (row_min_ratio * p_max)
         if is_bomb_all is not None and not bool(is_bomb_all[i, greedy_idx[i]]):
             # Exclude non-greedy bombs from random sampling so low tiers never randomly fire wild bombs.
             in_window = in_window & (~is_bomb_all[i, row_legal])
@@ -449,8 +485,8 @@ def select_actions_batch(
             cand_pos = cand_pos[order]
 
         cand_probs = row_p[cand_pos]
-        if temp != 1.0:
-            log_c = np.log(np.clip(cand_probs, 1e-12, 1.0)) / temp
+        if row_temp != 1.0:
+            log_c = np.log(np.clip(cand_probs, 1e-12, 1.0)) / row_temp
             log_c = log_c - float(np.max(log_c))
             w_c = np.exp(log_c)
         else:

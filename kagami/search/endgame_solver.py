@@ -129,14 +129,25 @@ class EndgameExactSearchEngine:
         return int(mixed & 0x7FFFFFFF)
 
     @staticmethod
-    def deduplicate_weighted_histories(histories: Sequence[str]) -> tuple[list[str], np.ndarray]:
-        counts: OrderedDict[str, int] = OrderedDict()
-        for h in histories:
-            s = str(h)
-            counts[s] = counts.get(s, 0) + 1
-        uniq = list(counts.keys())
-        total = float(sum(counts.values()))
-        weights = np.asarray([float(counts[u]) / max(total, 1.0) for u in uniq], dtype = np.float64)
+    def deduplicate_weighted_histories(
+        histories: Sequence[str],
+        particle_weights: Sequence[float] | np.ndarray | None = None,
+    ) -> tuple[list[str], np.ndarray]:
+        sums: OrderedDict[str, float] = OrderedDict()
+        if particle_weights is None:
+            for h in histories:
+                s = str(h)
+                sums[s] = sums.get(s, 0.0) + 1.0
+        else:
+            w_arr = np.asarray(particle_weights, dtype = np.float64)
+            if w_arr.shape[0] != len(histories):
+                raise ValueError(f"particle_weights length {w_arr.shape[0]} != histories length {len(histories)}.")
+            for h, w in zip(histories, w_arr):
+                s = str(h)
+                sums[s] = sums.get(s, 0.0) + max(float(w), 0.0)
+        uniq = list(sums.keys())
+        total = float(sum(sums.values()))
+        weights = np.asarray([float(sums[u]) / max(total, 1e-12) for u in uniq], dtype = np.float64)
         return uniq, weights
 
     def solve_with_particles(
@@ -148,6 +159,7 @@ class EndgameExactSearchEngine:
         root_player_id: int,
         belief_histories: Sequence[str],
         seed: int,
+        particle_weights: Sequence[float] | np.ndarray | None = None,
     ) -> EndgameSolveResult:
         all_actions = [str(a).strip() for a in pending_eval.action_strs]
         all_commits = [bool(c) for c in pending_eval.is_commit]
@@ -155,7 +167,7 @@ class EndgameExactSearchEngine:
         priors = np.asarray(priors, dtype = np.float64)
         priors = priors / max(float(priors.sum()), 1e-12)
 
-        uniq_h, weights = self.deduplicate_weighted_histories(belief_histories)
+        uniq_h, weights = self.deduplicate_weighted_histories(belief_histories, particle_weights = particle_weights)
         norm_pend = str(pending_action).strip()
 
         cpp_items = self._game.solve_endgame_histories(
@@ -266,6 +278,7 @@ class EndgameExactSearchEngine:
         root_player_ids: Sequence[int],
         belief_histories_batch: Sequence[Sequence[str]],
         seeds: Sequence[int],
+        particle_weights_batch: Sequence[Sequence[float] | np.ndarray | None] | None = None,
     ) -> list[EndgameSolveResult]:
         """Cross-infoset batched exact endgame solve saturating C++ threads and batching Critic fallbacks.
 
@@ -284,6 +297,7 @@ class EndgameExactSearchEngine:
                     root_player_id = int(root_player_ids[0]),
                     belief_histories = belief_histories_batch[0],
                     seed = int(seeds[0]),
+                    particle_weights = None if particle_weights_batch is None else particle_weights_batch[0],
                 )
             ]
 
@@ -305,7 +319,8 @@ class EndgameExactSearchEngine:
                 dtype = np.float64,
             )
             priors_list.append(p_arr / max(float(p_arr.sum()), 1e-12))
-            u_h, w_arr = self.deduplicate_weighted_histories(belief_histories_batch[i])
+            pw_i = None if particle_weights_batch is None else particle_weights_batch[i]
+            u_h, w_arr = self.deduplicate_weighted_histories(belief_histories_batch[i], particle_weights = pw_i)
             uniq_h_list.append(u_h)
             weights_list.append(w_arr)
             np_str = str(pending_actions[i]).strip()

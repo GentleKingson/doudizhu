@@ -238,7 +238,7 @@ class YomiTrainingWorkflow(BaseTrainingRuntime):
         payload = self.load_checkpoint_payload(checkpoint_path, device = self.device)
         policy_cfg = Agent.resolve_checkpoint_config(payload, cfg = None)
         policy_cfg.device = str(self.device)
-        if self.device.type == "cuda" and str(self.game.GAME_IDENTIFIER).lower().startswith("doudizhu"):
+        if (self.device.type == "cuda" or is_tpu_device(self.device)) and str(self.game.GAME_IDENTIFIER).lower().startswith("doudizhu"):
             policy_cfg.action_encoder_mode = "vocab"
             policy_cfg.use_sparse_encoding = False
         policy = Agent(policy_cfg, enable_value_head = False).to(self.device)
@@ -268,6 +268,8 @@ class YomiTrainingWorkflow(BaseTrainingRuntime):
             policy = policy,
             game = self.game,
             pad_token = int(pad_token),
+            compact_storage = bool(getattr(self.cfg, "compact_root_storage", True)),
+            validate_supervision = bool(getattr(self.cfg, "validate_supervision", False)),
         )
 
     def resume(self, state: CheckpointState) -> None:

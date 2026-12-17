@@ -276,6 +276,7 @@ class SymmetricCriticLookaheadEngine:
         root_player_id: int,
         belief_histories: Sequence[str],
         seed: int,
+        particle_weights: Sequence[float] | np.ndarray | None = None,
     ) -> SymmetricLookaheadResult:
         """Run symmetric D-ply lookahead given pre-sampled CRN belief particles."""
         all_actions = [str(a).strip() for a in pending_eval.action_strs]
@@ -287,6 +288,12 @@ class SymmetricCriticLookaheadEngine:
         particles = [str(h) for h in belief_histories]
         if not particles:
             raise RuntimeError("SymmetricCriticLookaheadEngine requires at least one belief particle.")
+        if particle_weights is not None:
+            pw = np.asarray(particle_weights, dtype = np.float64)
+            pw_sum = float(np.sum(pw))
+            pw = (pw / pw_sum) if pw_sum > 0.0 else np.full((len(particles),), 1.0 / len(particles), dtype = np.float64)
+        else:
+            pw = None
 
         sel_indices = select_top_k_action_indices(
             priors,
@@ -319,7 +326,8 @@ class SymmetricCriticLookaheadEngine:
             q_by_action: dict[str, float] = {}
             for pos, act_str in enumerate(sel_actions):
                 slot = int(legal_map[pos])
-                q_by_action[act_str] = float(np.mean(q_last[:, slot, root_player_id], dtype = np.float64))
+                vals = q_last[:, slot, root_player_id]
+                q_by_action[act_str] = float(np.sum(pw * vals) if pw is not None else np.mean(vals, dtype = np.float64))
         else:
             # Depth 1 or 2: 100% symmetric expansion across ALL K_act actions x ALL B particles!
             exp_histories: list[str] = []
@@ -431,7 +439,7 @@ class SymmetricCriticLookaheadEngine:
             q_by_action = {}
             for pos, act_str in enumerate(sel_actions):
                 chunk_vals = values_kb[pos * b_cnt : (pos + 1) * b_cnt]
-                q_by_action[act_str] = float(np.mean(chunk_vals, dtype = np.float64))
+                q_by_action[act_str] = float(np.sum(pw * chunk_vals) if pw is not None else np.mean(chunk_vals, dtype = np.float64))
 
         # Compute final policy distribution over all legal actions (pruned tail gets strict negative floor)
         floor_q = min(q_by_action.values()) - 10.0 if q_by_action else -100.0
@@ -527,6 +535,7 @@ class SymmetricCriticLookaheadEngine:
         root_player_ids: Sequence[int],
         belief_histories_batch: Sequence[Sequence[str]],
         seeds: Sequence[int],
+        particle_weights_batch: Sequence[Sequence[float] | np.ndarray | None] | None = None,
     ) -> list[SymmetricLookaheadResult]:
         """Cross-infoset batched symmetric D-ply lookahead saturating GPU Agent/Critic forwards."""
         m = len(infoset_strs)
@@ -541,6 +550,7 @@ class SymmetricCriticLookaheadEngine:
                     root_player_id = int(root_player_ids[0]),
                     belief_histories = belief_histories_batch[0],
                     seed = int(seeds[0]),
+                    particle_weights = None if particle_weights_batch is None else particle_weights_batch[0],
                 )
             ]
 
@@ -608,7 +618,14 @@ class SymmetricCriticLookaheadEngine:
                     r_pid = int(root_player_ids[idx])
                     q_map: dict[str, float] = {}
                     for pos, act_str in enumerate(sel_actions_list[idx]):
-                        q_map[act_str] = float(np.mean(q_last[s0:s1, int(legal_map[pos]), r_pid], dtype = np.float64))
+                        vals = q_last[s0:s1, int(legal_map[pos]), r_pid]
+                        pw_i = None if particle_weights_batch is None else particle_weights_batch[idx]
+                        if pw_i is not None:
+                            w_arr = np.asarray(pw_i, dtype = np.float64)
+                            w_arr = w_arr / max(float(np.sum(w_arr)), 1e-12)
+                            q_map[act_str] = float(np.sum(w_arr * vals))
+                        else:
+                            q_map[act_str] = float(np.mean(vals, dtype = np.float64))
                     q_by_action_list[idx] = q_map
             else:
                 q_last, _aw_last, _ = self._critic_estimator.evaluate_histories_last_step_qvalues(
@@ -631,7 +648,14 @@ class SymmetricCriticLookaheadEngine:
                     r_pid = int(root_player_ids[idx])
                     q_map = {}
                     for pos, act_str in enumerate(sel_actions_list[idx]):
-                        q_map[act_str] = float(np.mean(q_last[s0:s1, int(legal_map[pos]), r_pid], dtype = np.float64))
+                        vals = q_last[s0:s1, int(legal_map[pos]), r_pid]
+                        pw_i = None if particle_weights_batch is None else particle_weights_batch[idx]
+                        if pw_i is not None:
+                            w_arr = np.asarray(pw_i, dtype = np.float64)
+                            w_arr = w_arr / max(float(np.sum(w_arr)), 1e-12)
+                            q_map[act_str] = float(np.sum(w_arr * vals))
+                        else:
+                            q_map[act_str] = float(np.mean(vals, dtype = np.float64))
                     q_by_action_list[idx] = q_map
         else:
             exp_histories: list[str] = []
@@ -752,9 +776,15 @@ class SymmetricCriticLookaheadEngine:
 
             for idx in range(m):
                 q_map = {}
+                pw_i = None if particle_weights_batch is None else particle_weights_batch[idx]
+                w_arr = None
+                if pw_i is not None:
+                    w_arr = np.asarray(pw_i, dtype = np.float64)
+                    w_arr = w_arr / max(float(np.sum(w_arr)), 1e-12)
                 for pos, act_str in enumerate(sel_actions_list[idx]):
                     s0, s1 = slice_ranges[idx][pos]
-                    q_map[act_str] = float(np.mean(values_all[s0:s1], dtype = np.float64))
+                    vals = values_all[s0:s1]
+                    q_map[act_str] = float(np.sum(w_arr * vals) if w_arr is not None else np.mean(vals, dtype = np.float64))
                 q_by_action_list[idx] = q_map
 
         return [

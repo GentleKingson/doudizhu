@@ -461,11 +461,177 @@ class MarvelModel(PolicyModel):
         return out
 
 
+class DualRoleMarvelModel(PolicyModel):
+    """Role-routed MARVEL PolicyModel dispatching Landlord (pid=0) and Peasant (pid=1,2) to dedicated checkpoints."""
+
+    backend_kind: str = "marvel_dual_role"
+
+    def __init__(
+        self,
+        *,
+        landlord_checkpoint: str | Path,
+        peasant_checkpoint: str | Path,
+        device: str | "torch.device" = "cuda",
+        amp_dtype: str | "torch.dtype" | None = None,
+        max_eval_batch_size: int = 128,
+        policy_controls: PolicyControlConfig | None = None,
+    ) -> None:
+        self._landlord_model = MarvelModel(
+            checkpoint = landlord_checkpoint,
+            device = device,
+            amp_dtype = amp_dtype,
+            max_eval_batch_size = max_eval_batch_size,
+            policy_controls = policy_controls,
+        )
+        ll_path = CheckpointStore.resolve_checkpoint_file_path(landlord_checkpoint).resolve()
+        pe_path = CheckpointStore.resolve_checkpoint_file_path(peasant_checkpoint).resolve()
+        if ll_path == pe_path:
+            self._peasant_model = self._landlord_model
+        else:
+            self._peasant_model = MarvelModel(
+                checkpoint = peasant_checkpoint,
+                device = device,
+                amp_dtype = amp_dtype,
+                max_eval_batch_size = max_eval_batch_size,
+                policy_controls = policy_controls,
+            )
+        self._game = self._landlord_model._game
+        self._device = self._landlord_model._device
+        self._agent = self._landlord_model._agent
+
+    def _acting_player_ids(self, infoset_strs: Sequence[str], pending_actions: Sequence[str]) -> list[int]:
+        # Fast-path for DouDiZhu infoset strings ("L+..." -> 0, "P1+..." -> 1, "P2+..." -> 2)
+        pids: list[int] = []
+        fallback_needed = False
+        for s in infoset_strs:
+            st = str(s)
+            if st.startswith("L+"):
+                pids.append(0)
+            elif st.startswith("P1+"):
+                pids.append(1)
+            elif st.startswith("P2+"):
+                pids.append(2)
+            else:
+                fallback_needed = True
+                break
+        if not fallback_needed:
+            return pids
+        batch = self._game.parse_infoset_strs([str(s) for s in infoset_strs], [str(p) for p in pending_actions])
+        player_ids_np = np.asarray(batch.player_ids)
+        num_steps_np = np.asarray(batch.num_steps)
+        return [int(player_ids_np[i, int(num_steps_np[i]) - 1]) for i in range(len(infoset_strs))]
+
+    def evaluate(self, *, infoset_str: str, pending_action: str) -> PolicyEval:
+        return self.evaluate_batch(infoset_strs = [infoset_str], pending_actions = [pending_action])[0]
+
+    def evaluate_batch(
+        self,
+        *,
+        infoset_strs: Sequence[str],
+        pending_actions: Sequence[str],
+    ) -> list[ActionLogits]:
+        n = len(infoset_strs)
+        if n == 0:
+            return []
+        if self._peasant_model is self._landlord_model:
+            return self._landlord_model.evaluate_batch(
+                infoset_strs = infoset_strs,
+                pending_actions = pending_actions,
+            )
+        pids = self._acting_player_ids(infoset_strs, pending_actions)
+        ll_idx = [i for i, p in enumerate(pids) if p == 0]
+        pe_idx = [i for i, p in enumerate(pids) if p != 0]
+        out: list[ActionLogits | None] = [None] * n
+        if ll_idx:
+            ll_res = self._landlord_model.evaluate_batch(
+                infoset_strs = [infoset_strs[i] for i in ll_idx],
+                pending_actions = [pending_actions[i] for i in ll_idx],
+            )
+            for i, r in zip(ll_idx, ll_res):
+                out[i] = r
+        if pe_idx:
+            pe_res = self._peasant_model.evaluate_batch(
+                infoset_strs = [infoset_strs[i] for i in pe_idx],
+                pending_actions = [pending_actions[i] for i in pe_idx],
+            )
+            for i, r in zip(pe_idx, pe_res):
+                out[i] = r
+        return [r for r in out if r is not None]
+
+    def policy(
+        self,
+        *,
+        infoset_str: str,
+        pending_action: str,
+        action_temp: float,
+    ) -> PolicyActionProb:
+        batch = self.policy_batch(
+            infoset_strs = [infoset_str],
+            pending_actions = [pending_action],
+            action_temps = [float(action_temp)],
+        )
+        return policy_action_prob_row_from_batch(batch = batch, index = 0)
+
+    def policy_batch(
+        self,
+        *,
+        infoset_strs: Sequence[str],
+        pending_actions: Sequence[str],
+        action_temps: Sequence[float],
+    ) -> PolicyActionProbBatch:
+        evals = self.evaluate_batch(infoset_strs = infoset_strs, pending_actions = pending_actions)
+        rows = []
+        for ev, temp in zip(evals, action_temps):
+            probs = softmax_policy_probs(ev.logits, temperature = float(temp))
+            rows.append((list(ev.action_strs), list(ev.is_commit), probs))
+        return policy_action_prob_batch_from_rows(rows = rows)
+
+    def choose_actions_batch(
+        self,
+        infoset_strs: Sequence[str],
+        pending_actions: Sequence[str],
+        *,
+        rng: np.random.Generator | None = None,
+        policy_controls: PolicyControlConfig | None = None,
+    ) -> list[str]:
+        n = len(infoset_strs)
+        if n == 0:
+            return []
+        if self._peasant_model is self._landlord_model:
+            return self._landlord_model.choose_actions_batch(
+                infoset_strs, pending_actions, rng = rng, policy_controls = policy_controls,
+            )
+        pids = self._acting_player_ids(infoset_strs, pending_actions)
+        ll_idx = [i for i, p in enumerate(pids) if p == 0]
+        pe_idx = [i for i, p in enumerate(pids) if p != 0]
+        out: list[str] = [""] * n
+        if ll_idx:
+            ll_res = self._landlord_model.choose_actions_batch(
+                [infoset_strs[i] for i in ll_idx],
+                [pending_actions[i] for i in ll_idx],
+                rng = rng,
+                policy_controls = policy_controls,
+            )
+            for i, a in zip(ll_idx, ll_res):
+                out[i] = a
+        if pe_idx:
+            pe_res = self._peasant_model.choose_actions_batch(
+                [infoset_strs[i] for i in pe_idx],
+                [pending_actions[i] for i in pe_idx],
+                rng = rng,
+                policy_controls = policy_controls,
+            )
+            for i, a in zip(pe_idx, pe_res):
+                out[i] = a
+        return out
+
+
 MarvelConnector = MarvelModel
 
 
 __all__ = [
     "ActionLogits",
+    "DualRoleMarvelModel",
     "MarvelConnector",
     "MarvelModel",
 ]

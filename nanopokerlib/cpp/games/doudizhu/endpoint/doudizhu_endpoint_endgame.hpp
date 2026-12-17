@@ -586,8 +586,48 @@ public:
             if (alpha >= beta) return tv;
         }
 
-        const int rem_bombs = include_bombs_in_hash_ ? count_remaining_possible_bombs<Game>(st) : 0;
-        const double v_max = landlord_terminal_utility<Game>(0, static_cast<int>(st.bombs) + rem_bombs, w_);
+        const int rem_bombs = include_bombs_in_hash_ ? count_remaining_possible_bombs<Game>(st) : count_remaining_possible_bombs<Game>(st);
+        const double v_max = landlord_terminal_utility<Game>(0, static_cast<int>(st.bombs) + (include_bombs_in_hash_ ? rem_bombs : 0), w_);
+
+        // Exact zero-bomb 2-move lead dominance short-circuit:
+        // When no bombs/rockets exist anywhere and acting player has free lead, if they hold an unbeatable
+        // rank group (> all opponent cards) and their remaining cards are a single rank group (1/2/3 of a kind),
+        // neither opponent can ever overtake the first move and they empty their hand on the next turn.
+        if (rem_bombs == 0 && st.active_type == 0 && st.rem[st.player] >= 2) {
+            const int me = static_cast<int>(st.player);
+            int max_opp_rank = -1;
+            for (int p = 0; p < 3; ++p) {
+                if (p == me) continue;
+                const auto& oh = st.hand[static_cast<size_t>(p)];
+                for (int r = Game::NUM_RANKS - 1; r >= 0; --r) {
+                    if (oh[static_cast<size_t>(r)] > 0) {
+                        if (r > max_opp_rank) max_opp_rank = r;
+                        break;
+                    }
+                }
+            }
+            const auto& mh = st.hand[static_cast<size_t>(me)];
+            int distinct_ranks = 0;
+            bool has_unbeatable_group = false;
+            for (int r = 0; r < Game::NUM_RANKS; ++r) {
+                const int c = static_cast<int>(mh[static_cast<size_t>(r)]);
+                if (c > 0) {
+                    distinct_ranks += 1;
+                    if (r > max_opp_rank) {
+                        has_unbeatable_group = true;
+                    }
+                }
+            }
+            if (distinct_ranks <= 2 && has_unbeatable_group) {
+                const double win_val = landlord_terminal_utility<Game>(me, static_cast<int>(st.bombs), w_);
+                TTEntry& slot = tt_[key & TT_MASK];
+                slot.key = key;
+                slot.value = static_cast<float>(win_val);
+                slot.best_sig = 0U;
+                slot.flag = 1;
+                return win_val;
+            }
+        }
 
         auto& moves = move_bufs_[static_cast<size_t>(depth)];
         generate_legal_moves<Game>(st, moves);

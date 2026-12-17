@@ -22,8 +22,8 @@ from yomi.config import ModelConfig, deserialize_train_config
 from yomi.model import BeliefDecoderConcat
 
 
-_YOMI_INF_B_BUCKETS = (1, 8, 16)
-_YOMI_TOTAL_BUCKETS = (16, 32, 128, 256)
+_YOMI_INF_B_BUCKETS = (1, 4, 8, 16, 32)
+_YOMI_TOTAL_BUCKETS = (16, 32, 64, 128, 256, 512)
 _YOMI_T_BUCKETS = (48, 96, 177)
 
 
