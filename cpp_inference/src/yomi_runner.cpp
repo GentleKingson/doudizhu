@@ -133,7 +133,9 @@ void run_cgraph_cpu(
         work_buf.resize(plan.work_size);
     }
     plan.work_data = plan.work_size > 0 ? work_buf.data() : nullptr;
+    if (threadpool != nullptr) ggml_threadpool_resume(threadpool);
     const ggml_status st = ggml_graph_compute(gf, &plan);
+    if (threadpool != nullptr) ggml_threadpool_pause(threadpool);
     if (st != GGML_STATUS_SUCCESS) {
         throw std::runtime_error("Yomi ggml_graph_compute failed with status " + std::to_string(static_cast<int>(st)));
     }
@@ -227,7 +229,7 @@ YomiRunner::YomiRunner(std::shared_ptr<YomiModel> model, int32_t n_threads)
       graph_buf_(64 * 1024 * 1024) {
     if (n_threads_ > 1) {
         ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads_);
-        tpp.paused = false;
+        tpp.paused = true;
         threadpool_ = ggml_threadpool_new(&tpp);
     }
     const int32_t max_t = model_->max_game_horizon + 1 + model_->max_belief_rows + 8;
@@ -586,7 +588,8 @@ YomiSampleResult YomiRunner::sample_beliefs(
     int32_t        num_samples,
     float          temperature,
     uint64_t       seed,
-    bool           short_circuit_forced
+    bool           short_circuit_forced,
+    double         max_wall_ms
 ) {
     const auto t_start = std::chrono::steady_clock::now();
     const int32_t H = model_->history_dim;
@@ -716,6 +719,17 @@ YomiSampleResult YomiRunner::sample_beliefs(
     }
 
     for (int32_t step = 0; step < N_unseen; ++step) {
+        if (max_wall_ms > 0.0) {
+            const double el = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            if (el >= max_wall_ms) {
+                res.timed_out = true;
+                res.prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                res.total_ms = el;
+                res.decode_ms = res.total_ms - res.prefill_ms;
+                res.belief_strs.clear();
+                return res;
+            }
+        }
         // 1. Enumerate legal candidates & retire any node whose entire remaining suffix is forced
         if (short_circuit_forced) {
             size_t u = 0;

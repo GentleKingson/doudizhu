@@ -28,6 +28,7 @@ struct YomiSampleResult {
     int32_t num_samples    = 0;
     int32_t num_unseen     = 0;
     int32_t decode_steps_nn = 0; /* actual Transformer decode steps executed (<= num_unseen) */
+    bool    timed_out      = false;
     double  prefill_ms     = 0.0;
     double  decode_ms      = 0.0;
     double  total_ms       = 0.0;
@@ -84,7 +85,8 @@ public:
         int32_t        num_samples,
         float          temperature,
         uint64_t       seed,
-        bool           short_circuit_forced = true
+        bool           short_circuit_forced = true,
+        double         max_wall_ms = 0.0
     );
 
     /* Incremental prefill + step-by-step teacher-forced decode (for exact KV-Cache parity testing). */

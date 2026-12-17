@@ -210,6 +210,9 @@ ggml_tensor* build_transformer_decoder(
 
         // 4. Scaled dot-product attention: scores [T_kv, T_q, N_h, B]
         ggml_tensor* q_perm = ggml_permute(ctx, q, 0, 2, 1, 3); /* [D_h, T_q, N_h, B] */
+        if (T_q > 1) {
+            q_perm = ggml_cont(ctx, q_perm); /* enables llamafile_sgemm on prefill attention */
+        }
         ggml_tensor* scores = ggml_mul_mat(ctx, k_all, q_perm);
         ggml_tensor* probs  = ggml_soft_max_ext(ctx, scores, attn_mask, scale, 0.0f);
         ggml_tensor* attn   = ggml_mul_mat(ctx, v_all, probs);  /* [D_h, T_q, N_h, B] */

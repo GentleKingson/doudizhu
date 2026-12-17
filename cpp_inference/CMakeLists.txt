@@ -25,6 +25,7 @@ add_library(ddz_ggml_core STATIC
     src/transformer_block.cpp
     src/marvel_runner.cpp
     src/yomi_runner.cpp
+    src/critic_runner.cpp
     src/policy_control.cpp
     src/c_api.cpp
 )
