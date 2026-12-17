@@ -129,14 +129,17 @@ ggml_tensor* build_transformer_decoder(
     const int64_t H   = x->ne[0];
     const int64_t T_q = x->ne[1];
     const int64_t B   = x->ne[2];
+    const int64_t N   = T_q * B;
     const int64_t T_kv = static_cast<int64_t>(n_past) + T_q;
     const float scale  = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    ggml_tensor* h = x;
+    // Flatten [H, T_q, B] -> [H, T_q * B] so all linear projections execute as a single
+    // batched 2D GEMM (reading each weight matrix once instead of B separate GEMVs!).
+    ggml_tensor* h = (B > 1) ? ggml_reshape_2d(ctx, x, H, N) : x;
     for (size_t l = 0; l < layers.size(); ++l) {
         const auto& lw = layers[l];
 
-        // 1. Pre-Attention RMSNorm
+        // 1. Pre-Attention RMSNorm (2D [H, N])
         ggml_tensor* norm_x = build_rmsnorm(ctx, h, lw.input_layernorm, rms_eps);
 
         // 2. Q / K / V projections -> [D_h, N_h, T_q, B]
@@ -211,9 +214,9 @@ ggml_tensor* build_transformer_decoder(
         ggml_tensor* probs  = ggml_soft_max_ext(ctx, scores, attn_mask, scale, 0.0f);
         ggml_tensor* attn   = ggml_mul_mat(ctx, v_all, probs);  /* [D_h, T_q, N_h, B] */
 
-        // Back to [H, T_q, B]
+        // Back to 2D [H, N] (or [H, T_q, 1]) for batched GEMM
         attn = ggml_cont(ctx, ggml_permute(ctx, attn, 0, 2, 1, 3));
-        attn = ggml_reshape_3d(ctx, attn, H, T_q, B);
+        attn = (B > 1) ? ggml_reshape_2d(ctx, attn, H, N) : ggml_reshape_3d(ctx, attn, H, T_q, B);
 
         // 5. Gated Attention (use_gated_attention=True in v1.3)
         if (use_gated_attention && lw.gate_proj_w != nullptr) {
@@ -235,7 +238,8 @@ ggml_tensor* build_transformer_decoder(
         h = ggml_add(ctx, h, ffn_out);
     }
 
-    return build_rmsnorm(ctx, h, final_norm, rms_eps);
+    ggml_tensor* out = build_rmsnorm(ctx, h, final_norm, rms_eps);
+    return (B > 1) ? ggml_reshape_3d(ctx, out, H, T_q, B) : out;
 }
 
 } // namespace ddz

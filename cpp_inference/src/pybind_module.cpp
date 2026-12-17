@@ -5,6 +5,7 @@
 #include "gguf_loader.hpp"
 #include "marvel_runner.hpp"
 #include "policy_control.hpp"
+#include "yomi_runner.hpp"
 
 #include <chrono>
 #include <memory>
@@ -328,6 +329,107 @@ private:
     std::vector<std::mt19937_64> rngs_;
 };
 
+class PyYomiSession {
+public:
+    PyYomiSession(const std::string& gguf_path, int32_t n_threads) {
+        auto m = ddz::YomiModel::load(gguf_path);
+        runner_ = std::make_unique<ddz::YomiRunner>(std::move(m), n_threads);
+    }
+
+    int32_t history_dim() const { return runner_->model().history_dim; }
+    std::string quant_mode() const { return runner_->model().quant_mode; }
+
+    py::array_t<float> eval_teacher_forced(
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> obs_prefix_tokens, /* [T, L] */
+        py::object obs_prefix_mask_obj,                                                    /* [T] or None */
+        py::array_t<float,   py::array::c_style | py::array::forcecast> state_channels,    /* [288] */
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> belief_in_tokens,  /* [S, 3] */
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> cand_tokens,       /* [S, 2, 3] */
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> cand_valid,        /* [S, 2] */
+        bool incremental
+    ) {
+        const int32_t obs_len   = static_cast<int32_t>(obs_prefix_tokens.shape(0));
+        const int32_t obs_width = static_cast<int32_t>(obs_prefix_tokens.shape(1));
+        const int32_t s_rows    = static_cast<int32_t>(belief_in_tokens.shape(0));
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> mask_arr;
+        const int32_t* mask_ptr = nullptr;
+        if (!obs_prefix_mask_obj.is_none()) {
+            mask_arr = obs_prefix_mask_obj.cast<py::array_t<int32_t, py::array::c_style | py::array::forcecast>>();
+            mask_ptr = mask_arr.data();
+        }
+        std::vector<float> logits;
+        {
+            py::gil_scoped_release rel;
+            if (incremental) {
+                logits = runner_->eval_incremental_teacher_forced(
+                    obs_prefix_tokens.data(), obs_len, obs_width, mask_ptr,
+                    state_channels.data(), belief_in_tokens.data(), s_rows,
+                    cand_tokens.data(), cand_valid.data()
+                );
+            } else {
+                logits = runner_->eval_teacher_forced(
+                    obs_prefix_tokens.data(), obs_len, obs_width, mask_ptr,
+                    state_channels.data(), belief_in_tokens.data(), s_rows,
+                    cand_tokens.data(), cand_valid.data()
+                );
+            }
+        }
+        py::array_t<float> out({s_rows, 2});
+        std::memcpy(out.mutable_data(), logits.data(), logits.size() * sizeof(float));
+        return out;
+    }
+
+    py::dict sample_beliefs(
+        int32_t view_player_id,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> obs_prefix_tokens, /* [T, L] */
+        py::object obs_prefix_mask_obj,
+        py::array_t<float,   py::array::c_style | py::array::forcecast> state_channels,    /* [288] */
+        int32_t num_samples,
+        float   temperature,
+        uint64_t seed,
+        bool    short_circuit_forced
+    ) {
+        const int32_t obs_len   = static_cast<int32_t>(obs_prefix_tokens.shape(0));
+        const int32_t obs_width = static_cast<int32_t>(obs_prefix_tokens.shape(1));
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> mask_arr;
+        const int32_t* mask_ptr = nullptr;
+        if (!obs_prefix_mask_obj.is_none()) {
+            mask_arr = obs_prefix_mask_obj.cast<py::array_t<int32_t, py::array::c_style | py::array::forcecast>>();
+            mask_ptr = mask_arr.data();
+        }
+        ddz::YomiSampleResult res;
+        {
+            py::gil_scoped_release rel;
+            res = runner_->sample_beliefs(
+                view_player_id, obs_prefix_tokens.data(), obs_len, obs_width, mask_ptr,
+                state_channels.data(), num_samples, temperature, seed, short_circuit_forced
+            );
+        }
+        py::array_t<int32_t> owners_arr({res.num_samples, res.num_unseen});
+        if (!res.owners.empty()) {
+            std::memcpy(owners_arr.mutable_data(), res.owners.data(), res.owners.size() * sizeof(int32_t));
+        }
+        py::array_t<float> lp_arr(res.logprobs.size());
+        if (!res.logprobs.empty()) {
+            std::memcpy(lp_arr.mutable_data(), res.logprobs.data(), res.logprobs.size() * sizeof(float));
+        }
+        py::dict out;
+        out["belief_strs"]     = res.belief_strs;
+        out["owners"]          = owners_arr;
+        out["canonical_ranks"] = res.canonical_ranks;
+        out["logprobs"]        = lp_arr;
+        out["num_unseen"]      = res.num_unseen;
+        out["decode_steps_nn"] = res.decode_steps_nn;
+        out["prefill_ms"]      = res.prefill_ms;
+        out["decode_ms"]       = res.decode_ms;
+        out["total_ms"]        = res.total_ms;
+        return out;
+    }
+
+private:
+    std::unique_ptr<ddz::YomiRunner> runner_;
+};
+
 } // namespace
 
 PYBIND11_MODULE(ddz_ggml, m) {
@@ -390,5 +492,33 @@ PYBIND11_MODULE(ddz_ggml, m) {
             py::arg("avail_tokens"),
             py::arg("avail_weights"),
             py::arg("apply_controls") = true
+        );
+
+    py::class_<PyYomiSession>(m, "YomiSession")
+        .def(py::init<const std::string&, int32_t>(), py::arg("gguf_path"), py::arg("n_threads") = 4)
+        .def_property_readonly("history_dim", &PyYomiSession::history_dim)
+        .def_property_readonly("quant_mode", &PyYomiSession::quant_mode)
+        .def(
+            "eval_teacher_forced",
+            &PyYomiSession::eval_teacher_forced,
+            py::arg("obs_prefix_tokens"),
+            py::arg("obs_prefix_mask") = py::none(),
+            py::arg("state_channels"),
+            py::arg("belief_in_tokens"),
+            py::arg("cand_tokens"),
+            py::arg("cand_valid"),
+            py::arg("incremental") = false
+        )
+        .def(
+            "sample_beliefs",
+            &PyYomiSession::sample_beliefs,
+            py::arg("view_player_id"),
+            py::arg("obs_prefix_tokens"),
+            py::arg("obs_prefix_mask") = py::none(),
+            py::arg("state_channels"),
+            py::arg("num_samples") = 16,
+            py::arg("temperature") = 1.0f,
+            py::arg("seed") = 20261217ULL,
+            py::arg("short_circuit_forced") = true
         );
 }

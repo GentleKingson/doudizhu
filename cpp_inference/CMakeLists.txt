@@ -15,6 +15,7 @@ set(GGML_STATIC ON CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/ggml ${CMAKE_BINARY_DIR}/ggml)
@@ -23,6 +24,7 @@ add_library(ddz_ggml_core STATIC
     src/gguf_loader.cpp
     src/transformer_block.cpp
     src/marvel_runner.cpp
+    src/yomi_runner.cpp
     src/policy_control.cpp
     src/c_api.cpp
 )

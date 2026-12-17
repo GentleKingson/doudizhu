@@ -118,6 +118,87 @@ struct AgentModel {
     static std::shared_ptr<AgentModel> load(const std::string& gguf_path);
 };
 
+struct YomiModel {
+    std::string quant_mode;
+    std::string architecture;
+    int32_t num_tokens            = 91;
+    int32_t pad_token_id          = 0;
+    int32_t num_channels          = 288;
+    int32_t max_obs_tokens        = 6;
+    int32_t max_belief_rows       = 37;
+    int32_t max_belief_tokens     = 3;
+    int32_t max_belief_candidates = 2;
+    int32_t history_dim           = 512;
+    int32_t decoder_layers        = 6;
+    int32_t decoder_heads         = 8;
+    int32_t head_dim              = 64;
+    int32_t max_game_horizon      = 177;
+    int32_t cand_vocab_size       = 46;
+    float   rms_norm_eps          = 1e-6f;
+    float   rope_theta            = 10000.0f;
+    bool    use_gated_attention   = true;
+
+    ggml_tensor* obs_embed        = nullptr; /* [H, 91] F32 */
+    ggml_tensor* belief_in_embed  = nullptr; /* [H, 91] F32 */
+    ggml_tensor* segment_embed    = nullptr; /* [H, 3] F32 */
+    ggml_tensor* state_mlp_w      = nullptr; /* [C, H] */
+    ggml_tensor* state_mlp_b      = nullptr; /* [H] */
+    std::vector<TransformerLayerWeights> decoder;
+    ggml_tensor* decoder_norm     = nullptr;
+    ggml_tensor* cand_vocab_proj  = nullptr; /* [H, 46] F32 */
+    float candidate_logit_bias    = 0.0f;
+
+    gguf_context* gguf_ctx = nullptr;
+    ggml_context* data_ctx = nullptr;
+
+    ~YomiModel();
+    YomiModel() = default;
+    YomiModel(const YomiModel&) = delete;
+    YomiModel& operator=(const YomiModel&) = delete;
+
+    static std::shared_ptr<YomiModel> load(const std::string& gguf_path);
+};
+
+struct CriticModel {
+    std::string quant_mode;
+    int32_t num_players      = 3;
+    int32_t num_tokens       = 91;
+    int32_t pad_token_id     = 0;
+    int32_t num_channels     = 288;
+    int32_t max_game_horizon = 177;
+    int32_t history_dim      = 256;
+    int32_t feature_dim      = 384;
+    int32_t decoder_layers   = 6;
+    int32_t decoder_heads    = 8;
+    int32_t head_dim         = 32;
+    int32_t state_layers     = 4;
+    int32_t fuse_layers      = 2;
+    float   rms_norm_eps     = 1e-6f;
+    float   rope_theta       = 10000.0f;
+    bool    use_gated_attention = true;
+
+    ggml_tensor* state_tokens_embed = nullptr; /* [H, 91] */
+    ggml_tensor* state_player_embed = nullptr; /* [H, 4] */
+    std::vector<TransformerLayerWeights> decoder;
+    ggml_tensor* decoder_norm       = nullptr;
+    ggml_tensor* state_mlp_in_w     = nullptr; /* [H+C, D] */
+    ggml_tensor* state_mlp_in_b     = nullptr; /* [D] */
+    ResGatedMlpWeights state_res_mlp;
+    ResGatedMlpWeights critic_mixer;           /* [3*D -> 3*D] */
+    float value_head_bias           = 0.0f;
+    ActionVocabTable action_vocab;
+
+    gguf_context* gguf_ctx = nullptr;
+    ggml_context* data_ctx = nullptr;
+
+    ~CriticModel();
+    CriticModel() = default;
+    CriticModel(const CriticModel&) = delete;
+    CriticModel& operator=(const CriticModel&) = delete;
+
+    static std::shared_ptr<CriticModel> load(const std::string& gguf_path);
+};
+
 PolicyControlCfg parse_policy_controls_json(const std::string& json_str);
 
 } // namespace ddz

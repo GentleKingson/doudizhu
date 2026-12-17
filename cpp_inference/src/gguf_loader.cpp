@@ -268,4 +268,195 @@ std::shared_ptr<AgentModel> AgentModel::load(const std::string& gguf_path) {
     return m;
 }
 
+YomiModel::~YomiModel() {
+    if (data_ctx) ggml_free(data_ctx);
+    if (gguf_ctx) gguf_free(gguf_ctx);
+}
+
+std::shared_ptr<YomiModel> YomiModel::load(const std::string& gguf_path) {
+    auto m = std::make_shared<YomiModel>();
+    gguf_init_params params{};
+    params.no_alloc = false;
+    params.ctx      = &m->data_ctx;
+
+    m->gguf_ctx = gguf_init_from_file(gguf_path.c_str(), params);
+    if (!m->gguf_ctx || !m->data_ctx) {
+        throw std::runtime_error("Failed to load Yomi GGUF file: " + gguf_path);
+    }
+
+    const std::string kind = get_str(m->gguf_ctx, "ddz.model_kind");
+    if (kind != "yomi") {
+        throw std::runtime_error("Expected ddz.model_kind='yomi', got '" + kind + "' in " + gguf_path);
+    }
+
+    m->quant_mode            = get_str(m->gguf_ctx, "ddz.quant_mode", "fp32");
+    m->architecture          = get_str(m->gguf_ctx, "ddz.architecture", "v1.3");
+    m->num_tokens            = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.num_tokens", 91));
+    m->pad_token_id          = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.pad_token_id", 0));
+    m->num_channels          = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.num_channels", 288));
+    m->max_obs_tokens        = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_obs_tokens", 6));
+    m->max_belief_rows       = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_belief_rows", 37));
+    m->max_belief_tokens     = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_belief_tokens", 3));
+    m->max_belief_candidates = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_belief_candidates", 2));
+    m->history_dim           = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.history_dim", 512));
+    m->decoder_layers        = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.decoder_layers", 6));
+    m->decoder_heads         = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.decoder_heads", 8));
+    m->head_dim              = m->history_dim / m->decoder_heads;
+    m->max_game_horizon      = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_game_horizon", 177));
+    m->cand_vocab_size       = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.yomi.cand_vocab_size", 46));
+    m->rms_norm_eps          = get_f32(m->gguf_ctx, "ddz.rms_norm_eps", 1e-6f);
+    m->rope_theta            = get_f32(m->gguf_ctx, "ddz.rope_theta", 10000.0f);
+    m->use_gated_attention   = get_bool(m->gguf_ctx, "ddz.use_gated_attention", true);
+
+    m->obs_embed       = req_tensor(m->data_ctx, "obs_embed.weight");
+    m->belief_in_embed = req_tensor(m->data_ctx, "belief_in_embed.weight");
+    m->segment_embed   = req_tensor(m->data_ctx, "segment_embed.weight");
+    m->state_mlp_w     = req_tensor(m->data_ctx, "state_mlp.weight");
+    m->state_mlp_b     = opt_tensor(m->data_ctx, "state_mlp.bias");
+
+    m->decoder.resize(static_cast<size_t>(m->decoder_layers));
+    for (int i = 0; i < m->decoder_layers; ++i) {
+        const std::string p = "decoder.layers." + std::to_string(i) + ".";
+        auto& lw = m->decoder[i];
+        lw.input_layernorm          = req_tensor(m->data_ctx, p + "input_layernorm.weight");
+        lw.q_proj                   = req_tensor(m->data_ctx, p + "self_attn.q_proj.weight");
+        lw.k_proj                   = req_tensor(m->data_ctx, p + "self_attn.k_proj.weight");
+        lw.v_proj                   = req_tensor(m->data_ctx, p + "self_attn.v_proj.weight");
+        lw.o_proj                   = req_tensor(m->data_ctx, p + "self_attn.o_proj.weight");
+        lw.gate_proj_w              = opt_tensor(m->data_ctx, p + "self_attn.gate_proj.weight");
+        lw.gate_proj_b              = opt_tensor(m->data_ctx, p + "self_attn.gate_proj.bias");
+        lw.post_attention_layernorm = req_tensor(m->data_ctx, p + "post_attention_layernorm.weight");
+        lw.mlp_gate                 = req_tensor(m->data_ctx, p + "mlp.gate_proj.weight");
+        lw.mlp_up                   = req_tensor(m->data_ctx, p + "mlp.up_proj.weight");
+        lw.mlp_down                 = req_tensor(m->data_ctx, p + "mlp.down_proj.weight");
+    }
+    m->decoder_norm    = req_tensor(m->data_ctx, "decoder.norm.weight");
+    m->cand_vocab_proj = req_tensor(m->data_ctx, "yomi.cand_vocab_proj");
+    if (ggml_tensor* cb = opt_tensor(m->data_ctx, "candidate_logit_head.bias")) {
+        m->candidate_logit_bias = *reinterpret_cast<const float*>(cb->data);
+    }
+    return m;
+}
+
+CriticModel::~CriticModel() {
+    if (data_ctx) ggml_free(data_ctx);
+    if (gguf_ctx) gguf_free(gguf_ctx);
+}
+
+std::shared_ptr<CriticModel> CriticModel::load(const std::string& gguf_path) {
+    auto m = std::make_shared<CriticModel>();
+    gguf_init_params params{};
+    params.no_alloc = false;
+    params.ctx      = &m->data_ctx;
+
+    m->gguf_ctx = gguf_init_from_file(gguf_path.c_str(), params);
+    if (!m->gguf_ctx || !m->data_ctx) {
+        throw std::runtime_error("Failed to load Critic GGUF file: " + gguf_path);
+    }
+
+    const std::string kind = get_str(m->gguf_ctx, "ddz.model_kind");
+    if (kind != "critic") {
+        throw std::runtime_error("Expected ddz.model_kind='critic', got '" + kind + "' in " + gguf_path);
+    }
+
+    m->quant_mode          = get_str(m->gguf_ctx, "ddz.quant_mode", "fp32");
+    m->num_players         = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.num_players", 3));
+    m->num_tokens          = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.num_tokens", 91));
+    m->pad_token_id        = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.pad_token_id", 0));
+    m->num_channels        = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.num_channels", 288));
+    m->max_game_horizon    = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.max_game_horizon", 177));
+    m->history_dim         = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.history_dim", 256));
+    m->feature_dim         = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.feature_dim", 384));
+    m->decoder_layers      = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.decoder_layers", 6));
+    m->decoder_heads       = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.decoder_heads", 8));
+    m->head_dim            = m->history_dim / m->decoder_heads;
+    m->state_layers        = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.state_layers", 4));
+    m->fuse_layers         = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.fuse_layers", 2));
+    m->rms_norm_eps        = get_f32(m->gguf_ctx, "ddz.rms_norm_eps", 1e-6f);
+    m->rope_theta          = get_f32(m->gguf_ctx, "ddz.rope_theta", 10000.0f);
+    m->use_gated_attention = get_bool(m->gguf_ctx, "ddz.use_gated_attention", true);
+
+    m->state_tokens_embed = req_tensor(m->data_ctx, "state_tokens_embed.weight");
+    m->state_player_embed = req_tensor(m->data_ctx, "state_player_embed.weight");
+
+    m->decoder.resize(static_cast<size_t>(m->decoder_layers));
+    for (int i = 0; i < m->decoder_layers; ++i) {
+        const std::string p = "decoder.layers." + std::to_string(i) + ".";
+        auto& lw = m->decoder[i];
+        lw.input_layernorm          = req_tensor(m->data_ctx, p + "input_layernorm.weight");
+        lw.q_proj                   = req_tensor(m->data_ctx, p + "self_attn.q_proj.weight");
+        lw.k_proj                   = req_tensor(m->data_ctx, p + "self_attn.k_proj.weight");
+        lw.v_proj                   = req_tensor(m->data_ctx, p + "self_attn.v_proj.weight");
+        lw.o_proj                   = req_tensor(m->data_ctx, p + "self_attn.o_proj.weight");
+        lw.gate_proj_w              = opt_tensor(m->data_ctx, p + "self_attn.gate_proj.weight");
+        lw.gate_proj_b              = opt_tensor(m->data_ctx, p + "self_attn.gate_proj.bias");
+        lw.post_attention_layernorm = req_tensor(m->data_ctx, p + "post_attention_layernorm.weight");
+        lw.mlp_gate                 = req_tensor(m->data_ctx, p + "mlp.gate_proj.weight");
+        lw.mlp_up                   = req_tensor(m->data_ctx, p + "mlp.up_proj.weight");
+        lw.mlp_down                 = req_tensor(m->data_ctx, p + "mlp.down_proj.weight");
+    }
+    m->decoder_norm   = req_tensor(m->data_ctx, "decoder.norm.weight");
+    m->state_mlp_in_w = req_tensor(m->data_ctx, "state_mlp.0.weight");
+    m->state_mlp_in_b = opt_tensor(m->data_ctx, "state_mlp.0.bias");
+
+    m->state_res_mlp.layers.resize(static_cast<size_t>(m->state_layers));
+    for (int i = 0; i < m->state_layers; ++i) {
+        const std::string p = "state_mlp.1.layers." + std::to_string(i) + ".";
+        auto& rl = m->state_res_mlp.layers[i];
+        rl.norm = req_tensor(m->data_ctx, p + "norm.weight");
+        rl.gate = req_tensor(m->data_ctx, p + "mlp.gate_proj.weight");
+        rl.up   = req_tensor(m->data_ctx, p + "mlp.up_proj.weight");
+        rl.down = req_tensor(m->data_ctx, p + "mlp.down_proj.weight");
+    }
+    m->state_res_mlp.output_norm = req_tensor(m->data_ctx, "state_mlp.1.output_norm.weight");
+
+    m->critic_mixer.layers.resize(static_cast<size_t>(m->fuse_layers));
+    for (int i = 0; i < m->fuse_layers; ++i) {
+        const std::string p = "critic_mixer.layers." + std::to_string(i) + ".";
+        auto& rl = m->critic_mixer.layers[i];
+        rl.norm = req_tensor(m->data_ctx, p + "norm.weight");
+        rl.gate = req_tensor(m->data_ctx, p + "mlp.gate_proj.weight");
+        rl.up   = req_tensor(m->data_ctx, p + "mlp.up_proj.weight");
+        rl.down = req_tensor(m->data_ctx, p + "mlp.down_proj.weight");
+    }
+    m->critic_mixer.output_norm = req_tensor(m->data_ctx, "critic_mixer.output_norm.weight");
+
+    if (ggml_tensor* vb = opt_tensor(m->data_ctx, "value_head.bias")) {
+        m->value_head_bias = *reinterpret_cast<const float*>(vb->data);
+    }
+
+    m->action_vocab.num_valid      = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.action_vocab.num_valid", 0));
+    m->action_vocab.num_tokens     = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.action_vocab.num_tokens", 91));
+    m->action_vocab.feature_dim    = m->feature_dim;
+    m->action_vocab.flat_table_len = static_cast<int32_t>(get_u32(m->gguf_ctx, "ddz.action_vocab.flat_table_len", 0));
+
+    const int64_t strides_key = gguf_find_key(m->gguf_ctx, "ddz.action_vocab.strides");
+    if (strides_key < 0 || gguf_get_arr_n(m->gguf_ctx, strides_key) != 5) {
+        throw std::runtime_error("Missing or invalid ddz.action_vocab.strides in " + gguf_path);
+    }
+    const auto arr_type = gguf_get_arr_type(m->gguf_ctx, strides_key);
+    const void* arr_ptr = gguf_get_arr_data(m->gguf_ctx, strides_key);
+    for (int s = 0; s < 5; ++s) {
+        if (arr_type == GGUF_TYPE_INT64) {
+            m->action_vocab.strides[s] = static_cast<int32_t>(reinterpret_cast<const int64_t*>(arr_ptr)[s]);
+        } else if (arr_type == GGUF_TYPE_INT32) {
+            m->action_vocab.strides[s] = reinterpret_cast<const int32_t*>(arr_ptr)[s];
+        } else if (arr_type == GGUF_TYPE_UINT32) {
+            m->action_vocab.strides[s] = static_cast<int32_t>(reinterpret_cast<const uint32_t*>(arr_ptr)[s]);
+        } else if (arr_type == GGUF_TYPE_UINT64) {
+            m->action_vocab.strides[s] = static_cast<int32_t>(reinterpret_cast<const uint64_t*>(arr_ptr)[s]);
+        } else {
+            throw std::runtime_error("Unsupported strides array type in Critic GGUF");
+        }
+    }
+    ggml_tensor* t_luts   = req_tensor(m->data_ctx, "action_vocab.slot_luts");
+    ggml_tensor* t_flat   = req_tensor(m->data_ctx, "action_vocab.flat_table");
+    ggml_tensor* t_scored = req_tensor(m->data_ctx, "action_vocab.scored");
+    m->action_vocab.slot_luts  = reinterpret_cast<const int32_t*>(t_luts->data);
+    m->action_vocab.flat_table = reinterpret_cast<const int32_t*>(t_flat->data);
+    m->action_vocab.scored     = reinterpret_cast<const float*>(t_scored->data);
+
+    return m;
+}
+
 } // namespace ddz
