@@ -122,6 +122,77 @@ YOMI_METRIC_SPECS: tuple[dict[str, str], ...] = (
 
 YOMI_METRIC_KEYS: tuple[str, ...] = tuple(spec["key"] for spec in YOMI_METRIC_SPECS)
 
+# Dedicated playing-strength charts (rendered above core loss curves when present).
+STRENGTH_METRIC_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "probe/anchor0_wp",
+        "title": "vs BASE_26411 贪心胜率",
+        "unit": "%",
+        "scale": 100.0,
+        "ref_line": 50.0,
+        "color": "#34d399",
+        "desc": "每 250 iter 对固定外部锚点 BASE_26411 的 1,024 局配对贪心胜率（>50% 即领先）",
+    },
+    {
+        "key": "probe/anchor0_adp",
+        "title": "vs BASE_26411 平均分差 (ADP)",
+        "unit": "",
+        "scale": 1.0,
+        "ref_line": 0.0,
+        "color": "#2dd4bf",
+        "desc": "对 BASE_26411 的角色均值每局得分差（>0 为净胜）",
+    },
+    {
+        "key": "probe/anchor1_wp",
+        "title": "vs P2B_CHAMP 贪心胜率",
+        "unit": "%",
+        "scale": 100.0,
+        "ref_line": 50.0,
+        "color": "#38bdf8",
+        "desc": "对上一代单权重冠军 P2B_EI_CHAMP 的 1,024 局配对贪心胜率（>50% 即超越）",
+    },
+    {
+        "key": "probe/anchor1_adp",
+        "title": "vs P2B_CHAMP 平均分差 (ADP)",
+        "unit": "",
+        "scale": 1.0,
+        "ref_line": 0.0,
+        "color": "#60a5fa",
+        "desc": "对上一代冠军 P2B_EI_CHAMP 的角色均值每局得分差（>0 为净胜）",
+    },
+    {
+        "key": "opponent_pool/role_avg_wp",
+        "title": "对手池实时角色均胜率",
+        "unit": "%",
+        "scale": 100.0,
+        "ref_line": 50.0,
+        "color": "#f59e0b",
+        "desc": "训练中 25% 历史对手池采样对局的角色均胜率（高频连续走势）",
+    },
+    {
+        "key": "opponent_pool/anchor_adp",
+        "title": "对手池固定锚点实时 ADP",
+        "unit": "",
+        "scale": 1.0,
+        "ref_line": 0.0,
+        "color": "#a78bfa",
+        "desc": "训练中命中固定锚点对局的实时角色均分差（高频连续走势）",
+    },
+)
+
+STRENGTH_METRIC_KEYS: tuple[str, ...] = tuple(str(spec["key"]) for spec in STRENGTH_METRIC_SPECS)
+
+_PROBE_HISTORY_KEYS: tuple[str, ...] = (
+    "probe/anchor0_wp",
+    "probe/anchor0_adp",
+    "probe/anchor0_ll_wp",
+    "probe/anchor0_pe_wp",
+    "probe/anchor1_wp",
+    "probe/anchor1_adp",
+    "probe/anchor1_ll_wp",
+    "probe/anchor1_pe_wp",
+)
+
 _AUX_SUMMARY_KEYS: tuple[str, ...] = (
     "statistics/env_steps_total",
     "statistics/game_steps_total",
@@ -133,9 +204,18 @@ _AUX_SUMMARY_KEYS: tuple[str, ...] = (
     "buffer/replay_buffer_size",
     "probe/anchor0_wp",
     "probe/anchor0_adp",
+    "probe/anchor0_ll_wp",
+    "probe/anchor0_pe_wp",
     "probe/anchor1_wp",
     "probe/anchor1_adp",
+    "probe/anchor1_ll_wp",
+    "probe/anchor1_pe_wp",
     "opponent_pool/role_avg_wp",
+    "opponent_pool/role_avg_adp",
+    "opponent_pool/landlord_wp",
+    "opponent_pool/peasant_wp",
+    "opponent_pool/anchor_wp",
+    "opponent_pool/anchor_adp",
 )
 
 _YOMI_AUX_SUMMARY_KEYS: tuple[str, ...] = (
@@ -609,8 +689,10 @@ def build_experiment_snapshot(
     metric_specs = YOMI_METRIC_SPECS if is_yomi else PRIMARY_METRIC_SPECS
     metric_keys = YOMI_METRIC_KEYS if is_yomi else PRIMARY_METRIC_KEYS
     aux_keys = _YOMI_AUX_SUMMARY_KEYS if is_yomi else _AUX_SUMMARY_KEYS
+    extra_tracked = () if is_yomi else tuple(dict.fromkeys((*STRENGTH_METRIC_KEYS, *_PROBE_HISTORY_KEYS)))
+    all_tracked = tuple(dict.fromkeys((*metric_keys, *extra_tracked)))
 
-    parsed = parse_metrics_csv(metrics_csv, tracked_keys = metric_keys, summary_keys = aux_keys)
+    parsed = parse_metrics_csv(metrics_csv, tracked_keys = all_tracked, summary_keys = aux_keys)
     raw_train_args = [str(a) for a in launch_cfg.get("train_args", [])] if isinstance(launch_cfg.get("train_args"), list) else []
     if not raw_train_args and live_proc is not None:
         raw_train_args = list(live_proc["argv"])
@@ -769,6 +851,44 @@ def build_experiment_snapshot(
             "max": round(max(raw_vals), 6) if raw_vals else None,
         }
 
+    strength_charts: dict[str, dict[str, Any]] = {}
+    strength_metric_order: list[str] = []
+    probe_history: list[dict[str, Any]] = []
+    if not is_yomi:
+        for spec in STRENGTH_METRIC_SPECS:
+            key = str(spec["key"])
+            raw_steps, raw_vals = parsed["series"].get(key, ([], []))
+            if not raw_steps:
+                continue
+            scale = float(spec.get("scale", 1.0))
+            scaled_vals = [v * scale for v in raw_vals]
+            ds_steps, ds_vals = downsample_series(raw_steps, scaled_vals, max_points = max_points)
+            strength_metric_order.append(key)
+            strength_charts[key] = {
+                "key": key,
+                "title": spec["title"],
+                "unit": spec["unit"],
+                "color": spec["color"],
+                "desc": spec["desc"],
+                "ref_line": spec.get("ref_line"),
+                "raw_count": len(raw_steps),
+                "steps": ds_steps,
+                "values": [round(v, 4) for v in ds_vals],
+                "latest": round(scaled_vals[-1], 4) if scaled_vals else None,
+                "min": round(min(scaled_vals), 4) if scaled_vals else None,
+                "max": round(max(scaled_vals), 4) if scaled_vals else None,
+            }
+
+        # Build chronological greedy probe history table (including LL / PE breakdown)
+        probe_by_step: dict[int, dict[str, Any]] = {}
+        for pkey in _PROBE_HISTORY_KEYS:
+            short_k = pkey.split("/", 1)[1]
+            p_steps, p_vals = parsed["series"].get(pkey, ([], []))
+            for st_i, val_i in zip(p_steps, p_vals):
+                row = probe_by_step.setdefault(int(st_i), {"step": int(st_i)})
+                row[short_k] = round(float(val_i), 5)
+        probe_history = [probe_by_step[s] for s in sorted(probe_by_step.keys())]
+
     summary = {
         "experiment_id": exp_id,
         "status": status,
@@ -811,6 +931,9 @@ def build_experiment_snapshot(
         "summary": summary,
         "metric_order": list(metric_keys),
         "charts": charts,
+        "strength_metric_order": strength_metric_order,
+        "strength_charts": strength_charts,
+        "probe_history": probe_history,
     }
 
 

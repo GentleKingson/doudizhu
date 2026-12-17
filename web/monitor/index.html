@@ -302,6 +302,74 @@
     color: var(--text);
   }
   .probe-pill strong { color: #34d399; }
+  .probe-pill .role-sub { color: var(--muted); font-size: 11px; }
+
+  /* Strength Section & Tables */
+  .strength-section { display: none; margin-bottom: 16px; }
+  .strength-section.show { display: block; }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 12px 0 8px;
+    padding: 0 2px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .section-head span.sub { font-size: 12px; font-weight: 400; color: var(--muted); }
+  .table-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    overflow-x: auto;
+  }
+  .data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .data-table th {
+    text-align: left;
+    color: var(--muted);
+    font-weight: 500;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .data-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.45);
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .data-table tr:last-child td { border-bottom: none; }
+  .val-pos { color: #34d399; font-weight: 600; }
+  .val-neg { color: #fb7185; font-weight: 600; }
+  .val-neu { color: #cbd5e1; }
+  .v2-gates-section { display: none; margin-top: 16px; }
+  .v2-gates-section.show { display: block; }
+  .v2-gates-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 960px) { .v2-gates-grid { grid-template-columns: 1fr; } }
+  .elo-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+  .elo-chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .elo-chip .tname { color: var(--muted); font-size: 11px; display: block; }
+  .elo-chip .tval { color: #38bdf8; font-weight: 700; font-size: 14px; }
 
   /* Chart Grid */
   .chart-toolbar {
@@ -454,12 +522,29 @@
 
   <div id="probeStrip" class="probe-strip"></div>
 
+  <section id="strengthSection" class="strength-section">
+    <div class="section-head">
+      <span>牌力实时追踪（贪心探针 &amp; 对手池走势）</span>
+      <span class="sub">虚线为 50% 胜率 / 0.0 分差基准线 · 支持联动缩放</span>
+    </div>
+    <div id="probeTableBox" class="table-card" style="display:none;"></div>
+    <div id="strengthChartGrid" class="chart-grid"></div>
+  </section>
+
   <div class="chart-toolbar">
     <span>核心收敛曲线（横向拖拽框选或 Shift+滚轮缩放 · 双击/Esc 重置 · 悬停查看精确数值）</span>
     <span id="zoomHint" style="font-family:var(--mono);color:#38bdf8;cursor:pointer;"></span>
   </div>
 
   <section id="chartGrid" class="chart-grid"></section>
+
+  <section id="v2GatesSection" class="v2-gates-section">
+    <div class="section-head">
+      <span>V2 全链路阶段门禁 &amp; 7 档牌力总览</span>
+      <span id="v2GatesUpdated" class="sub"></span>
+    </div>
+    <div id="v2GatesGrid" class="v2-gates-grid"></div>
+  </section>
 
   <div class="footer-note">
     静态快照直出模式 (Nginx + Atomic JSON) · 零外部 CDN 依赖 · 零训练性能开销
@@ -517,6 +602,12 @@
     gpuPanel: document.getElementById("gpuPanel"),
     gpuGrid: document.getElementById("gpuGrid"),
     probeStrip: document.getElementById("probeStrip"),
+    strengthSection: document.getElementById("strengthSection"),
+    probeTableBox: document.getElementById("probeTableBox"),
+    strengthChartGrid: document.getElementById("strengthChartGrid"),
+    v2GatesSection: document.getElementById("v2GatesSection"),
+    v2GatesGrid: document.getElementById("v2GatesGrid"),
+    v2GatesUpdated: document.getElementById("v2GatesUpdated"),
     chartGrid: document.getElementById("chartGrid"),
     zoomHint: document.getElementById("zoomHint"),
     tooltip: document.getElementById("tooltip"),
@@ -688,15 +779,27 @@
     if (m["probe/anchor0_wp"] !== undefined) {
       const adp0 = m["probe/anchor0_adp"];
       const adpStr = adp0 !== undefined ? ` / ADP ${adp0 >= 0 ? "+" : ""}${adp0.toFixed(4)}` : "";
-      pills.push(`<span class="probe-pill">vs Anchor0 (BASE) <strong>${(m["probe/anchor0_wp"] * 100).toFixed(2)}%</strong>${adpStr}</span>`);
+      const ll0 = m["probe/anchor0_ll_wp"];
+      const pe0 = m["probe/anchor0_pe_wp"];
+      const roleStr = (ll0 !== undefined && pe0 !== undefined)
+        ? ` <span class="role-sub">(地主 ${(ll0 * 100).toFixed(1)}% / 农民 ${(pe0 * 100).toFixed(1)}%)</span>`
+        : "";
+      pills.push(`<span class="probe-pill">vs BASE <strong>${(m["probe/anchor0_wp"] * 100).toFixed(2)}%</strong>${adpStr}${roleStr}</span>`);
     }
     if (m["probe/anchor1_wp"] !== undefined) {
       const adp1 = m["probe/anchor1_adp"];
       const adpStr = adp1 !== undefined ? ` / ADP ${adp1 >= 0 ? "+" : ""}${adp1.toFixed(4)}` : "";
-      pills.push(`<span class="probe-pill">vs Anchor1 (CHAMP) <strong>${(m["probe/anchor1_wp"] * 100).toFixed(2)}%</strong>${adpStr}</span>`);
+      const ll1 = m["probe/anchor1_ll_wp"];
+      const pe1 = m["probe/anchor1_pe_wp"];
+      const roleStr = (ll1 !== undefined && pe1 !== undefined)
+        ? ` <span class="role-sub">(地主 ${(ll1 * 100).toFixed(1)}% / 农民 ${(pe1 * 100).toFixed(1)}%)</span>`
+        : "";
+      pills.push(`<span class="probe-pill">vs P2B_CHAMP <strong>${(m["probe/anchor1_wp"] * 100).toFixed(2)}%</strong>${adpStr}${roleStr}</span>`);
     }
     if (m["opponent_pool/role_avg_wp"] !== undefined) {
-      pills.push(`<span class="probe-pill">对手池均胜率 <strong>${(m["opponent_pool/role_avg_wp"] * 100).toFixed(2)}%</strong></span>`);
+      const adpOp = m["opponent_pool/anchor_adp"];
+      const adpStr = adpOp !== undefined ? ` / 锚点ADP ${adpOp >= 0 ? "+" : ""}${adpOp.toFixed(3)}` : "";
+      pills.push(`<span class="probe-pill">对手池实时胜率 <strong>${(m["opponent_pool/role_avg_wp"] * 100).toFixed(2)}%</strong>${adpStr}</span>`);
     }
     if (!pills.length) {
       els.probeStrip.classList.remove("show");
@@ -704,7 +807,61 @@
       return;
     }
     els.probeStrip.classList.add("show");
-    els.probeStrip.innerHTML = `<span>训中贪心探针</span>${pills.join("")}`;
+    els.probeStrip.innerHTML = `<span>实时牌力摘要</span>${pills.join("")}`;
+  }
+
+  function fmtWpCell(v) {
+    if (v === undefined || v === null) return `<span class="val-neu">--</span>`;
+    const pct = (v * 100).toFixed(2) + "%";
+    const cls = v > 0.5005 ? "val-pos" : v < 0.4995 ? "val-neg" : "val-neu";
+    return `<span class="${cls}">${pct}</span>`;
+  }
+
+  function fmtAdpCell(v) {
+    if (v === undefined || v === null) return `<span class="val-neu">--</span>`;
+    const s = (v >= 0 ? "+" : "") + v.toFixed(4);
+    const cls = v > 0.002 ? "val-pos" : v < -0.002 ? "val-neg" : "val-neu";
+    return `<span class="${cls}">${s}</span>`;
+  }
+
+  function renderProbeHistory(history) {
+    if (!Array.isArray(history) || !history.length) {
+      els.probeTableBox.style.display = "none";
+      els.probeTableBox.innerHTML = "";
+      return false;
+    }
+    const hasA1 = history.some((r) => r.anchor1_wp !== undefined);
+    const rowsHtml = history
+      .slice()
+      .reverse()
+      .map((r) => {
+        const a0Role = (r.anchor0_ll_wp !== undefined && r.anchor0_pe_wp !== undefined)
+          ? `${(r.anchor0_ll_wp * 100).toFixed(2)}% / ${(r.anchor0_pe_wp * 100).toFixed(2)}%`
+          : "--";
+        const a1Role = (r.anchor1_ll_wp !== undefined && r.anchor1_pe_wp !== undefined)
+          ? `${(r.anchor1_ll_wp * 100).toFixed(2)}% / ${(r.anchor1_pe_wp * 100).toFixed(2)}%`
+          : "--";
+        return (
+          `<tr>` +
+          `<td><strong>iter ${fmtInt(r.step)}</strong></td>` +
+          `<td>${fmtWpCell(r.anchor0_wp)}</td>` +
+          `<td>${fmtAdpCell(r.anchor0_adp)}</td>` +
+          `<td class="val-neu">${a0Role}</td>` +
+          (hasA1
+            ? `<td>${fmtWpCell(r.anchor1_wp)}</td><td>${fmtAdpCell(r.anchor1_adp)}</td><td class="val-neu">${a1Role}</td>`
+            : "") +
+          `</tr>`
+        );
+      })
+      .join("");
+    els.probeTableBox.innerHTML =
+      `<table class="data-table"><thead><tr>` +
+      `<th>探针轮次 (1,024局配对)</th>` +
+      `<th>vs BASE 胜率</th><th>vs BASE ADP</th><th>vs BASE 地主 / 农民</th>` +
+      (hasA1 ? `<th>vs P2B_CHAMP 胜率</th><th>vs P2B_CHAMP ADP</th><th>vs P2B 地主 / 农民</th>` : "") +
+      `</tr></thead><tbody>${rowsHtml}</tbody></table>`;
+    els.probeTableBox.style.display = "block";
+    return true;
   }
 
   function renderKPIs(summary) {
@@ -880,6 +1037,11 @@
       if (sm[i] < yMin) yMin = sm[i];
       if (sm[i] > yMax) yMax = sm[i];
     }
+    if (chart.ref_line !== undefined && chart.ref_line !== null && Number.isFinite(Number(chart.ref_line))) {
+      const rl = Number(chart.ref_line);
+      if (rl < yMin) yMin = rl;
+      if (rl > yMax) yMax = rl;
+    }
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) { yMin = 0; yMax = 1; }
     if (yMax - yMin < 1e-9) {
       const delta = Math.abs(yMax) * 0.1 || 0.1;
@@ -935,6 +1097,29 @@
     ctx.lineTo(pad.l + pw, pad.t + ph);
     ctx.stroke();
 
+    // Optional horizontal reference baseline (e.g. 50% WP or 0.0 ADP)
+    if (chart.ref_line !== undefined && chart.ref_line !== null && Number.isFinite(Number(chart.ref_line))) {
+      const rl = Number(chart.ref_line);
+      const ry = Math.round(yToPx(rl)) + 0.5;
+      if (ry >= pad.t && ry <= pad.t + ph) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pad.l, ry);
+        ctx.lineTo(pad.l + pw, ry);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+        ctx.textAlign = "right";
+        const refTxt = chart.unit === "%" ? `${rl}% 基准` : `${rl} 基准`;
+        ctx.fillText(refTxt, pad.l + pw - 4, ry - 4);
+        ctx.restore();
+      }
+    }
+
     // Raw line (faint when smoothing > 0)
     if (state.smoothing > 0) {
       ctx.strokeStyle = chart.color + "40";
@@ -950,7 +1135,7 @@
     }
 
     // Primary line (smoothed if smoothing > 0, else raw)
-    const activeVals = state.smoothing > 0 ? sm : raw;
+    const activeVals = state.smoothing > 0 && steps.length > 25 ? sm : raw;
     ctx.strokeStyle = chart.color;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
@@ -961,6 +1146,16 @@
       else ctx.lineTo(px, py);
     }
     ctx.stroke();
+
+    // Sparse series point markers (e.g. periodic greedy probes)
+    if (steps.length <= 25) {
+      ctx.fillStyle = chart.color;
+      for (let i = 0; i < steps.length; i++) {
+        ctx.beginPath();
+        ctx.arc(xToPx(steps[i]), yToPx(activeVals[i]), 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     // Latest point dot
     const lastX = xToPx(steps[steps.length - 1]);
@@ -1219,13 +1414,7 @@
     }
   });
 
-  function renderCharts(snapshot) {
-    const order = snapshot.metric_order || Object.keys(snapshot.charts || {});
-    const charts = snapshot.charts || {};
-    state.activeDrag = null;
-    els.chartGrid.innerHTML = "";
-    state.chartViews = [];
-
+  function appendChartCards(container, order, charts) {
     for (const key of order) {
       const chart = charts[key];
       if (!chart) continue;
@@ -1241,7 +1430,7 @@
       latest.className = "chart-latest";
       latest.style.color = chart.color || "#38bdf8";
       latest.textContent = chart.latest !== null && chart.latest !== undefined
-        ? `${fmtMetricVal(chart.latest)}${chart.unit ? " " + chart.unit : ""}`
+        ? `${fmtMetricVal(chart.latest)}${chart.unit ? (chart.unit === "%" ? "%" : " " + chart.unit) : ""}`
         : "--";
       head.appendChild(title);
       head.appendChild(latest);
@@ -1258,13 +1447,134 @@
       card.appendChild(head);
       card.appendChild(desc);
       card.appendChild(box);
-      els.chartGrid.appendChild(card);
+      container.appendChild(card);
 
       const view = { canvas, chart, hoverIdx: null, drag: null, renderMeta: null };
       attachChartInteractions(view);
       state.chartViews.push(view);
     }
+  }
+
+  function renderCharts(snapshot) {
+    const order = snapshot.metric_order || Object.keys(snapshot.charts || {});
+    const charts = snapshot.charts || {};
+    const sOrder = snapshot.strength_metric_order || [];
+    const sCharts = snapshot.strength_charts || {};
+
+    state.activeDrag = null;
+    els.strengthChartGrid.innerHTML = "";
+    els.chartGrid.innerHTML = "";
+    state.chartViews = [];
+
+    const hasProbeTbl = renderProbeHistory(snapshot.probe_history || []);
+    const hasStrengthCharts = sOrder.length > 0;
+    if (hasProbeTbl || hasStrengthCharts) {
+      els.strengthSection.classList.add("show");
+      appendChartCards(els.strengthChartGrid, sOrder, sCharts);
+    } else {
+      els.strengthSection.classList.remove("show");
+    }
+
+    appendChartCards(els.chartGrid, order, charts);
     redrawAllCharts();
+  }
+
+  function renderV2Gates(data) {
+    if (!data || typeof data !== "object") {
+      els.v2GatesSection.classList.remove("show");
+      return;
+    }
+    const cards = [];
+
+    // 1. Stage 1 Baseline Elo (or Stage 3 V2 Elo when ready)
+    const eloSrc = data.stage3_rr_elo || data.stage1_rr_elo;
+    if (eloSrc && eloSrc.elo) {
+      const tag = data.stage3_rr_elo ? "Stage 3 新 7 档循环赛 Elo" : "Stage 1 旧基线 6 路循环赛 Elo（对照基准）";
+      const entries = Object.entries(eloSrc.elo).sort((a, b) => a[1] - b[1]);
+      const chips = entries
+        .map(([k, v]) => `<div class="elo-chip"><span class="tname">${k}</span><span class="tval">${Number(v).toFixed(1)}</span></div>`)
+        .join("");
+      cards.push(
+        `<div class="table-card"><div class="chart-title" style="margin-bottom:4px;">${tag}</div>` +
+        `<div class="chart-desc">锚点 BASE_26411 = 1500.0 · 配对重复发牌 Bradley-Terry 拟合</div>` +
+        `<div class="elo-chips">${chips}</div></div>`
+      );
+    }
+
+    // 2. Stage 2B Gate
+    if (data.stage2b && Array.isArray(data.stage2b.candidates)) {
+      const rows = data.stage2b.candidates
+        .map((c) => `<tr><td><strong>${c.name}</strong></td><td>${fmtWpCell(c.vs_base_wp)}</td><td>${fmtAdpCell(c.vs_base_adp)}</td><td>${fmtWpCell(c.vs_p2b_wp)}</td><td>${fmtAdpCell(c.vs_p2b_adp)}</td></tr>`)
+        .join("");
+      cards.push(
+        `<div class="table-card"><div class="chart-title" style="margin-bottom:4px;">Stage 2B 离线搜索蒸馏门禁 (2,560 局)</div>` +
+        `<table class="data-table"><thead><tr><th>候选</th><th>vs BASE</th><th>ADP</th><th>vs P2B</th><th>ADP</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      );
+    }
+
+    // 3. Stage 2C 10240g Confirm Gate
+    if (data.stage2c && Array.isArray(data.stage2c.confirm_10240g)) {
+      const list = data.stage2c.p2b_ref_10240g
+        ? [data.stage2c.p2b_ref_10240g, ...data.stage2c.confirm_10240g]
+        : data.stage2c.confirm_10240g;
+      const rows = list
+        .map((c) => `<tr><td><strong>${c.name}</strong></td><td>${fmtWpCell(c.vs_base_wp)}</td><td>${fmtAdpCell(c.vs_base_adp)}</td><td>${fmtWpCell(c.vs_p2b_wp)}</td><td>${fmtAdpCell(c.vs_p2b_adp)}</td></tr>`)
+        .join("");
+      cards.push(
+        `<div class="table-card"><div class="chart-title" style="margin-bottom:4px;">Stage 2C VRPO 盲测门禁 (10,240 局)</div>` +
+        `<table class="data-table"><thead><tr><th>候选</th><th>vs BASE</th><th>ADP</th><th>vs P2B</th><th>ADP</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      );
+    }
+
+    // 4. Stage 2D Dual-Role Confirm Gate
+    if (data.stage2d && data.stage2d.confirm_10240g_vs_base) {
+      const items = [
+        ["vs BASE_26411", data.stage2d.confirm_10240g_vs_base],
+        ["vs L4_V2 单权重", data.stage2d.confirm_10240g_vs_l4_v2],
+        ["vs P2B_CHAMP", data.stage2d.confirm_10240g_vs_p2b],
+      ].filter((x) => x[1]);
+      const rows = items
+        .map(([lbl, r]) => `<tr><td><strong>${lbl}</strong></td><td>${fmtWpCell(r.role_avg_wp)}</td><td>${fmtAdpCell(r.role_avg_adp)}</td><td>${(r.ll_wp * 100).toFixed(2)}% / ${(r.pe_wp * 100).toFixed(2)}%</td></tr>`)
+        .join("");
+      cards.push(
+        `<div class="table-card"><div class="chart-title" style="margin-bottom:4px;">Stage 2D 地主/农民双权重门禁 (10,240 局)</div>` +
+        `<table class="data-table"><thead><tr><th>对手</th><th>总胜率</th><th>ADP</th><th>地主 / 农民</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      );
+    }
+
+    // 5. Stage 3 7-Tier Calibration Table
+    if (data.stage3_tiers) {
+      const order = ["L0", "L1", "L2", "L3", "L4", "L5", "L6"];
+      const rows = order
+        .filter((k) => data.stage3_tiers[k])
+        .map((k) => {
+          const r = data.stage3_tiers[k];
+          return `<tr><td><strong>${k}</strong></td><td>${fmtWpCell(r.role_avg_wp)}</td><td>${fmtAdpCell(r.role_avg_adp)}</td><td>${(r.landlord_wp * 100).toFixed(1)}% / ${(r.peasants_wp * 100).toFixed(1)}%</td></tr>`;
+        })
+        .join("");
+      if (rows) {
+        cards.push(
+          `<div class="table-card"><div class="chart-title" style="margin-bottom:4px;">Stage 3 全 7 档盲测标定 (seed=20269999 vs BASE)</div>` +
+          `<table class="data-table"><thead><tr><th>档位</th><th>总胜率</th><th>ADP</th><th>地主 / 农民</th></tr></thead><tbody>${rows}</tbody></table></div>`
+        );
+      }
+    }
+
+    if (!cards.length) {
+      els.v2GatesSection.classList.remove("show");
+      return;
+    }
+    els.v2GatesUpdated.textContent = data.updated_at_unix ? `汇总于 ${fmtAgo(data.updated_at_unix)}` : "";
+    els.v2GatesGrid.innerHTML = cards.join("");
+    els.v2GatesSection.classList.add("show");
+  }
+
+  async function refreshV2Gates() {
+    try {
+      const res = await fetch(`data/v2_gates.json?t=${Date.now()}`, { cache: "no-store" });
+      if (!res.ok) return;
+      renderV2Gates(await res.json());
+    } catch (_) {}
   }
 
   async function loadSelectedExperiment(shouldResetZoom = false) {
@@ -1290,6 +1600,7 @@
       } else {
         showAlert("当前未发现实验数据，请运行 scripts/build_monitor_site.py 或启动训练。");
       }
+      refreshV2Gates();
     } catch (err) {
       showAlert(`拉取监控索引失败：${err.message}`);
     }
