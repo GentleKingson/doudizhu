@@ -14,10 +14,41 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import torch
+
 from marvel.policy_controls import PolicyControlConfig
 from scripts.build_tiers_manifest_v2 import _extract_kagami_summary, _file_hashes, _load_json, _verify_pure_policy_cpu
-from scripts.build_tiers_manifest_v2_release import _model_meta, export_light_policy, export_light_yomi
+from scripts.build_tiers_manifest_v2_release import _model_meta, _to_builtin, export_light_policy, export_light_yomi
 from scripts.validate_tiers_manifest_v2 import validate_manifest_file
+
+
+def export_light_policy_with_critic(src_path: Path, dst_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = torch.load(str(src_path), map_location = "cpu", weights_only = False)
+    sd = {k: v.detach().cpu().contiguous() for k, v in raw["agent_state_dict"].items()}
+    assert "critic_state_dict" in raw, f"Expected critic_state_dict in {src_path} for L6 search."
+    csd = {k: v.detach().cpu().contiguous() for k, v in raw["critic_state_dict"].items()}
+    payload = {
+        "agent_state_dict": sd,
+        "critic_state_dict": csd,
+        "train_config": _to_builtin(raw.get("train_config")),
+        "iteration": int(raw.get("iteration", 0) or 0),
+        "total_env_steps": int(raw.get("total_env_steps", 0) or 0),
+        "total_game_steps": int(raw.get("total_game_steps", 0) or 0),
+    }
+    dst_path.parent.mkdir(parents = True, exist_ok = True)
+    torch.save(payload, str(dst_path))
+    chk = torch.load(str(dst_path), map_location = "cpu", weights_only = True)
+    assert "agent_state_dict" in chk and "critic_state_dict" in chk
+    nan_cnt = sum(int(torch.isnan(v).any().item()) for v in chk["critic_state_dict"].values() if torch.is_floating_point(v))
+    inf_cnt = sum(int(torch.isinf(v).any().item()) for v in chk["critic_state_dict"].values() if torch.is_floating_point(v))
+    assert nan_cnt == 0 and inf_cnt == 0, f"Non-finite critic weights in {dst_path}"
+    critic_ver = {
+        "weights_only_true": True,
+        "nan_tensors": nan_cnt,
+        "inf_tensors": inf_cnt,
+        "critic_params": int(sum(v.numel() for v in chk["critic_state_dict"].values())),
+    }
+    return payload, critic_ver
 
 
 def _load_optional_json(path: Path) -> dict[str, Any] | None:
@@ -55,9 +86,13 @@ def main() -> int:
     print("[V3 Export] Exporting lightweight policy weights + Yomi 2.3 (weights_only=True)...", flush = True)
     payloads: dict[str, dict[str, Any]] = {}
     hashes: dict[str, dict[str, Any]] = {}
+    critic_ver: dict[str, Any] | None = None
     for fname, src in sources.items():
         dst = export_dir / fname
-        payloads[fname] = export_light_policy(src, dst)
+        if fname == "policy.pt":
+            payloads[fname], critic_ver = export_light_policy_with_critic(src, dst)
+        else:
+            payloads[fname] = export_light_policy(src, dst)
         hashes[fname] = _file_hashes(dst)
         print(
             f"  -> {fname:20s}: {hashes[fname]['size_bytes'] / (1024 * 1024):.2f} MiB | sha256={hashes[fname]['sha256'][:12]}...",
@@ -282,6 +317,7 @@ def main() -> int:
                 },
                 "verification": {
                     "policy": vers["policy.pt"],
+                    "critic": critic_ver,
                     "landlord": vers["policy_landlord.pt"],
                     "peasant": vers["policy_peasant.pt"],
                     "belief": yomi_ver_light,
