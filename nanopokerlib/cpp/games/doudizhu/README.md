@@ -9,10 +9,11 @@ This directory contains the C++ implementation for:
 
 Key files:
 
+- Shared C++ game & token constants (pybind11-free): `doudizhu_constants.hpp`
 - Game core + dealing + step semantics: `doudizhu_core.hpp`
-- Token vocabulary: `doudizhu_tokens.hpp`
+- Token vocabulary & string helpers: `doudizhu_tokens.hpp`
 - Observation channels (`NUM_CHANNELS = 288`): `doudizhu_channels.hpp`
-- Semantic infoset string endpoint: `doudizhu_endpoint.hpp`
+- Semantic infoset string endpoint & Alpha-Beta endgame solver: `doudizhu_endpoint.hpp`
 
 ## Seats & player ids
 
