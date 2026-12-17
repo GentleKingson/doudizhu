@@ -8,9 +8,13 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct ddz_engine {
     std::string gguf_dir;
@@ -18,6 +22,31 @@ struct ddz_engine {
     int32_t l6_n_threads      = 4;
     // Shared immutable model weights (index 0..4 = L0..L4, 5 = L5 landlord, 6 = L5 peasant)
     std::array<std::shared_ptr<ddz::AgentModel>, 7> agents;
+
+    // Reusable stateless runner pool keyed by (agent_slot, n_threads).
+    // Runners calling eval_prefix(populate_cache=false) allocate zero KV-Cache.
+    std::mutex stateless_pool_mu;
+    std::map<std::pair<int32_t, int32_t>, std::vector<std::unique_ptr<ddz::MarvelRunner>>> stateless_pool;
+
+    std::unique_ptr<ddz::MarvelRunner> acquire_stateless_runner(int32_t agent_slot, int32_t n_threads) {
+        const auto key = std::make_pair(agent_slot, n_threads);
+        {
+            std::lock_guard<std::mutex> lock(stateless_pool_mu);
+            auto it = stateless_pool.find(key);
+            if (it != stateless_pool.end() && !it->second.empty()) {
+                auto r = std::move(it->second.back());
+                it->second.pop_back();
+                return r;
+            }
+        }
+        return std::make_unique<ddz::MarvelRunner>(agents[static_cast<size_t>(agent_slot)], n_threads);
+    }
+
+    void release_stateless_runner(int32_t agent_slot, int32_t n_threads, std::unique_ptr<ddz::MarvelRunner> r) {
+        if (!r) return;
+        std::lock_guard<std::mutex> lock(stateless_pool_mu);
+        stateless_pool[std::make_pair(agent_slot, n_threads)].push_back(std::move(r));
+    }
 };
 
 struct ddz_session {
@@ -204,17 +233,25 @@ int32_t ddz_engine_eval_prefix_raw(
     if (!eng || tier_id < 0 || tier_id > 6 || !obs_tokens_seq) return -1;
     try {
         const auto t0 = std::chrono::steady_clock::now();
-        std::shared_ptr<ddz::AgentModel> m;
+        int32_t agent_slot = -1;
         if (tier_id <= 4) {
-            m = eng->agents[static_cast<size_t>(tier_id)];
+            agent_slot = tier_id;
         } else {
-            m = (acting_player_id == 0 || !eng->agents[6]) ? eng->agents[5] : eng->agents[6];
+            agent_slot = (acting_player_id == 0 || !eng->agents[6]) ? 5 : 6;
         }
+        std::shared_ptr<ddz::AgentModel> m = eng->agents[static_cast<size_t>(agent_slot)];
         if (!m) return -3;
 
         const int32_t n_threads = (opts && opts->n_threads > 0) ? opts->n_threads : eng->default_n_threads;
-        ddz::MarvelRunner runner(m, n_threads);
-        auto eval = runner.eval_prefix(
+        struct ScopedStatelessRunner {
+            ddz_engine* eng;
+            int32_t     slot;
+            int32_t     threads;
+            std::unique_ptr<ddz::MarvelRunner> ptr;
+            ~ScopedStatelessRunner() { eng->release_stateless_runner(slot, threads, std::move(ptr)); }
+        };
+        ScopedStatelessRunner runner{eng, agent_slot, n_threads, eng->acquire_stateless_runner(agent_slot, n_threads)};
+        auto eval = runner.ptr->eval_prefix(
             seq_len, acting_player_id, obs_tokens_seq, obs_width,
             acting_channels, num_channels, avail_tokens, avail_weights, num_actions, false
         );

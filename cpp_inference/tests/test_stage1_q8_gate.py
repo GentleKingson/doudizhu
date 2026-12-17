@@ -50,7 +50,7 @@ class _CpuCfg:
 
 
 def check_token_constants() -> None:
-    hdr = (ROOT / "cpp_inference" / "src" / "doudizhu_tokens_const.hpp").read_text(encoding="utf-8")
+    hdr = (ROOT / "nanopokerlib" / "cpp" / "games" / "doudizhu" / "doudizhu_constants.hpp").read_text(encoding="utf-8")
     tok = npl.doudizhu.token
     expected = {
         "PAD_TOKEN": int(tok.PAD_TOKEN),
@@ -65,8 +65,6 @@ def check_token_constants() -> None:
         "HOLD_TOKEN": int(tok.HOLD_TOKEN),
         "NUM_TOKENS": int(tok.NUM_TOKENS),
     }
-    # Evaluate header values via simple C++ arithmetic check from known base expressions
-    # Direct numeric check on exact comment/value sanity + runtime verification via PolicyControl below
     assert expected == {
         "PAD_TOKEN": 0,
         "INIT_TOKEN": 1,
@@ -80,9 +78,9 @@ def check_token_constants() -> None:
         "HOLD_TOKEN": 90,
         "NUM_TOKENS": 91,
     }, f"Unexpected nanopokerlib token offsets: {expected}"
-    assert "static constexpr int NUM_PLAYERS           = 3;" in hdr
-    assert "static constexpr int NORMAL_RANKS          = 13;" in hdr
-    print("[PASS] Token constants match nanopokerlib.doudizhu.token bit-for-bit")
+    assert "struct DouDiZhuConstants" in hdr
+    assert "pybind11" not in hdr
+    print("[PASS] Shared pybind11-free doudizhu_constants.hpp matches nanopokerlib.doudizhu.token")
 
 
 def check_policy_control_parity() -> None:

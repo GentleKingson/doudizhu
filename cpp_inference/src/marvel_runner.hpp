@@ -7,8 +7,6 @@
 #include <memory>
 #include <vector>
 
-struct ggml_threadpool;
-
 namespace ddz {
 
 struct PolicyEvalOutput {
@@ -17,7 +15,7 @@ struct PolicyEvalOutput {
     float top1_prob = 0.0f;
 };
 
-/* Per-session/per-request Marvel Agent runner (holds KV-Cache & reusable scratch buffer). */
+/* Per-session/per-request Marvel Agent runner (lazy KV-Cache + ggml_gallocr runtime). */
 class MarvelRunner {
 public:
     explicit MarvelRunner(std::shared_ptr<AgentModel> model, int32_t n_threads = 1);
@@ -59,15 +57,7 @@ public:
         bool           populate_cache = false
     );
 
-    /* Fast batched stateless acting-player-only prefix evaluation (for L6 D=1 child policy).
-     * acting_player_ids: [B]
-     * obs_tokens_acting: [B, T_max, obs_width] (already sliced to acting player)
-     * num_steps:         [B] (1 <= num_steps[b] <= T_max)
-     * acting_channels:   [B, num_channels]
-     * avail_tokens:      [B, num_actions, 5]
-     * avail_weights:     [B, num_actions]
-     * Returns flattened [B * num_actions] logits (-inf for illegal).
-     */
+    /* Fast batched stateless acting-player-only prefix evaluation (for L6 D=1 child policy). */
     std::vector<float> eval_prefix_batch_acting(
         int32_t        batch_size,
         int32_t        t_max,
@@ -81,16 +71,7 @@ public:
         const float*   avail_weights
     );
 
-    /* Fast D=1 Lookahead child policy eval sharing parent-prefix KV-Cache (3-5x fewer FLOPs).
-     * parent_obs_tokens:     [U, Tp, 3, obs_width]
-     * child_parent_idx:      [M] in [0..U-1]
-     * child_acting_pid:      [M] in [0..2]
-     * child_obs_step_acting: [M, obs_width] (the 1 new step for child_acting_pid[m])
-     * child_acting_channels: [M, 288]
-     * child_avail_tokens:    [M, A, 5]
-     * child_avail_weights:   [M, A]
-     * Returns flattened [M * A] logits.
-     */
+    /* Fast D=1 Lookahead child policy eval sharing parent-prefix KV-Cache (3-5x fewer FLOPs). */
     std::vector<float> eval_children_from_parent_prefixes(
         int32_t        num_parents,
         int32_t        parent_len,
@@ -108,17 +89,16 @@ public:
 
 private:
     std::shared_ptr<AgentModel> model_;
-    int32_t                     n_threads_ = 1;
-    struct ggml_threadpool*     threadpool_ = nullptr;
+    GgmlBackendRuntime          rt_;
     KvCacheState                kv_cache_;
     KvCacheState                child_kv_;
     int32_t                     child_kv_batch_ = 0;
-    std::vector<uint8_t>        graph_buf_;
-    std::vector<uint8_t>        work_buf_;
+
+    void ensure_kv_cache();
 
     void embed_obs_rows(
-        float*         dst,           /* [H, T, 3] (col-major: b outer, t middle, h inner) */
-        const int32_t* obs_tokens,    /* [T, 3, obs_width] row-major */
+        float*         dst,           /* [H, T, 3] */
+        const int32_t* obs_tokens,    /* [T, 3, obs_width] */
         int32_t        seq_len,
         int32_t        obs_width
     ) const;
@@ -129,6 +109,15 @@ private:
         const int32_t* avail_tokens,   /* [A * 5] */
         const float*   avail_weights,  /* [A] */
         int32_t        num_actions
+    );
+
+    std::vector<float> run_state_batch_and_score(
+        int32_t        batch_size,
+        int32_t        num_actions,
+        const float*   dec_last,       /* [B * H] */
+        const float*   acting_channels,/* [B * C] */
+        const int32_t* avail_tokens,   /* [B * A * 5] */
+        const float*   avail_weights   /* [B * A] */
     );
 };
 

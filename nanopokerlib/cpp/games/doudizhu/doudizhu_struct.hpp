@@ -10,28 +10,9 @@
 
 #include "core/types.hpp"
 #include "core/live_history_tracker.hpp"
+#include "doudizhu_constants.hpp"
 
 namespace nanopokerlib::doudizhu {
-struct DouDiZhuConfig {
-    inline static const std::string GAME_IDENTIFIER = "DouDiZhu";
-    static constexpr int NUM_PLAYERS = 3;
-    static constexpr int NORMAL_RANKS = 13;
-    static constexpr std::string_view RANKS = "3456789TJQKA2BR";
-};
-
-struct DouDiZhuSmallConfig {
-    inline static const std::string GAME_IDENTIFIER = "DouDiZhuSmall";
-    static constexpr int NUM_PLAYERS = 3;
-    static constexpr int NORMAL_RANKS = 7; // 9, T, J, Q, K, A, 2
-    static constexpr std::string_view RANKS = "9TJQKA2BR";
-};
-
-struct DouDiZhuTinyConfig {
-    inline static const std::string GAME_IDENTIFIER = "DouDiZhuTiny";
-    static constexpr int NUM_PLAYERS = 3;
-    static constexpr int NORMAL_RANKS = 4; // Q, K, A, 2
-    static constexpr std::string_view RANKS = "QKA2BR";
-};
 
 template<typename Config = DouDiZhuConfig>
 struct DouDiZhuGame {
@@ -76,37 +57,34 @@ public:
     };
 
     inline static const std::string GAME_IDENTIFIER = Config::GAME_IDENTIFIER;
-    static constexpr int NUM_PLAYERS = Config::NUM_PLAYERS; // 0=Landlord, 1=Peasant1, 2=Peasant2 (clockwise)
-    static constexpr int NORMAL_RANKS = Config::NORMAL_RANKS;
-    static constexpr std::string_view RANKS = Config::RANKS;
-    static constexpr int NUM_JOKERS = 2;
-    static constexpr int NUM_RANKS = static_cast<int>(RANKS.size());
-    static_assert(NUM_RANKS == NORMAL_RANKS + NUM_JOKERS, "Config ranks must include two jokers");
-    static_assert(NORMAL_RANKS > 0, "Config must include at least one normal rank");
-    static constexpr int BLACK_JOKER_RANK = NORMAL_RANKS;
-    static constexpr int RED_JOKER_RANK = NORMAL_RANKS + 1;
-    static constexpr int NUM_CARDS = NORMAL_RANKS * 4 + NUM_JOKERS;
-    static constexpr int NUM_PUBLIC_LANDLORD_CARDS = 3;
-    static_assert((NUM_CARDS - NUM_PUBLIC_LANDLORD_CARDS) % NUM_PLAYERS == 0, "Deck must split evenly after landlord bonus");
-    static constexpr int BASE_HAND_CARDS = (NUM_CARDS - NUM_PUBLIC_LANDLORD_CARDS) / NUM_PLAYERS;
-    static constexpr int LANDLORD_HAND_CARDS = BASE_HAND_CARDS + NUM_PUBLIC_LANDLORD_CARDS;
-    static constexpr int MAX_SOLO_KICKERS = 5; // Plane length upper bound
-    static constexpr int MAX_PAIR_KICKERS = 4;
-    static constexpr int SEQ_MAX_RANK = NORMAL_RANKS - 2; // Highest rank allowed in sequences (excludes 2 and jokers)
-    static_assert(SEQ_MAX_RANK >= 0, "Config must allow at least one rank in straights");
-    static constexpr int NUM_SEQ_FROM = SEQ_MAX_RANK; // start ranks for sequences (3..K in full game)
-    static constexpr int NUM_SEQ_TO = SEQ_MAX_RANK + 1; // end ranks for sequences (4..A in full game)
-    static constexpr int NUM_PAIR_KICKER_RANKS = NORMAL_RANKS; // Kicker ranks cannot be jokers
-    static constexpr int MAX_ACTION_TOKENS = 5;
-    static constexpr int MAX_OBSERVATION_TOKENS = MAX_ACTION_TOKENS + 1;
-    static constexpr int MAX_AVAILABLE_ACTIONS = 35;
-    static constexpr int MAX_BELIEF_CANDIDATES = NUM_PLAYERS - 1;
-    static constexpr int MAX_BELIEF_TOKENS = 3;
-    static constexpr int MAX_BELIEF_ROWS = 2 * BASE_HAND_CARDS + NUM_PUBLIC_LANDLORD_CARDS;
-    static constexpr int NUM_CARD_CHANNELS = 54;
-    static constexpr int NUM_BOMB_COUNT_CHANNELS = 15;
-    static constexpr int NUM_CHANNELS = 5 * NUM_CARD_CHANNELS + NUM_BOMB_COUNT_CHANNELS + NUM_PLAYERS; // =288
-    static constexpr int MAX_GAME_HORIZON = NUM_CARDS * NUM_PLAYERS + NUM_RANKS;
+    using Constants = DouDiZhuConstants<Config>;
+    static constexpr int NUM_PLAYERS = Constants::NUM_PLAYERS; // 0=Landlord, 1=Peasant1, 2=Peasant2 (clockwise)
+    static constexpr int NORMAL_RANKS = Constants::NORMAL_RANKS;
+    static constexpr std::string_view RANKS = Constants::RANKS;
+    static constexpr int NUM_JOKERS = Constants::NUM_JOKERS;
+    static constexpr int NUM_RANKS = Constants::NUM_RANKS;
+    static constexpr int BLACK_JOKER_RANK = Constants::BLACK_JOKER_RANK;
+    static constexpr int RED_JOKER_RANK = Constants::RED_JOKER_RANK;
+    static constexpr int NUM_CARDS = Constants::NUM_CARDS;
+    static constexpr int NUM_PUBLIC_LANDLORD_CARDS = Constants::NUM_PUBLIC_LANDLORD_CARDS;
+    static constexpr int BASE_HAND_CARDS = Constants::BASE_HAND_CARDS;
+    static constexpr int LANDLORD_HAND_CARDS = Constants::LANDLORD_HAND_CARDS;
+    static constexpr int MAX_SOLO_KICKERS = Constants::MAX_SOLO_KICKERS; // Plane length upper bound
+    static constexpr int MAX_PAIR_KICKERS = Constants::MAX_PAIR_KICKERS;
+    static constexpr int SEQ_MAX_RANK = Constants::SEQ_MAX_RANK; // Highest rank allowed in sequences (excludes 2 and jokers)
+    static constexpr int NUM_SEQ_FROM = Constants::NUM_SEQ_FROM; // start ranks for sequences (3..K in full game)
+    static constexpr int NUM_SEQ_TO = Constants::NUM_SEQ_TO; // end ranks for sequences (4..A in full game)
+    static constexpr int NUM_PAIR_KICKER_RANKS = Constants::NUM_PAIR_KICKER_RANKS; // Kicker ranks cannot be jokers
+    static constexpr int MAX_ACTION_TOKENS = Constants::MAX_ACTION_TOKENS;
+    static constexpr int MAX_OBSERVATION_TOKENS = Constants::MAX_OBSERVATION_TOKENS;
+    static constexpr int MAX_AVAILABLE_ACTIONS = Constants::MAX_AVAILABLE_ACTIONS;
+    static constexpr int MAX_BELIEF_CANDIDATES = Constants::MAX_BELIEF_CANDIDATES;
+    static constexpr int MAX_BELIEF_TOKENS = Constants::MAX_BELIEF_TOKENS;
+    static constexpr int MAX_BELIEF_ROWS = Constants::MAX_BELIEF_ROWS;
+    static constexpr int NUM_CARD_CHANNELS = Constants::NUM_CARD_CHANNELS;
+    static constexpr int NUM_BOMB_COUNT_CHANNELS = Constants::NUM_BOMB_COUNT_CHANNELS;
+    static constexpr int NUM_CHANNELS = Constants::NUM_CHANNELS; // =288
+    static constexpr int MAX_GAME_HORIZON = Constants::MAX_GAME_HORIZON;
 
     struct Token;
     using HandCounts = std::array<int, NUM_RANKS>;

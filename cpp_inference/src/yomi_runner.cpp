@@ -1,6 +1,5 @@
 #include "yomi_runner.hpp"
-#include "doudizhu_tokens_const.hpp"
-#include "ggml-cpu.h"
+#include "games/doudizhu/doudizhu_constants.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -95,9 +94,9 @@ int32_t enumerate_next_candidates(
         if (count >= 2) break;
         out_owners[count]          = owner;
         out_valid[count]           = 1;
-        out_tok_2x3[count * 3 + 0] = ddz::tok::PLAYER_OFFSET + owner;
-        out_tok_2x3[count * 3 + 1] = ddz::tok::RANK_OFFSET + next_rank;
-        out_tok_2x3[count * 3 + 2] = ddz::tok::HOLD_TOKEN;
+        out_tok_2x3[count * 3 + 0] = nanopokerlib::doudizhu::DefaultDouDiZhuConstants::PLAYER_OFFSET + owner;
+        out_tok_2x3[count * 3 + 1] = nanopokerlib::doudizhu::DefaultDouDiZhuConstants::RANK_OFFSET + next_rank;
+        out_tok_2x3[count * 3 + 2] = nanopokerlib::doudizhu::DefaultDouDiZhuConstants::HOLD_TOKEN;
         ++count;
     }
     return count;
@@ -120,25 +119,6 @@ inline bool is_remaining_fully_forced(const BeliefConstraintCtx& ctx, const Part
         }
     }
     return active_opps <= 1;
-}
-
-void run_cgraph_cpu(
-    ggml_cgraph* gf,
-    int32_t n_threads,
-    struct ggml_threadpool* threadpool,
-    std::vector<uint8_t>& work_buf
-) {
-    ggml_cplan plan = ggml_graph_plan(gf, n_threads, threadpool);
-    if (plan.work_size > work_buf.size()) {
-        work_buf.resize(plan.work_size);
-    }
-    plan.work_data = plan.work_size > 0 ? work_buf.data() : nullptr;
-    if (threadpool != nullptr) ggml_threadpool_resume(threadpool);
-    const ggml_status st = ggml_graph_compute(gf, &plan);
-    if (threadpool != nullptr) ggml_threadpool_pause(threadpool);
-    if (st != GGML_STATUS_SUCCESS) {
-        throw std::runtime_error("Yomi ggml_graph_compute failed with status " + std::to_string(static_cast<int>(st)));
-    }
 }
 
 void pool_token_row(
@@ -225,26 +205,15 @@ BeliefConstraintCtx BeliefConstraintCtx::from_channels(int32_t view_player_id, c
 
 YomiRunner::YomiRunner(std::shared_ptr<YomiModel> model, int32_t n_threads)
     : model_(std::move(model)),
-      n_threads_(std::max<int32_t>(1, n_threads)),
-      graph_buf_(64 * 1024 * 1024) {
-    if (n_threads_ > 1) {
-        ggml_threadpool_params tpp = ggml_threadpool_params_default(n_threads_);
-        tpp.paused = true;
-        threadpool_ = ggml_threadpool_new(&tpp);
-    }
+      rt_(n_threads) {
     const int32_t max_t = model_->max_game_horizon + 1 + model_->max_belief_rows + 8;
     prefix_kv_.allocate(model_->decoder_layers, model_->decoder_heads, model_->head_dim, max_t, 1);
 }
 
-YomiRunner::~YomiRunner() {
-    if (threadpool_ != nullptr) {
-        ggml_threadpool_free(threadpool_);
-        threadpool_ = nullptr;
-    }
-}
+YomiRunner::~YomiRunner() = default;
 
 void YomiRunner::ensure_decode_kv(int32_t batch_size) {
-    if (decode_kv_batch_ == batch_size && decode_kv_.ctx != nullptr) {
+    if (decode_kv_batch_ == batch_size && decode_kv_.is_allocated()) {
         return;
     }
     const int32_t max_t = model_->max_game_horizon + 1 + model_->max_belief_rows + 8;
@@ -252,47 +221,63 @@ void YomiRunner::ensure_decode_kv(int32_t batch_size) {
     decode_kv_batch_ = batch_size;
 }
 
-void YomiRunner::copy_kv_slot(
-    KvCacheState& src_kv, int32_t src_slot,
-    KvCacheState& dst_kv, int32_t dst_slot,
-    int32_t seq_len
-) {
-    if (&src_kv == &dst_kv && src_slot == dst_slot) return;
-    const int32_t L     = model_->decoder_layers;
-    const int32_t Nh    = model_->decoder_heads;
-    const int32_t Dh    = model_->head_dim;
-    const int32_t max_T = src_kv.max_len;
-
-    const size_t k_head_stride  = static_cast<size_t>(Dh) * max_T;
-    const size_t k_batch_stride = k_head_stride * Nh;
-    const size_t k_copy_bytes   = static_cast<size_t>(Dh) * seq_len * sizeof(float);
-
-    const size_t v_dh_rows      = static_cast<size_t>(Dh) * Nh;
-    const size_t v_batch_stride = v_dh_rows * max_T;
-    const size_t v_copy_bytes   = static_cast<size_t>(seq_len) * sizeof(float);
-
-    for (int32_t l = 0; l < L; ++l) {
-        const float* k_src = reinterpret_cast<const float*>(src_kv.k_layers[l]->data) + static_cast<size_t>(src_slot) * k_batch_stride;
-        float*       k_dst = reinterpret_cast<float*>(dst_kv.k_layers[l]->data)       + static_cast<size_t>(dst_slot) * k_batch_stride;
-        for (int32_t h = 0; h < Nh; ++h) {
-            std::memcpy(k_dst + static_cast<size_t>(h) * k_head_stride,
-                        k_src + static_cast<size_t>(h) * k_head_stride,
-                        k_copy_bytes);
-        }
-
-        const float* v_src = reinterpret_cast<const float*>(src_kv.v_layers[l]->data) + static_cast<size_t>(src_slot) * v_batch_stride;
-        float*       v_dst = reinterpret_cast<float*>(dst_kv.v_layers[l]->data)       + static_cast<size_t>(dst_slot) * v_batch_stride;
-        for (size_t row = 0; row < v_dh_rows; ++row) {
-            std::memcpy(v_dst + row * max_T, v_src + row * max_T, v_copy_bytes);
-        }
-    }
-}
-
 void YomiRunner::broadcast_prefix_kv(int32_t prefix_len, int32_t num_samples) {
     for (int32_t b = 0; b < num_samples; ++b) {
-        copy_kv_slot(prefix_kv_, 0, decode_kv_, b, prefix_len);
+        decode_kv_.copy_slot_from(prefix_kv_, 0, b, prefix_len);
     }
     decode_kv_.cur_pos = prefix_len;
+}
+
+void YomiRunner::prefill_prefix_kv(
+    const int32_t* obs_prefix_tokens,
+    int32_t        obs_len,
+    int32_t        obs_width,
+    const int32_t* obs_prefix_mask,
+    const float*   state_channels
+) {
+    const int32_t H = model_->history_dim;
+    const int32_t prefix_len = obs_len + 1;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    std::vector<float> pref_emb(static_cast<size_t>(prefix_len) * H);
+    build_obs_state_embeddings(pref_emb.data(), obs_prefix_tokens, obs_len, obs_width, state_channels);
+
+    prefix_kv_.reset();
+    ggml_context* ctx = rt_.begin_graph(2048);
+    ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, prefix_len, 1);
+    ggml_set_input(x);
+    ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, prefix_len);
+    ggml_set_input(pos);
+    ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, prefix_len, prefix_len, 1, 1);
+    ggml_set_input(mask);
+
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+    ggml_tensor* h = build_transformer_decoder(
+        ctx, gf, x, pos, mask, &prefix_kv_,
+        model_->decoder, model_->decoder_norm,
+        model_->decoder_heads, model_->head_dim,
+        0, model_->rms_norm_eps, model_->rope_theta,
+        model_->use_gated_attention
+    );
+    ggml_set_output(h);
+    ggml_build_forward_expand(gf, h);
+    rt_.alloc_graph(gf);
+
+    std::memcpy(x->data, pref_emb.data(), pref_emb.size() * sizeof(float));
+    int32_t* pp = reinterpret_cast<int32_t*>(pos->data);
+    for (int32_t t = 0; t < prefix_len; ++t) pp[t] = t;
+    float* mp = reinterpret_cast<float*>(mask->data);
+    for (int32_t q = 0; q < prefix_len; ++q) {
+        for (int32_t k = 0; k < prefix_len; ++k) {
+            bool ok = (k <= q);
+            if (ok && obs_prefix_mask != nullptr && k < obs_len && obs_prefix_mask[k] == 0) ok = false;
+            mp[static_cast<size_t>(q) * prefix_len + k] = ok ? 0.0f : neg_inf;
+        }
+    }
+
+    rt_.compute(gf);
+    prefix_kv_.cur_pos = prefix_len;
+    ggml_free(ctx);
 }
 
 void YomiRunner::build_obs_state_embeddings(
@@ -319,23 +304,22 @@ void YomiRunner::build_obs_state_embeddings(
         );
     }
 
-    // Compute state_row = state_mlp(state_channels) + seg1 via small ggml graph (handles Q8_0 or F32 cleanly)
-    ggml_init_params gp{};
-    gp.mem_size   = 2 * 1024 * 1024;
-    gp.mem_buffer = graph_buf_.data();
-    gp.no_alloc   = false;
-    ggml_context* ctx = ggml_init(gp);
-    if (!ctx) throw std::runtime_error("ggml_init failed for Yomi state_mlp");
-
+    // Compute state_row = state_mlp(state_channels) + seg1 via ggml graph (handles Q8_0 or F32 cleanly)
+    ggml_context* ctx = rt_.begin_graph(64);
     ggml_tensor* c_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 1);
-    std::memcpy(c_in->data, state_channels, static_cast<size_t>(C) * sizeof(float));
+    ggml_set_input(c_in);
     ggml_tensor* sr = ggml_mul_mat(ctx, model_->state_mlp_w, c_in);
     if (model_->state_mlp_b != nullptr) {
         sr = ggml_add(ctx, sr, model_->state_mlp_b);
     }
+    ggml_set_output(sr);
+
     ggml_cgraph* gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, sr);
-    run_cgraph_cpu(gf, 1, nullptr, work_buf_);
+    rt_.alloc_graph(gf);
+
+    std::memcpy(c_in->data, state_channels, static_cast<size_t>(C) * sizeof(float));
+    rt_.compute(gf);
 
     const float* sr_ptr = reinterpret_cast<const float*>(sr->data);
     float* state_dst    = dst + static_cast<size_t>(obs_len) * H;
@@ -406,27 +390,30 @@ std::vector<float> YomiRunner::eval_teacher_forced(
         );
     }
 
-    const size_t need_bytes = static_cast<size_t>(model_->decoder_layers) * (
-        static_cast<size_t>(total_len) * total_len * model_->decoder_heads * 16
-        + static_cast<size_t>(total_len) * H * 128
-    ) + 32 * 1024 * 1024;
-    if (graph_buf_.size() < need_bytes) graph_buf_.resize(need_bytes);
-
-    ggml_init_params gp{};
-    gp.mem_size   = graph_buf_.size();
-    gp.mem_buffer = graph_buf_.data();
-    gp.no_alloc   = false;
-    ggml_context* ctx = ggml_init(gp);
-    if (!ctx) throw std::runtime_error("ggml_init failed in YomiRunner::eval_teacher_forced");
-
+    ggml_context* ctx = rt_.begin_graph(2048);
     ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, total_len, 1);
-    std::memcpy(x->data, full_emb.data(), full_emb.size() * sizeof(float));
-
+    ggml_set_input(x);
     ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, total_len);
+    ggml_set_input(pos);
+    ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, total_len, total_len, 1, 1);
+    ggml_set_input(mask);
+
+    ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+    ggml_tensor* hidden = build_transformer_decoder(
+        ctx, gf, x, pos, mask, nullptr,
+        model_->decoder, model_->decoder_norm,
+        model_->decoder_heads, model_->head_dim,
+        0, model_->rms_norm_eps, model_->rope_theta,
+        model_->use_gated_attention
+    );
+    ggml_set_output(hidden);
+    ggml_build_forward_expand(gf, hidden);
+    rt_.alloc_graph(gf);
+
+    std::memcpy(x->data, full_emb.data(), full_emb.size() * sizeof(float));
     int32_t* pos_ptr = reinterpret_cast<int32_t*>(pos->data);
     for (int32_t t = 0; t < total_len; ++t) pos_ptr[t] = t;
 
-    ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, total_len, total_len, 1, 1);
     float* mp = reinterpret_cast<float*>(mask->data);
     const float neg_inf = -std::numeric_limits<float>::infinity();
     for (int32_t q = 0; q < total_len; ++q) {
@@ -439,16 +426,7 @@ std::vector<float> YomiRunner::eval_teacher_forced(
         }
     }
 
-    ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
-    ggml_tensor* hidden = build_transformer_decoder(
-        ctx, gf, x, pos, mask, nullptr,
-        model_->decoder, model_->decoder_norm,
-        model_->decoder_heads, model_->head_dim,
-        0, model_->rms_norm_eps, model_->rope_theta,
-        model_->use_gated_attention
-    );
-    ggml_build_forward_expand(gf, hidden);
-    run_cgraph_cpu(gf, n_threads_, threadpool_, work_buf_);
+    rt_.compute(gf);
 
     std::vector<float> logits(static_cast<size_t>(belief_rows) * 2, neg_inf);
     const float* h_ptr = reinterpret_cast<const float*>(hidden->data);
@@ -475,52 +453,10 @@ std::vector<float> YomiRunner::eval_incremental_teacher_forced(
 ) {
     const int32_t H = model_->history_dim;
     const int32_t V = model_->num_tokens;
-    const int32_t prefix_len = obs_len + 1;
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
-    std::vector<float> pref_emb(static_cast<size_t>(prefix_len) * H);
-    build_obs_state_embeddings(pref_emb.data(), obs_prefix_tokens, obs_len, obs_width, state_channels);
-
     // 1. Prefill [obs_len + 1, B=1] into prefix_kv_
-    const size_t need_pref = static_cast<size_t>(model_->decoder_layers) * (
-        static_cast<size_t>(prefix_len) * prefix_len * model_->decoder_heads * 16
-        + static_cast<size_t>(prefix_len) * H * 128
-    ) + 32 * 1024 * 1024;
-    if (graph_buf_.size() < need_pref) graph_buf_.resize(need_pref);
-
-    prefix_kv_.reset();
-    {
-        ggml_init_params gp{graph_buf_.size(), graph_buf_.data(), false};
-        ggml_context* ctx = ggml_init(gp);
-        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, prefix_len, 1);
-        std::memcpy(x->data, pref_emb.data(), pref_emb.size() * sizeof(float));
-
-        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, prefix_len);
-        int32_t* pp = reinterpret_cast<int32_t*>(pos->data);
-        for (int32_t t = 0; t < prefix_len; ++t) pp[t] = t;
-
-        ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, prefix_len, prefix_len, 1, 1);
-        float* mp = reinterpret_cast<float*>(mask->data);
-        for (int32_t q = 0; q < prefix_len; ++q) {
-            for (int32_t k = 0; k < prefix_len; ++k) {
-                bool ok = (k <= q);
-                if (ok && obs_prefix_mask != nullptr && k < obs_len && obs_prefix_mask[k] == 0) ok = false;
-                mp[static_cast<size_t>(q) * prefix_len + k] = ok ? 0.0f : neg_inf;
-            }
-        }
-        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
-        ggml_tensor* h = build_transformer_decoder(
-            ctx, gf, x, pos, mask, &prefix_kv_,
-            model_->decoder, model_->decoder_norm,
-            model_->decoder_heads, model_->head_dim,
-            0, model_->rms_norm_eps, model_->rope_theta,
-            model_->use_gated_attention
-        );
-        ggml_build_forward_expand(gf, h);
-        run_cgraph_cpu(gf, n_threads_, threadpool_, work_buf_);
-        prefix_kv_.cur_pos = prefix_len;
-        ggml_free(ctx);
-    }
+    prefill_prefix_kv(obs_prefix_tokens, obs_len, obs_width, obs_prefix_mask, state_channels);
 
     // 2. Step-by-step decode with prefix_kv_
     const float* bin_w = reinterpret_cast<const float*>(model_->belief_in_embed->data);
@@ -536,24 +472,17 @@ std::vector<float> YomiRunner::eval_incremental_teacher_forced(
     for (int32_t s = 0; s < belief_rows; ++s) {
         const int32_t n_past = prefix_kv_.cur_pos;
         const int32_t t_kv   = n_past + 1;
-        ggml_init_params gp{graph_buf_.size(), graph_buf_.data(), false};
-        ggml_context* ctx = ggml_init(gp);
+        ggml_context* ctx = rt_.begin_graph(2048);
 
         ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 1, 1);
-        pool_token_row(
-            reinterpret_cast<float*>(x->data), bin_w, H, V, model_->pad_token_id,
-            belief_in_tokens + static_cast<size_t>(s) * 3, 3, seg2
-        );
+        ggml_set_input(x);
         ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        reinterpret_cast<int32_t*>(pos->data)[0] = n_past;
+        ggml_set_input(pos);
 
         ggml_tensor* mask = nullptr;
         if (has_masked_obs) {
             mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, t_kv, 1, 1, 1);
-            float* mp = reinterpret_cast<float*>(mask->data);
-            for (int32_t k = 0; k < t_kv; ++k) {
-                mp[k] = (k < obs_len && obs_prefix_mask[k] == 0) ? neg_inf : 0.0f;
-            }
+            ggml_set_input(mask);
         }
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
         ggml_tensor* h = build_transformer_decoder(
@@ -563,8 +492,23 @@ std::vector<float> YomiRunner::eval_incremental_teacher_forced(
             n_past, model_->rms_norm_eps, model_->rope_theta,
             model_->use_gated_attention
         );
+        ggml_set_output(h);
         ggml_build_forward_expand(gf, h);
-        run_cgraph_cpu(gf, n_threads_, threadpool_, work_buf_);
+        rt_.alloc_graph(gf);
+
+        pool_token_row(
+            reinterpret_cast<float*>(x->data), bin_w, H, V, model_->pad_token_id,
+            belief_in_tokens + static_cast<size_t>(s) * 3, 3, seg2
+        );
+        reinterpret_cast<int32_t*>(pos->data)[0] = n_past;
+        if (mask != nullptr) {
+            float* mp = reinterpret_cast<float*>(mask->data);
+            for (int32_t k = 0; k < t_kv; ++k) {
+                mp[k] = (k < obs_len && obs_prefix_mask[k] == 0) ? neg_inf : 0.0f;
+            }
+        }
+
+        rt_.compute(gf);
         prefix_kv_.cur_pos = n_past + 1;
 
         score_cand_pair(
@@ -616,54 +560,7 @@ YomiSampleResult YomiRunner::sample_beliefs(
     }
 
     // 1. Prefill [obs_len + 1, B=1]
-    std::vector<float> pref_emb(static_cast<size_t>(prefix_len) * H);
-    build_obs_state_embeddings(pref_emb.data(), obs_prefix_tokens, obs_len, obs_width, state_channels);
-
-    const size_t need_pref = static_cast<size_t>(model_->decoder_layers) * (
-        static_cast<size_t>(prefix_len) * prefix_len * model_->decoder_heads * 16
-        + static_cast<size_t>(prefix_len) * H * 128
-    ) + 32 * 1024 * 1024;
-    const size_t need_dec = static_cast<size_t>(model_->decoder_layers) * (
-        static_cast<size_t>(prefix_len + N_unseen) * model_->decoder_heads * K * 16
-        + static_cast<size_t>(K) * H * 128
-    ) + 32 * 1024 * 1024;
-    const size_t need_bytes = std::max(need_pref, need_dec);
-    if (graph_buf_.size() < need_bytes) graph_buf_.resize(need_bytes);
-
-    prefix_kv_.reset();
-    {
-        ggml_init_params gp{graph_buf_.size(), graph_buf_.data(), false};
-        ggml_context* ctx = ggml_init(gp);
-        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, prefix_len, 1);
-        std::memcpy(x->data, pref_emb.data(), pref_emb.size() * sizeof(float));
-
-        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, prefix_len);
-        int32_t* pp = reinterpret_cast<int32_t*>(pos->data);
-        for (int32_t t = 0; t < prefix_len; ++t) pp[t] = t;
-
-        ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, prefix_len, prefix_len, 1, 1);
-        float* mp = reinterpret_cast<float*>(mask->data);
-        for (int32_t q = 0; q < prefix_len; ++q) {
-            for (int32_t k = 0; k < prefix_len; ++k) {
-                bool ok = (k <= q);
-                if (ok && obs_prefix_mask != nullptr && k < obs_len && obs_prefix_mask[k] == 0) ok = false;
-                mp[static_cast<size_t>(q) * prefix_len + k] = ok ? 0.0f : neg_inf;
-            }
-        }
-
-        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
-        ggml_tensor* h = build_transformer_decoder(
-            ctx, gf, x, pos, mask, &prefix_kv_,
-            model_->decoder, model_->decoder_norm,
-            model_->decoder_heads, model_->head_dim,
-            0, model_->rms_norm_eps, model_->rope_theta,
-            model_->use_gated_attention
-        );
-        ggml_build_forward_expand(gf, h);
-        run_cgraph_cpu(gf, n_threads_, threadpool_, work_buf_);
-        prefix_kv_.cur_pos = prefix_len;
-        ggml_free(ctx);
-    }
+    prefill_prefix_kv(obs_prefix_tokens, obs_len, obs_width, obs_prefix_mask, state_channels);
 
     ensure_decode_kv(K);
     const auto t_prefill = std::chrono::steady_clock::now();
@@ -700,7 +597,7 @@ YomiSampleResult YomiRunner::sample_beliefs(
     nodes.reserve(static_cast<size_t>(K));
     if (short_circuit_forced) {
         // Active-unique prefix tree compaction: start with U=1 node sharing prefix_kv_!
-        copy_kv_slot(prefix_kv_, 0, decode_kv_, 0, prefix_len);
+        decode_kv_.copy_slot_from(prefix_kv_, 0, 0, prefix_len);
         decode_kv_.cur_pos = prefix_len;
         ActiveNode root;
         root.prev_tok = {model_->pad_token_id, model_->pad_token_id, model_->pad_token_id};
@@ -753,7 +650,7 @@ YomiSampleResult YomiRunner::sample_beliefs(
                     // Swap-erase with last node (copying its KV slice into slot u)
                     const size_t last = nodes.size() - 1;
                     if (u != last) {
-                        copy_kv_slot(decode_kv_, static_cast<int32_t>(last), decode_kv_, static_cast<int32_t>(u), decode_kv_.cur_pos);
+                        decode_kv_.copy_slot_from(decode_kv_, static_cast<int32_t>(last), static_cast<int32_t>(u), decode_kv_.cur_pos);
                         nodes[u] = std::move(nodes[last]);
                     }
                     nodes.pop_back();
@@ -779,30 +676,16 @@ YomiSampleResult YomiRunner::sample_beliefs(
         const int32_t n_past = decode_kv_.cur_pos;
         const int32_t t_kv   = n_past + 1;
 
-        ggml_init_params gp{graph_buf_.size(), graph_buf_.data(), false};
-        ggml_context* ctx = ggml_init(gp);
-        if (!ctx) throw std::runtime_error("ggml_init failed in YomiRunner::sample_beliefs decode");
-
+        ggml_context* ctx = rt_.begin_graph(2048);
         ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 1, U);
-        float* x_ptr = reinterpret_cast<float*>(x->data);
-        for (int32_t u = 0; u < U; ++u) {
-            pool_token_row(
-                x_ptr + static_cast<size_t>(u) * H,
-                bin_w, H, V, model_->pad_token_id,
-                nodes[u].prev_tok.data(), 3, seg2
-            );
-        }
-
+        ggml_set_input(x);
         ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-        reinterpret_cast<int32_t*>(pos->data)[0] = n_past;
+        ggml_set_input(pos);
 
         ggml_tensor* mask = nullptr;
         if (has_masked_obs) {
             mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, t_kv, 1, 1, 1);
-            float* mp = reinterpret_cast<float*>(mask->data);
-            for (int32_t k = 0; k < t_kv; ++k) {
-                mp[k] = (k < obs_len && obs_prefix_mask[k] == 0) ? neg_inf : 0.0f;
-            }
+            ggml_set_input(mask);
         }
 
         ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
@@ -813,8 +696,27 @@ YomiSampleResult YomiRunner::sample_beliefs(
             n_past, model_->rms_norm_eps, model_->rope_theta,
             model_->use_gated_attention
         );
+        ggml_set_output(hidden);
         ggml_build_forward_expand(gf, hidden);
-        run_cgraph_cpu(gf, n_threads_, threadpool_, work_buf_);
+        rt_.alloc_graph(gf);
+
+        float* x_ptr = reinterpret_cast<float*>(x->data);
+        for (int32_t u = 0; u < U; ++u) {
+            pool_token_row(
+                x_ptr + static_cast<size_t>(u) * H,
+                bin_w, H, V, model_->pad_token_id,
+                nodes[u].prev_tok.data(), 3, seg2
+            );
+        }
+        reinterpret_cast<int32_t*>(pos->data)[0] = n_past;
+        if (mask != nullptr) {
+            float* mp = reinterpret_cast<float*>(mask->data);
+            for (int32_t k = 0; k < t_kv; ++k) {
+                mp[k] = (k < obs_len && obs_prefix_mask[k] == 0) ? neg_inf : 0.0f;
+            }
+        }
+
+        rt_.compute(gf);
         decode_kv_.cur_pos = n_past + 1;
         res.decode_steps_nn += U; /* total node-steps executed (<= K * N_unseen) */
 
@@ -868,7 +770,7 @@ YomiSampleResult YomiRunner::sample_beliefs(
             if (!m0_list.empty() && !m1_list.empty()) {
                 // Fork: copy KV slot u -> new_slot for branch 1, update u in-place for branch 0
                 const int32_t new_slot = static_cast<int32_t>(nodes.size());
-                copy_kv_slot(decode_kv_, u, decode_kv_, new_slot, decode_kv_.cur_pos);
+                decode_kv_.copy_slot_from(decode_kv_, u, new_slot, decode_kv_.cur_pos);
                 ActiveNode child;
                 child.st = nodes[u].st;
                 apply_assignment(child.st, nodes[u].cand_owners[1], rk);

@@ -9,49 +9,41 @@ namespace nanopokerlib::doudizhu {
 template<typename Config>
 struct DouDiZhuGame<Config>::Token {
     using Game = DouDiZhuGame<Config>;
+    using C = DouDiZhuConstants<Config>;
 
-    static constexpr int PAD_TOKEN = nanopokerlib::PAD_TOKEN;
-    static constexpr int INIT_TOKEN = nanopokerlib::INIT_TOKEN;
+    static constexpr int PAD_TOKEN = C::PAD_TOKEN;
+    static constexpr int INIT_TOKEN = C::INIT_TOKEN;
 
     // Player identity
-    static constexpr int PLAYER_OFFSET = INIT_TOKEN + 1;
+    static constexpr int PLAYER_OFFSET = C::PLAYER_OFFSET;
 
     // Action class
-    static constexpr int ACTION_CLASS_OFFSET = PLAYER_OFFSET + NUM_PLAYERS;
-    static constexpr int NUM_ACTION_CLASSES = 8; // Solo, Pair, Trio, Quad, Straight, Sisters, TrioChain, Rocket
+    static constexpr int ACTION_CLASS_OFFSET = C::ACTION_CLASS_OFFSET;
+    static constexpr int NUM_ACTION_CLASSES = C::NUM_ACTION_CLASSES; // Solo, Pair, Trio, Quad, Straight, Sisters, TrioChain, Rocket
 
     // Rank and sequence tokens
-    static constexpr int RANK_OFFSET = ACTION_CLASS_OFFSET + NUM_ACTION_CLASSES;
-    static constexpr int SEQ_FROM_OFFSET = RANK_OFFSET + Game::NUM_RANKS; // 3..K
-    static constexpr int SEQ_TO_OFFSET = SEQ_FROM_OFFSET + Game::NUM_SEQ_FROM; // 3..A (SeqTo(0) is deprecated/unreachable)
-    static constexpr int DEPRECATED_SEQ_TO_TOKEN = SEQ_TO_OFFSET; // == encode_seq_to(0); reserved/deprecated
+    static constexpr int RANK_OFFSET = C::RANK_OFFSET;
+    static constexpr int SEQ_FROM_OFFSET = C::SEQ_FROM_OFFSET; // 3..K
+    static constexpr int SEQ_TO_OFFSET = C::SEQ_TO_OFFSET; // 3..A (SeqTo(0) is deprecated/unreachable)
+    static constexpr int DEPRECATED_SEQ_TO_TOKEN = C::DEPRECATED_SEQ_TO_TOKEN; // == encode_seq_to(0); reserved/deprecated
 
     // Kicker count/type tokens: none, solo count (1..5), pair count (1..4)
-    static constexpr int KICKER_TYPE_OFFSET = SEQ_TO_OFFSET + Game::NUM_SEQ_TO;
-    static constexpr int NUM_KICKER_TYPE_TOKENS = 1 + Game::MAX_SOLO_KICKERS + Game::MAX_PAIR_KICKERS;
+    static constexpr int KICKER_TYPE_OFFSET = C::KICKER_TYPE_OFFSET;
+    static constexpr int NUM_KICKER_TYPE_TOKENS = C::NUM_KICKER_TYPE_TOKENS;
 
     // Reserved deprecated kicker-rank tokens (legacy; never emitted by the environment).
-    static constexpr int SOLO_KICKER_OFFSET = KICKER_TYPE_OFFSET + NUM_KICKER_TYPE_TOKENS;
-    static constexpr int PAIR_KICKER_OFFSET = SOLO_KICKER_OFFSET + Game::NUM_RANKS; // 3..2 (jokers disallowed)
+    static constexpr int SOLO_KICKER_OFFSET = C::SOLO_KICKER_OFFSET;
+    static constexpr int PAIR_KICKER_OFFSET = C::PAIR_KICKER_OFFSET; // 3..2 (jokers disallowed)
 
     // Pass terminator
-    static constexpr int PASS_TOKEN = PAIR_KICKER_OFFSET + Game::NUM_PAIR_KICKER_RANKS;
+    static constexpr int PASS_TOKEN = C::PASS_TOKEN;
 
     // Observation-only marker used during dealing: [PLAYER, RANK, HOLD]
-    static constexpr int HOLD_TOKEN = PASS_TOKEN + 1;
+    static constexpr int HOLD_TOKEN = C::HOLD_TOKEN;
 
-    static constexpr int NUM_TOKENS = HOLD_TOKEN + 1;
+    static constexpr int NUM_TOKENS = C::NUM_TOKENS;
 
-    enum class ActionClass {
-        DISCARD_SOLO = 0,
-        DISCARD_PAIR,
-        DISCARD_TRIO,
-        DISCARD_QUAD,
-        DISCARD_STRAIGHT,
-        DISCARD_PAIR_SISTERS,
-        DISCARD_TRIO_CHAIN,
-        DISCARD_ROCKET,
-    };
+    using ActionClass = typename C::ActionClass;
 
     // Encoding helpers
     static constexpr int encode_player(int player) {

@@ -20,6 +20,47 @@ namespace py = pybind11;
 
 namespace {
 
+ddz::PolicyControlCfg parse_policy_controls_py(const std::string& json_str) {
+    ddz::PolicyControlCfg c;
+    if (json_str.empty()) return c;
+    py::dict d = py::module_::import("json").attr("loads")(json_str).cast<py::dict>();
+    auto has_val = [&](const char* k) -> bool {
+        return d.contains(k) && !d[k].is_none();
+    };
+    if (has_val("force_one_move_win"))          c.force_one_move_win          = d["force_one_move_win"].cast<bool>();
+    if (has_val("sampling_mode"))               c.sampling_mode               = d["sampling_mode"].cast<std::string>();
+    if (has_val("min_prob_ratio"))              c.min_prob_ratio              = d["min_prob_ratio"].cast<float>();
+    if (has_val("top_k"))                       c.top_k                       = d["top_k"].cast<int>();
+    if (has_val("action_temp"))                 c.action_temp                 = d["action_temp"].cast<float>();
+    if (has_val("endgame_greedy_self_cards"))   c.endgame_greedy_self_cards   = d["endgame_greedy_self_cards"].cast<int>();
+    if (has_val("no_random_bomb_in_sampling"))  c.no_random_bomb_in_sampling  = d["no_random_bomb_in_sampling"].cast<bool>();
+    if (has_val("teammate_finish_pass_bias"))   c.teammate_finish_pass_bias   = d["teammate_finish_pass_bias"].cast<float>();
+    if (has_val("persona_max_prob_drop_ratio")) c.persona_max_prob_drop_ratio = d["persona_max_prob_drop_ratio"].cast<float>();
+    if (has_val("landlord_min_prob_ratio")) {
+        c.has_ll_min_prob_ratio = true;
+        c.ll_min_prob_ratio = d["landlord_min_prob_ratio"].cast<float>();
+    }
+    if (has_val("peasant_min_prob_ratio")) {
+        c.has_pe_min_prob_ratio = true;
+        c.pe_min_prob_ratio = d["peasant_min_prob_ratio"].cast<float>();
+    }
+    if (has_val("landlord_action_temp")) {
+        c.has_ll_action_temp = true;
+        c.ll_action_temp = d["landlord_action_temp"].cast<float>();
+    }
+    if (has_val("peasant_action_temp")) {
+        c.has_pe_action_temp = true;
+        c.pe_action_temp = d["peasant_action_temp"].cast<float>();
+    }
+    if (has_val("persona")) {
+        const std::string p_str = d["persona"].cast<std::string>();
+        if (p_str == "aggressive") c.persona = 1;
+        else if (p_str == "conservative") c.persona = 2;
+        else c.persona = 0;
+    }
+    return c;
+}
+
 class PyAgentSession {
 public:
     PyAgentSession(
@@ -32,7 +73,7 @@ public:
         auto m = ddz::AgentModel::load(gguf_path);
         controls_ = controls_json_override.empty()
             ? m->default_controls
-            : ddz::parse_policy_controls_json(controls_json_override);
+            : parse_policy_controls_py(controls_json_override);
         primary_ = std::make_unique<ddz::MarvelRunner>(m, n_threads);
         if (!peasant_gguf_path.empty()) {
             auto mp = ddz::AgentModel::load(peasant_gguf_path);
@@ -348,7 +389,7 @@ public:
         primary_model_ = ddz::AgentModel::load(gguf_path);
         controls_ = controls_json_override.empty()
             ? primary_model_->default_controls
-            : ddz::parse_policy_controls_json(controls_json_override);
+            : parse_policy_controls_py(controls_json_override);
         if (!peasant_gguf_path.empty()) {
             peasant_model_ = ddz::AgentModel::load(peasant_gguf_path);
         }

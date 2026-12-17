@@ -199,6 +199,4 @@ struct CriticModel {
     static std::shared_ptr<CriticModel> load(const std::string& gguf_path);
 };
 
-PolicyControlCfg parse_policy_controls_json(const std::string& json_str);
-
 } // namespace ddz

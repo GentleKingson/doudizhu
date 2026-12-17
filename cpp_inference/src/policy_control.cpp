@@ -1,5 +1,5 @@
 #include "policy_control.hpp"
-#include "doudizhu_tokens_const.hpp"
+#include "games/doudizhu/doudizhu_constants.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,29 +9,30 @@ namespace ddz {
 
 namespace {
 
-using AC = ddz::tok::ActionClass;
+using C  = nanopokerlib::doudizhu::DefaultDouDiZhuConstants;
+using AC = C::ActionClass;
 
-constexpr int kCSolo      = ddz::tok::encode_action_class(AC::DISCARD_SOLO);
-constexpr int kCPair      = ddz::tok::encode_action_class(AC::DISCARD_PAIR);
-constexpr int kCTrio      = ddz::tok::encode_action_class(AC::DISCARD_TRIO);
-constexpr int kCQuad      = ddz::tok::encode_action_class(AC::DISCARD_QUAD);
-constexpr int kCStraight  = ddz::tok::encode_action_class(AC::DISCARD_STRAIGHT);
-constexpr int kCSisters   = ddz::tok::encode_action_class(AC::DISCARD_PAIR_SISTERS);
-constexpr int kCTrioChain = ddz::tok::encode_action_class(AC::DISCARD_TRIO_CHAIN);
-constexpr int kCRocket    = ddz::tok::encode_action_class(AC::DISCARD_ROCKET);
-constexpr int kTPass      = ddz::tok::PASS_TOKEN;
-constexpr int kTNoKicker  = ddz::tok::encode_no_kicker();
+constexpr int kCSolo      = C::encode_action_class(AC::DISCARD_SOLO);
+constexpr int kCPair      = C::encode_action_class(AC::DISCARD_PAIR);
+constexpr int kCTrio      = C::encode_action_class(AC::DISCARD_TRIO);
+constexpr int kCQuad      = C::encode_action_class(AC::DISCARD_QUAD);
+constexpr int kCStraight  = C::encode_action_class(AC::DISCARD_STRAIGHT);
+constexpr int kCSisters   = C::encode_action_class(AC::DISCARD_PAIR_SISTERS);
+constexpr int kCTrioChain = C::encode_action_class(AC::DISCARD_TRIO_CHAIN);
+constexpr int kCRocket    = C::encode_action_class(AC::DISCARD_ROCKET);
+constexpr int kTPass      = C::PASS_TOKEN;
+constexpr int kTNoKicker  = C::encode_no_kicker();
 
 int32_t decode_seq_from_safe(int32_t tid) {
-    if (tid >= ddz::tok::SEQ_FROM_OFFSET && tid < ddz::tok::SEQ_FROM_OFFSET + ddz::tok::NUM_SEQ_FROM) {
-        return tid - ddz::tok::SEQ_FROM_OFFSET;
+    if (tid >= C::SEQ_FROM_OFFSET && tid < C::SEQ_FROM_OFFSET + C::NUM_SEQ_FROM) {
+        return tid - C::SEQ_FROM_OFFSET;
     }
     return 0;
 }
 
 int32_t decode_seq_to_safe(int32_t tid) {
-    if (tid >= ddz::tok::SEQ_TO_OFFSET && tid < ddz::tok::SEQ_TO_OFFSET + ddz::tok::NUM_SEQ_TO) {
-        return tid - ddz::tok::SEQ_TO_OFFSET;
+    if (tid >= C::SEQ_TO_OFFSET && tid < C::SEQ_TO_OFFSET + C::NUM_SEQ_TO) {
+        return tid - C::SEQ_TO_OFFSET;
     }
     return 0;
 }

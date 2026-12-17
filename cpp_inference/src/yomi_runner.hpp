@@ -9,8 +9,6 @@
 #include <string>
 #include <vector>
 
-struct ggml_threadpool;
-
 namespace ddz {
 
 /* Zero-string DouDiZhu belief legality context built directly from obs_channels[288]. */
@@ -104,20 +102,19 @@ public:
 
 private:
     std::shared_ptr<YomiModel> model_;
-    int32_t                    n_threads_ = 4;
-    struct ggml_threadpool*    threadpool_ = nullptr;
+    GgmlBackendRuntime         rt_;
     KvCacheState               prefix_kv_;
     KvCacheState               decode_kv_;
     int32_t                    decode_kv_batch_ = 0;
-    std::vector<uint8_t>       graph_buf_;
-    std::vector<uint8_t>       work_buf_;
 
     void ensure_decode_kv(int32_t batch_size);
     void broadcast_prefix_kv(int32_t prefix_len, int32_t num_samples);
-    void copy_kv_slot(
-        KvCacheState& src_kv, int32_t src_slot,
-        KvCacheState& dst_kv, int32_t dst_slot,
-        int32_t seq_len
+    void prefill_prefix_kv(
+        const int32_t* obs_prefix_tokens,
+        int32_t        obs_len,
+        int32_t        obs_width,
+        const int32_t* obs_prefix_mask,
+        const float*   state_channels
     );
     void build_obs_state_embeddings(
         float*         dst,             /* [H, obs_len + 1] col-major */

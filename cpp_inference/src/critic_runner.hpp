@@ -7,8 +7,6 @@
 #include <memory>
 #include <vector>
 
-struct ggml_threadpool;
-
 namespace ddz {
 
 /* Batched CentralCritic runner (ggml FP32 / Q8_0).
@@ -72,12 +70,10 @@ public:
 
 private:
     std::shared_ptr<CriticModel> model_;
-    int32_t                      n_threads_ = 4;
-    struct ggml_threadpool*      threadpool_ = nullptr;
+    GgmlBackendRuntime           rt_;
+    KvCacheState                 root_cache_kv_;
     KvCacheState                 parent_kv_;
     int32_t                      parent_kv_batch_ = 0;
-    std::vector<uint8_t>         graph_buf_;
-    std::vector<uint8_t>         work_buf_;
 
     std::vector<float> run_state_mixer_and_score(
         int32_t        batch_size,

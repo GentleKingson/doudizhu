@@ -135,7 +135,20 @@ def export_agent_gguf(
     writer.add_float32("ddz.rope_theta", 10000.0)
     writer.add_bool("ddz.use_gated_attention", True)
     if policy_controls is not None:
-        writer.add_string("ddz.policy_controls_json", json.dumps(policy_controls, ensure_ascii = False))
+        writer.add_bool("ddz.ctrl.force_one_move_win", bool(policy_controls.get("force_one_move_win", True)))
+        writer.add_string("ddz.ctrl.sampling_mode", str(policy_controls.get("sampling_mode", "greedy")))
+        writer.add_float32("ddz.ctrl.min_prob_ratio", float(policy_controls.get("min_prob_ratio", 0.75)))
+        writer.add_uint32("ddz.ctrl.top_k", int(policy_controls.get("top_k", 3)))
+        writer.add_float32("ddz.ctrl.action_temp", float(policy_controls.get("action_temp", 1.0)))
+        writer.add_uint32("ddz.ctrl.endgame_greedy_self_cards", int(policy_controls.get("endgame_greedy_self_cards", 0)))
+        writer.add_bool("ddz.ctrl.no_random_bomb_in_sampling", bool(policy_controls.get("no_random_bomb_in_sampling", False)))
+        writer.add_float32("ddz.ctrl.teammate_finish_pass_bias", float(policy_controls.get("teammate_finish_pass_bias", 0.0)))
+        writer.add_string("ddz.ctrl.persona", str(policy_controls.get("persona", "balanced")))
+        writer.add_float32("ddz.ctrl.persona_max_prob_drop_ratio", float(policy_controls.get("persona_max_prob_drop_ratio", 0.5)))
+        for opt_k in ("landlord_min_prob_ratio", "peasant_min_prob_ratio", "landlord_action_temp", "peasant_action_temp"):
+            val = policy_controls.get(opt_k)
+            if val is not None:
+                writer.add_float32(f"ddz.ctrl.{opt_k}", float(val))
 
     # Precompute action_vocab.scored = action_mlp(sum(embed(vocab_tokens))) * logit_head.weight
     spec = build_doudizhu_action_vocab(game, pad_multiple = 1)
